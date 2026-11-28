@@ -7,17 +7,19 @@ directory under ``ROOT/plugins/`` with a ``plugin.yaml`` naming it and any of
 by the loader that kind already has — this module only finds them and hands
 them over. A broken plugin is a warning, never a failed boot.
 
-The manifest is a flat ``key: value`` file. PyYAML is on the machine but not a
-declared dependency, and a name, a description, and an enabled flag need no
-more than that.
+The manifest uses top-level YAML scalar fields. Nested metadata is ignored;
+scalar values keep their text spelling so names such as ``off`` stay names.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from . import config
 
@@ -68,19 +70,39 @@ class Plugin:
 
 
 def parse_flat_yaml(text: str) -> dict[str, str]:
-    """``key: value`` lines; comments and blanks skipped; quotes stripped. Enough
-    for a manifest; anything nested is ignored rather than guessed at."""
-    out: dict[str, str] = {}
-    for line in text.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or ":" not in s or s.startswith("-"):
-            continue
-        key, _, val = s.partition(":")
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-            val = val[1:-1]
-        out[key.strip().lower()] = val
-    return out
+    """Read top-level scalar fields without YAML's implicit scalar coercion.
+
+    BaseLoader never constructs Python objects from tags, and preserves names,
+    version numbers and the existing textual enabled/capabilities contracts.
+    """
+    source = text.lstrip('\ufeff')
+    try:
+        try:
+            value = yaml.load(source, Loader=yaml.BaseLoader)
+        except yaml.scanner.ScannerError:
+            # The original flat reader accepted unquoted prose containing ': '.
+            # Preserve that description-only contract for existing installations,
+            # while still parsing names, nested fields and comments as YAML.
+            def quote_legacy_description(match: re.Match) -> str:
+                raw = match[1].strip()
+                if not raw or raw[0] in '\"\'[{|>&*!#%@`' or ': ' not in raw:
+                    return match[0]
+                raw = re.split(r'\s+#', raw, maxsplit=1)[0].rstrip()
+                return 'description: ' + json.dumps(raw)
+
+            repaired = re.sub(r'^description:[ \t]*([^\r\n]*)', quote_legacy_description,
+                              source, flags=re.MULTILINE)
+            if repaired == source:
+                raise
+            value = yaml.load(repaired, Loader=yaml.BaseLoader)
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
+        raise ValueError('plugin manifest is not valid YAML') from exc
+    if value is None or value == "":
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError('plugin manifest must be a mapping')
+    return {key.strip().lower(): val for key, val in value.items()
+            if isinstance(key, str) and isinstance(val, str)}
 
 
 def _declared_name(d: Path) -> str:
@@ -88,12 +110,12 @@ def _declared_name(d: Path) -> str:
     only to decide load order (see discover)."""
     for fname in ("plugin.yaml", "plugin.yml"):
         f = d / fname
-        if f.is_file():
-            try:
+        try:
+            if f.is_file():
                 return parse_flat_yaml(f.read_text(encoding="utf-8", errors="replace")).get(
                     "name", "").strip().lower()
-            except OSError:
-                return ""
+        except (OSError, ValueError):
+            return ""
     return ""
 
 
@@ -145,7 +167,7 @@ def discover(root: Path | None = None) -> tuple[list[Plugin], list[str]]:
         dirs = sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
     except OSError as e:
         return plugins, [f"plugins root {root} unreadable: {e}"]
-    seen: set[str] = set()
+    seen: dict[str, str] = {}
     # A directory whose own name IS its declared name goes first, so a plugin
     # cannot squat another's name by sorting earlier in the alphabet.
     dirs.sort(key=lambda d: (_declared_name(d) or d.name.strip().lower()) != d.name.strip().lower())
@@ -163,7 +185,7 @@ def discover(root: Path | None = None) -> tuple[list[Plugin], list[str]]:
             continue
         try:
             meta = parse_flat_yaml(manifest.read_text(encoding="utf-8", errors="replace"))
-        except OSError as e:
+        except (OSError, ValueError) as e:
             warnings.append(f"plugin dir {d.name}: plugin.yaml unreadable: {e}")
             continue
         name = (meta.get("name") or d.name).strip().lower()
@@ -172,19 +194,20 @@ def discover(root: Path | None = None) -> tuple[list[Plugin], list[str]]:
             continue
         if name in seen:
             warnings.append(f"plugin dir {d.name}: it declares the name {name!r}, which the "
-                            f"directory of that name already has; skipped")
+                            f"directory {seen[name]!r} already has; skipped")
             continue
-        seen.add(name)
+        seen[name] = d.name
         pl = Plugin(name=name, path=d, description=meta.get("description", "").strip(),
                     version=meta.get("version", "").strip(),
                     default_enabled=_truthy(meta.get("enabled", "true")),
                     capabilities=[c.strip() for c in meta.get("capabilities", "").split(",") if c.strip()])
-        if not pl.enabled:
-            plugins.append(pl)
-            continue
         try:
             if pl.skill_dir:
-                pl.skills = sum(1 for _ in pl.skill_dir.rglob("SKILL.md"))
+                from .skills.loader import _iter_manifests
+
+                # Match the skill loader's bounded traversal, file checks and
+                # symlink deduplication. Inventory does not activate anything.
+                pl.skills = len({f.resolve() for f in _iter_manifests(pl.skill_dir)})
             if pl.tool_dir:
                 pl.tools = sum(1 for f in pl.tool_dir.glob("*.py") if not f.name.startswith("_"))
             if (d / "agents").is_dir():
@@ -229,8 +252,45 @@ def owner(path: Path) -> Plugin | None:
     try:
         target = path.resolve()
         return next((p for p in _LOADED if target.is_relative_to(p.path.resolve())), None)
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
+
+
+def skill_owner(root: Path) -> Plugin | None:
+    """A plugin may expose a linked skill tree outside its package directory."""
+    try:
+        target = root.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    # Preserve the offering package, including roots naming one skill beneath
+    # its tree. Resolve parent aliases but keep the skills link itself intact.
+    # Check containment too: a '..' after that link may have left its tree.
+    for ancestor in (root, *root.parents):
+        if ancestor.name != 'skills':
+            continue
+        try:
+            package_root = ancestor.parent.resolve() / ancestor.name
+        except (OSError, RuntimeError, ValueError):
+            continue
+        for plugin in _LOADED:
+            try:
+                if (plugin.path.resolve() / 'skills' == package_root
+                        and target.is_relative_to((plugin.path / 'skills').resolve())):
+                    return plugin
+            except (OSError, RuntimeError, ValueError):
+                continue
+    matches = []
+    for plugin in _LOADED:
+        try:
+            skill_dir = plugin.skill_dir
+            if skill_dir is not None and target.is_relative_to(skill_dir.resolve()):
+                matches.append(plugin)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    # Ambiguous provenance must not become an unowned, unrestricted skill.
+    if len(matches) > 1:
+        raise ValueError("ambiguous plugin ownership; use the offering plugin's skills directory")
+    return matches[0] if matches else None
 
 
 def skill_dirs() -> list[Path]:
@@ -264,11 +324,12 @@ def agent_specs() -> list[dict[str, Any]]:
 
 def mcp_servers() -> list[dict[str, Any]]:
     from .extensions import filter_mcp_configs
+    from .mcp_registry import copy_config_origin
 
     out = []
     for p in _LOADED:
         if p.enabled:
-            out.extend(filter_mcp_configs([{**s, "_dream_plugin": p.name, "_dream_source": str(p.path / "mcp.json")}
+            out.extend(filter_mcp_configs([copy_config_origin(s, {**s, "_dream_plugin": p.name, "_dream_source": str(p.path / "mcp.json")})
                                            for s in p.mcp_servers], plugin=p.name))
     return out
 

@@ -126,10 +126,10 @@ async def test_images_reach_model_as_images_and_keep_user_instruction(monkeypatc
     async def image_tool(args):
         return {"content": [{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
                             {"type": "text", "text": "fixture screenshot"}]}
-    tool = SimpleNamespace(name="see", description="Image", input_schema={"type": "object"}, handler=image_tool)
+    tool = SimpleNamespace(name="view_image", description="Image", input_schema={"type": "object"}, handler=image_tool)
     b = OpenAICompatBackend(provider=get_provider("openai"), model="fixture", system_prompt="System",
                             tools=[tool], permission_cb=None, profile=PROFILES["balanced"])
-    content, failed = await b._exec_tool("see", {})
+    content, failed = await b._exec_tool("view_image", {})
     assert not failed and content.images[0]["image_url"]["url"].startswith("data:image/png;base64,")
     b.messages += [{"role": "user", "content": "Preserve my actual task"}, _visual_message(content.images)]
     _compact_messages(b.messages, 100)
@@ -153,10 +153,10 @@ async def test_screenshot_is_in_the_next_actual_http_request():
     from test_schema_deferral import _FakeClient, _text_round, _tool_round
     async def capture(args):
         return {"content": [{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}]}
-    tool = SimpleNamespace(name="see", description="Screenshot", input_schema={"type": "object"}, handler=capture)
+    tool = SimpleNamespace(name="view_image", description="Screenshot", input_schema={"type": "object"}, handler=capture)
     b = OpenAICompatBackend(provider=get_provider("openai"), model="fixture", system_prompt="Inspect visible evidence.",
                             tools=[tool], permission_cb=None, profile=PROFILES["balanced"])
-    b._client = _FakeClient([_tool_round("see"), _text_round("The image arrived.")])
+    b._client = _FakeClient([_tool_round("view_image"), _text_round("The image arrived.")])
     events = [event async for event in b.ask("Inspect this screenshot")]
     payload = b._client.payloads[1]
     evidence = next(message for message in payload["messages"] if message.get("name") == "dream_visual_evidence")

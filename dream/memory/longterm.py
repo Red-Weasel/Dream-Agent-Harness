@@ -32,7 +32,10 @@ import json
 import hashlib
 import re
 import tempfile
+import time
 import threading
+import stat
+import secrets
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -45,6 +48,12 @@ from .store import MEM_TYPES, MemoryStore, default_type, slugify
 
 PROVENANCE = ("stated", "observed", "inferred")
 _PROV_RE = re.compile(r"^\s*\[(?:" + "|".join(PROVENANCE) + r")\]", re.IGNORECASE)
+# A parsing view strips only the tag and its one separating space, preserving
+# Markdown indentation, list markers and line count (unlike a whitespace trim).
+_DESCRIPTION_PROV_RE = re.compile(
+    r"^([ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?)\[(?:"
+    + "|".join(PROVENANCE) + r")\][ \t]?", re.IGNORECASE,
+)
 # A line that is structure, not a fact: blank, a heading, a fence, a table rule.
 _STRUCTURE_RE = re.compile(r"^\s*(?:#{1,6}\s|```|\||-{3,}\s*$|\*{3,}\s*$)")
 
@@ -84,7 +93,10 @@ def path_for(mem: dict[str, Any]) -> Path:
     """The file for a memory. The name is re-slugified HERE, at the one place a
     name becomes a filesystem path: it travels from tool arguments straight into
     this join, so '../../x' would otherwise write arbitrary .md files."""
-    name = slugify(str(mem.get("name") or mem.get("slug") or ""))
+    raw_name = str(mem.get("name") or mem.get("slug") or "").strip()
+    if not raw_name:
+        raise ValueError("memory name is empty")
+    name = slugify(raw_name)
     return config.MEMORY_DIR / f"{name}.md"
 
 
@@ -94,7 +106,23 @@ def describe(mem: dict[str, Any]) -> str:
     d = str(mem.get("description") or "").strip()
     if d:
         return d.replace("\n", " ")
-    for line in str(mem.get("body") or "").splitlines():
+    from markdown_it import MarkdownIt
+
+    # Match CommonMark's CR/LF normalization and its line-number basis exactly.
+    # str.splitlines() also splits U+2028, formfeed and other non-Markdown lines.
+    body = re.sub(r"\r\n?", "\n", str(mem.get("body") or "")).replace("\0", "\ufffd")
+    lines = [_DESCRIPTION_PROV_RE.sub(r"\1", line) for line in body.split("\n")]
+    body = "\n".join(lines)
+    # Use the existing CommonMark dependency for indentation, nested lists and
+    # fence matching. A prose trim must never alter block delimiter semantics.
+    tokens = MarkdownIt("commonmark", {"html": False}).disable("inline").parse(body)
+    code_lines = {
+        line for token in tokens if token.type in ("fence", "code_block") and token.map
+        for line in range(*token.map)
+    }
+    for number, line in enumerate(lines):
+        if number in code_lines:
+            continue
         line = _PROV_RE.sub("", line).strip(" -*+\t")
         if line and not _STRUCTURE_RE.match(line):
             first = re.split(r"(?<=[.!?])\s", line)[0]
@@ -165,12 +193,85 @@ def parse_markdown(text: str) -> tuple[dict[str, str], str]:
 class MemoryDurabilityError(OSError):
     """The file was replaced, but its directory durability was not confirmed."""
 
-    def __init__(self, path: Path, cause: OSError):
+    def __init__(self, path: Path, cause: OSError, *, action: str = "replaced"):
         self.path = path
         super().__init__(
-            f"Memory file replaced at {path}, but directory durability is unconfirmed: "
+            f"Memory file {action} at {path}, but directory durability is unconfirmed: "
             f"{cause}. Read the current file before retrying an append or replacement."
         )
+
+
+@contextmanager
+def memory_directory(*parts: str, root_fd: int | None = None, create: bool = False):
+    """Pin a memory directory without following any path component's symlink.
+
+    The returned descriptor, rather than a checked pathname, is the authority
+    for subsequent file operations. Unsupported no-follow platforms fail closed.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if any(not part or part in (".", "..") or "/" in part for part in parts):
+        raise ValueError("invalid memory directory")
+    directory = os.dup(root_fd) if root_fd is not None else os.open("/", flags)
+    components = parts if root_fd is not None else (*config.MEMORY_DIR.absolute().parts[1:], *parts)
+    try:
+        for part in components:
+            try:
+                child = os.open(part, flags, dir_fd=directory)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def read_memory_entry(directory: int, name: str) -> tuple[bytes, os.stat_result]:
+    """Read one regular file from an admitted directory; never follow links."""
+    if not name or name in (".", "..") or "/" in name:
+        raise ValueError("invalid memory filename")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Unknown memory.")
+        return stream.read(), info
+
+
+def write_memory_entry(directory: int, name: str, text: str, *, before_replace=None) -> None:
+    """Atomically replace one entry relative to its pinned parent directory."""
+    if not name or name in (".", "..") or "/" in name:
+        raise ValueError("invalid memory filename")
+    temporary = f".{name}.{secrets.token_hex(12)}.tmp"
+    replaced = False
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if before_replace is not None:
+            before_replace()
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        replaced = True
+        os.fsync(directory)
+    except OSError as exc:
+        if replaced:
+            raise MemoryDurabilityError(config.MEMORY_DIR / name, exc) from exc
+        raise
+    finally:
+        if not replaced:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
 
 
 def _sync_directory(path: Path) -> None:
@@ -286,7 +387,10 @@ def _as_read(raw: str) -> str:
 
 
 def delete_markdown(slug: str, *, index: bool = True) -> None:
-    name = slugify(str(slug or ""))  # same reason as path_for: never unlink outside
+    raw_name = str(slug or "").strip()
+    if not raw_name:
+        raise ValueError("memory name is empty")
+    name = slugify(raw_name)  # same reason as path_for: never unlink outside
     if not name or is_reserved(f"{name}.md"):
         return
     for d in (config.MEMORY_DIR, config.SEMANTIC_DIR, config.PROCEDURAL_DIR, config.EPISODIC_DIR):
@@ -295,6 +399,293 @@ def delete_markdown(slug: str, *, index: bool = True) -> None:
             f.unlink()
     if index:
         write_index()
+
+
+def _read_plain(path: Path) -> bytes | None:
+    """One read of a regular file, never through a link, or None."""
+    from .curation import MAX_MEMORY_BYTES
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MEMORY_BYTES:
+            return None
+        chunks = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+# What `_render` writes. A file with any other frontmatter line carries something a rewrite or a removal would lose.
+_RENDERED_FIELDS = frozenset({"name", "description", "type", "kind", "title", "tags", "salience", "created_at",
+                              "updated_at", "source_session", "lifecycle", "project"})
+
+
+def _only_rendered_frontmatter(text: str) -> bool:
+    """Whether every line of a file's frontmatter is one ``_render`` writes: a known ``key: value``. A comment, a line
+    with no key, or a key Dream does not write would be dropped by a rewrite (DREAM-693)."""
+    lines = text.removeprefix("﻿").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return True                          # no frontmatter: nothing of the owner's is in one
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return True
+        if not line.strip():
+            continue
+        key, colon, _ = line.partition(":")
+        if not colon or key.strip() not in _RENDERED_FIELDS:
+            return False
+    return True
+
+
+def merge_member_files(slugs: list[str]) -> dict[str, tuple[Path, str, dict[str, Any]]] | None:
+    """DREAM-685/688, under the memory edit lock: each member's one file, the SHA-256 of its bytes and the memory those
+    same bytes are (one read, never through a link). None, and the cluster waits for a later pass, when any member:
+    has no file (deleted in Studio and not yet synced: merging its row would bring it back), has two files claiming
+    its name, is a link or unreadable, carries a lifecycle error, or has frontmatter this code would not write back."""
+    by_slug: dict[str, list[Path]] = {}
+    for f in memory_files():
+        by_slug.setdefault(slugify(f.stem), []).append(f)
+    found: dict[str, tuple[Path, str, dict[str, Any]]] = {}
+    for slug in slugs:
+        paths = by_slug.get(slug) or []
+        if len(paths) != 1:
+            return None
+        raw = _read_plain(paths[0])
+        if raw is None:
+            return None
+        text = raw.decode("utf-8", errors="replace")
+        mem = parse_file_text(paths[0], text)
+        if mem is None or mem.get("lifecycle_error") or not _only_rendered_frontmatter(text):
+            return None
+        found[slug] = (paths[0], hashlib.sha256(raw).hexdigest(), mem)
+    return found
+
+
+def file_agrees(row: dict[str, Any], mem: dict[str, Any]) -> bool:
+    """Whether a memory's file says what its row says, as the sync at start would judge it (DREAM-685). The two
+    allowances the sync makes are made here too (an old file without a source or a project line takes the row's),
+    and the row is compared as it would be written: one-line fields on one line, no outer blank space in the body.
+    A description the row holds must be the file's own line. When the row holds none, the sync's rule decides (the
+    file's line, if it has one, must say what would be derived): that line is kept when the file is rewritten."""
+    mem = dict(mem)
+    if not mem.get("source_session_present") and not row.get("source_from_file"):
+        mem["source_session"] = row.get("source_session")
+    if mem.get("project_line") is None and row.get("project"):
+        mem["project"] = row["project"]
+    written = dict(row)
+    written["body"] = str(row.get("body") or "").strip()
+    written["title"] = _one_line(row.get("title"))
+    written["tags"] = _one_line(row.get("tags", ""))
+    written["description"] = _one_line(row.get("description"))
+    if written["description"] and written["description"] != (mem.get("description") or ""):
+        return False
+    return _same(written, mem)
+
+
+def stage_markdown(path: Path, text: str) -> Path:
+    """DREAM-688: write and sync ``text`` beside ``path`` under a temporary name. Nothing is replaced yet; the slow
+    part of a save is done before any database transaction begins. Nothing is left behind if it fails."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(text)
+            output.flush()
+            os.fsync(output.fileno())
+    except BaseException:
+        discard_staged(staged)
+        raise
+    return staged
+
+
+def discard_staged(staged: Path | None) -> None:
+    if staged is not None:
+        try:
+            staged.unlink()
+        except OSError:
+            pass
+
+
+_ASIDE = ".merged"
+
+
+def publish_staged(staged: Path, path: Path, digest: str) -> None:
+    """DREAM-688/693: put the staged text in ``path``'s place without ever overwriting or recreating anything.
+
+    The file there is first DISPLACED (set aside by rename), then checked against ``digest``, and only then is the
+    staged file linked into the name; a hard link never replaces. So a save that lands on the name at any instant
+    wins, a file deleted meanwhile stays deleted, and a file that is not the bytes that were merged gets its name
+    back. Each of those is a MemoryVersionError with nothing changed. After the link, a directory sync that fails is
+    a MemoryDurabilityError: the file holds the new text, unconfirmed. An interruption between the steps leaves the
+    file set aside, and the next start gives it its name back (``restore_set_aside``)."""
+    aside = path.with_name(f".{path.name}{_ASIDE}")
+    if os.path.lexists(aside):
+        raise MemoryVersionError(f"{path.name}: an earlier interrupted merge has not been cleared yet; left as it is")
+    try:
+        os.rename(path, aside)
+    except FileNotFoundError:
+        raise MemoryVersionError(f"{path.name} was deleted while it was being merged; left deleted") from None
+    raw = _read_plain(aside)
+    if raw is None or hashlib.sha256(raw).hexdigest() != digest:
+        _give_back(aside, path)
+        raise MemoryVersionError(f"{path.name} changed while it was being merged; left as it is")
+    try:
+        os.link(staged, path)
+    except FileExistsError:
+        # A save landed on the name in that instant. It is the memory now; what was set aside is the text it replaced.
+        try:
+            aside.unlink()
+        except OSError:
+            pass
+        raise MemoryVersionError(f"{path.name} was saved while it was being merged; that save is kept") from None
+    except OSError:
+        _give_back(aside, path)
+        raise
+    for spent in (aside, staged):
+        try:
+            spent.unlink()
+        except OSError:
+            pass
+    try:
+        _sync_directory(path.parent)
+    except OSError as exc:
+        raise MemoryDurabilityError(path, exc) from exc
+
+
+def remove_merged_files(held: list[tuple[Path, str]]) -> list[str]:
+    """DREAM-685, under the memory edit lock: remove each merged-away file, but only if it is still the bytes that
+    were merged. The file is first set aside by rename, so the check and the removal act on that one file and a save
+    that lands on the name meanwhile is never the thing removed. One that changed comes back at once as a memory
+    (its own name if free, else a "-recovered" name). Returns the names kept."""
+    kept: list[str] = []
+    for path, digest in held:
+        aside = path.with_name(f".{path.name}{_ASIDE}")
+        try:
+            if path.is_symlink() or os.path.lexists(aside):
+                kept.append(path.name)
+                continue
+            os.rename(path, aside)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            kept.append(path.name)
+            continue
+        raw = _read_plain(aside)
+        if raw is not None and hashlib.sha256(raw).hexdigest() == digest:
+            try:
+                aside.unlink()
+                continue
+            except OSError:
+                pass
+        back = _give_back(aside, path)
+        kept.append(back.name if back is not None else aside.name)
+    try:
+        _sync_directory(config.MEMORY_DIR)
+    except OSError:
+        pass                 # a removal a power cut undoes is a memory read again at the next start
+    for name in kept:
+        boot_log(f"{name}: a memory merged into another whose file changed meanwhile; kept as a memory of its own")
+    return kept
+
+
+_SLUG_ROOM = len(slugify("x" * 500))     # the longest memory name there is
+
+
+def _give_back(aside: Path, original: Path) -> Path | None:
+    """A set-aside file becomes a memory again: under its own name when no file has that name or that memory name,
+    else under the first free "<name>-recovered" name (shortened so the suffix always fits). Never over another file
+    (a hard link cannot replace one). If a memory file already IS this file (a give-back cut off after its link),
+    only the set-aside name is removed."""
+    try:
+        mine = os.lstat(aside)
+    except OSError:
+        return None
+    files = memory_files()
+    for existing in files:
+        try:
+            other = os.lstat(existing)
+        except OSError:
+            continue
+        if stat.S_ISREG(other.st_mode) and (other.st_dev, other.st_ino) == (mine.st_dev, mine.st_ino):
+            try:
+                aside.unlink()
+            except OSError:
+                pass
+            return existing
+    taken = {slugify(f.stem) for f in files}
+    stem = slugify(original.stem)
+    candidates = [] if stem in taken else [original]
+    for n in range(1, 100):
+        suffix = "-recovered" if n == 1 else f"-recovered-{n}"
+        candidates.append(original.with_name(f"{stem[:_SLUG_ROOM - len(suffix)].rstrip('-')}{suffix}.md"))
+    for target in candidates:
+        if target is not original and slugify(target.stem) in taken:
+            continue
+        try:
+            os.link(aside, target)
+        except FileExistsError:
+            continue
+        except OSError:
+            return None
+        try:
+            aside.unlink()
+        except OSError:
+            pass
+        return target
+    return None
+
+
+_STAGED_NAME = re.compile(r"\..+\.md\..+\.tmp")
+
+
+def _clear_abandoned_stages(older_than: float = 86400.0) -> None:
+    """DREAM-693: staged text an interrupted save or merge left behind (it was never published, so it is no memory).
+    Only this code's own temporary names, only regular files, only once a day old."""
+    now = time.time()
+    for entry in config.MEMORY_DIR.glob(".*.tmp"):
+        try:
+            info = os.lstat(entry)
+            if (_STAGED_NAME.fullmatch(entry.name) and stat.S_ISREG(info.st_mode)
+                    and now - info.st_mtime > older_than):
+                entry.unlink()
+        except OSError:
+            continue
+
+
+def restore_set_aside() -> int:
+    """DREAM-685, at the sync: a file still set aside was cut off inside a merge. It is never deleted here; it becomes
+    a memory again (``_give_back``, which also finishes a give-back that was itself cut off). Only names a merge could
+    have set aside are touched: a regular file (a link is not followed), a valid UTF-8 name, not a reserved one by its
+    name or by the memory name it normalises to."""
+    if not config.MEMORY_DIR.exists():
+        return 0
+    _clear_abandoned_stages()
+    restored = 0
+    for aside in sorted(config.MEMORY_DIR.glob(f".*.md{_ASIDE}")):
+        try:
+            aside.name.encode("utf-8")
+        except UnicodeEncodeError:
+            continue
+        original = aside.with_name(aside.name[1:-len(_ASIDE)])
+        try:
+            slug = slugify(original.stem)
+            if (not stat.S_ISREG(os.lstat(aside).st_mode) or not slug or is_reserved(original.name)
+                    or is_reserved(f"{slug}.md")):
+                continue
+        except OSError:
+            continue
+        before = {f.name for f in memory_files()}
+        back = _give_back(aside, original)
+        if back is not None and back.name not in before:
+            restored += 1
+    return restored
 
 
 def near_cap(text: str) -> str:
@@ -373,15 +764,18 @@ def read_file(path: Path, *, allow_reserved: bool = False) -> dict[str, Any] | N
     from the old directories with ``allow_reserved`` and suffixes it."""
     try:
         raw_text = path.read_text(encoding="utf-8", errors="replace")
-        lines = raw_text.removeprefix("\ufeff").splitlines()
-        if (lines and lines[0].strip() == "---"
-                and not any(line.strip() == "---" for line in lines[1:])):
-            # A partially saved header is not legacy body-only text. Keep the
-            # prior indexed fact quarantined until the authoritative file repairs.
-            return None
-        fm, body = parse_markdown(raw_text)
     except OSError:
         return None
+    return parse_file_text(path, raw_text, allow_reserved=allow_reserved)
+
+
+def parse_file_text(path: Path, raw_text: str, *, allow_reserved: bool = False) -> dict[str, Any] | None:
+    """Parse already-read bytes without reopening a checked filesystem path."""
+    lines = raw_text.removeprefix("\ufeff").splitlines()
+    if (lines and lines[0].strip() == "---"
+            and not any(line.strip() == "---" for line in lines[1:])):
+        return None
+    fm, body = parse_markdown(raw_text)
     # The file's identity is its stem, always: a `name:` line that disagrees is
     # informational and is rewritten on the next write. Two files can therefore
     # never claim one name, and a delete by name always finds the file.
@@ -453,12 +847,26 @@ def _owner_label(owner: str) -> str:
     return {USER: " [user-wide]", UNASSIGNED: " [unassigned]"}.get(owner, f" [project: {owner}]")
 
 
-def write_index() -> Path:
+def write_index(*, directory: int | None = None) -> Path:
     """Regenerate ``memory/MEMORY.md`` from the files. One line per memory, newest
     first — a pointer, never the content. The file covers every project, so each
     line carries its memory's project (DREAM-108); the wake-up loads only its own
     project's lines (``index_lines(scope=...)``)."""
-    rows = _indexed()
+    if directory is None:
+        rows = _indexed()
+    else:
+        rows = []
+        for name in sorted(os.listdir(directory)):
+            if not name.endswith(".md") or is_reserved(name) or not _utf8_name(Path(name)):
+                continue
+            try:
+                raw, _ = read_memory_entry(directory, name)
+            except (OSError, ValueError):
+                continue
+            mem = parse_file_text(Path(name), raw.decode("utf-8", errors="replace"))
+            if mem:
+                rows.append((mem, name))
+        rows.sort(key=lambda row: row[0].get("updated_at") or row[0].get("created_at") or "", reverse=True)
     lines = [
         "# Memory Index",
         "",
@@ -471,7 +879,10 @@ def write_index() -> Path:
         lines.append(_index_line(mem, fname) + (_owner_label(owner) if owner else ""))
     if not rows:
         lines.append("_(no memories yet)_")
-    _atomic_write(config.MEMORY_INDEX_FILE, "\n".join(lines) + "\n")
+    if directory is None:
+        _atomic_write(config.MEMORY_INDEX_FILE, "\n".join(lines) + "\n")
+    else:
+        write_memory_entry(directory, config.MEMORY_INDEX_FILE.name, "\n".join(lines) + "\n")
     return config.MEMORY_INDEX_FILE
 
 
@@ -622,7 +1033,10 @@ def sync(store: MemoryStore) -> dict[str, int]:
 
 
 def _sync_locked(store: MemoryStore) -> dict[str, int]:
+    restored = restore_set_aside()                         # DREAM-685, before the files are listed
     counts = {"moved": migrate_layout(), "imported": 0, "updated": 0, "dropped": 0}
+    if restored:
+        counts["restored"] = restored
     seen: set[str] = set()
     known = None
     files = memory_file_map()
@@ -780,27 +1194,54 @@ _EDIT_LOCAL = threading.local()
 
 
 @contextmanager
-def memory_edit_lock():
-    """Serialize cooperating memory writes across threads, stores and processes."""
+def _edit_thread_lock(deadline):
+    wait = -1 if deadline is None else max(0.0, deadline - time.monotonic())
+    if not _EDIT_LOCK.acquire(timeout=wait):
+        raise TimeoutError("another operation holds the memory edit lock")
+    try:
+        yield
+    finally:
+        _EDIT_LOCK.release()
+
+
+@contextmanager
+def memory_edit_lock(*, timeout=None):
+    """Serialize cooperating writes. Startup shares one deadline across both locks."""
     import fcntl
-    with _EDIT_LOCK:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with _edit_thread_lock(deadline):
         if getattr(_EDIT_LOCAL, "depth", 0):
             _EDIT_LOCAL.depth += 1
             try:
-                yield
+                yield _EDIT_LOCAL.directory
             finally:
                 _EDIT_LOCAL.depth -= 1
             return
-        config.MEMORY_DIR.mkdir(parents=True, exist_ok=True)
-        fd = os.open(config.MEMORY_DIR / '.lifecycle.lock',
-                     os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            _EDIT_LOCAL.depth = 1
-            yield
-        finally:
-            _EDIT_LOCAL.depth = 0
-            os.close(fd)
+        with memory_directory(create=True) as directory:
+            fd = os.open('.lifecycle.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o600, dir_fd=directory)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError("memory edit lock must be a regular file")
+                if deadline is None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                else:
+                    while True:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError("another window holds the memory edit lock") from None
+                            time.sleep(min(remaining, 0.025))
+                _EDIT_LOCAL.depth = 1
+                _EDIT_LOCAL.directory = directory
+                yield directory
+            finally:
+                _EDIT_LOCAL.depth = 0
+                _EDIT_LOCAL.directory = None
+                os.close(fd)
 
 
 class MemoryVersionError(ValueError):

@@ -37,9 +37,18 @@ def test_max_tokens_is_a_hard_number():
 
 
 def test_backend_caches_sampling_at_construction():
-    b = _backend()
+    b = _backend("openai")
     assert b._sampling["frequency_penalty"] == 0.3
     assert "repetition_penalty" in b._sampling
+
+
+def test_the_local_engine_gets_no_generic_penalties_unless_the_owner_set_them(monkeypatch):
+    # DREAM-773: sent to Inkling 2 Mini they blanked its tool-call arguments.
+    for variable in ("DREAM_FREQUENCY_PENALTY", "DREAM_PRESENCE_PENALTY", "DREAM_REPETITION_PENALTY"):
+        monkeypatch.delenv(variable, raising=False)
+    assert _backend()._sampling == {}
+    monkeypatch.setenv("DREAM_FREQUENCY_PENALTY", "0.3")
+    assert _backend()._sampling == {"frequency_penalty": 0.3}
 
 
 def test_effort_merges_into_payload_params():

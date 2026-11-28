@@ -57,11 +57,20 @@ class SteeringInbox:
                 os.unlink(temporary)
 
     def _notice(self, receipt):
-        public = {k: v for k, v in receipt.items() if k != 'text'}
+        # DREAM-500: a note Dream injected itself (origin dream:*) is not the owner's words and is not echoed
+        # anywhere else, so carry its text in the notice -- the owner asked to see exactly what gets injected.
+        # Owner corrections still drop the text (already shown as their own message in the pane).
+        keep_text = isinstance(receipt.get('origin'), str) and receipt['origin'].startswith('dream:')
+        public = {k: v for k, v in receipt.items() if k != 'text' or keep_text}
         public.update(session_id=self.session, turn=self.turn, recovery_path=str(self.path))
         if self.emit:
             self.emit(public)
         return public
+
+    def waiting(self) -> bool:
+        """True while a message the OWNER sent in this turn has not yet gone into a request (DREAM-729). A note Dream
+        wrote itself (it has an origin) is not one: only the owner's own word may cut a silent reply short."""
+        return any(receipt.get('status') == 'pending' and not receipt.get('origin') for receipt in self.receipts.values())
 
     async def submit(self, text: str, identifier: str, *, origin: str | None = None):
         """`origin`: a note Dream wrote itself (core/turn_origin.py), logged with that marker; None for the

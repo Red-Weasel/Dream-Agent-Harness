@@ -92,7 +92,7 @@ async def test_normalized_same_model_is_noop(settings, tmp_path, monkeypatch):
 @pytest.mark.parametrize('field,value', [
     ('max_parallel', 2), ('subagent_timeout_s', 88), ('idle_timeout_s', 89),
     ('vision', False), ('wake_tokens', 800),
-    ('name', 'other'), ('prompt_style', 'compact'), ('assumed_context', 65536),
+    ('name', 'other'), ('prompt_style', 'compact'),
 ])
 async def test_each_construction_field_refuses_mixed_changes(settings, tmp_path, monkeypatch, field, value):
     from dream.core import engine as module
@@ -102,9 +102,20 @@ async def test_each_construction_field_refuses_mixed_changes(settings, tmp_path,
     monkeypatch.setattr(module, 'resolve_profile', lambda *a, **k: destination)
     with pytest.raises(ValueError, match=field) as exc:
         await e.set_model('B')
-    assert 'Council' in str(exc.value)
+    assert 'agent handoff' in str(exc.value)
     assert e.model == e.backend.model == 'A'
     assert e.profile is e.backend.profile is old
+
+
+async def test_model_context_default_changes_without_reconstructing_backend(settings, tmp_path, monkeypatch):
+    from dream.core import engine as module
+    e = http_engine(tmp_path)
+    backend, history = e.backend, e.backend.messages
+    destination = replace(e.profile, assumed_context=500000)
+    monkeypatch.setattr(module, 'resolve_profile', lambda *a, **k: destination)
+    await e.set_model('B')
+    assert e.profile.assumed_context == 500000
+    assert e.backend is backend and e.backend.messages is history
 
 
 @pytest.mark.parametrize('state', ['run', 'pending', 'unavailable'])
@@ -367,7 +378,7 @@ async def test_app_persists_successful_engine_identity_and_keeps_selection_on_re
     assert app.model == e.model == e.backend.model == expected
     assert chooser == (['/model'] if line == '/model' else [])
     if line == '/model C':
-        assert 'could not switch' in output.getvalue() and 'Council' in output.getvalue()
+        assert 'could not switch' in output.getvalue() and 'agent handoff' in output.getvalue()
     elif line == '/model':
         assert output.getvalue() == ''  # cancelled: nothing switched and nothing said
     else:
@@ -400,7 +411,7 @@ async def test_actual_saved_preset_change_refuses_without_partial_limits(setting
     e = http_engine(tmp_path)
     old = e.profile
     settings['profile'] = 'lean'
-    with pytest.raises(ValueError, match='Council'):
+    with pytest.raises(ValueError, match='agent handoff'):
         await e.set_model('B')
     assert e.profile is e.backend.profile is old and e.model == e.backend.model == 'A'
 

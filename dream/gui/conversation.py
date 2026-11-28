@@ -11,7 +11,7 @@ import threading
 class Conversation:
     KINDS = {'user', 'text_delta', 'thinking_delta', 'assistant_done',
              'tool_use', 'tool_result', 'system', 'error', 'result', 'turn_start', 'turn_end',
-             'turn_timing', 'background_work', 'agent_activity', 'council_activity', 'plan', 'artifact'}
+             'turn_timing', 'background_work', 'agent_activity', 'council_activity', 'bench_activity', 'plan', 'artifact'}
 
     def __init__(self, max_chars=2_000_000, max_events=2000):
         self.events = deque()
@@ -22,6 +22,9 @@ class Conversation:
         self._open = {}     # run_id -> that worker's open delta row (DREAM-190)
         self._row_ids = {}
         self._next_id = 0
+        # DREAM-571: pieces of a reply still being streamed, joined when the row is read or closed. Growing the
+        # string for every piece copied the whole reply each time (about 20 GB over 100,000 pieces).
+        self._parts: dict[int, list[str]] = {}
 
     def append(self, event):
         kind = getattr(event, 'kind', '')
@@ -54,13 +57,13 @@ class Conversation:
         size = len(str(data))
         with self._lock:
             if kind in {'text_delta', 'thinking_delta'} and self.events and self.events[-1]['kind'] == kind:
-                self.events[-1]['data'] += str(data or '')
+                self._parts.setdefault(id(self.events[-1]), []).append(str(data or ''))
             elif kind == 'agent_activity' and (row := self._open_row(data)) is not None:
                 # A worker's streamed piece joins its run's open row, the same request's same kind of delta, wherever
                 # other runs' rows or the lead's events came since (DREAM-190; gate P3 round 1: joining only the last
                 # event merged nothing once runs interleave). Never the lead's text, never another run's. It counts
                 # by its text: that is what the record grew by.
-                row['data']['text'] = row['data'].get('text', '') + data.get('text', '')
+                self._parts.setdefault(id(row), []).append(data.get('text', ''))
                 size = len(data.get('text', ''))
             else:
                 self.events.append({'kind': kind, 'data': data})
@@ -75,6 +78,7 @@ class Conversation:
             self.chars += size
             while self.events and (self.chars > self.max_chars or len(self.events) > self.max_events):
                 gone = self.events.popleft()
+                self._join(gone)
                 self._row_ids.pop(id(gone), None)
                 self.chars -= len(str(gone['data']))
                 self.trimmed = True
@@ -91,8 +95,20 @@ class Conversation:
             return None
         return row
 
+    def _join(self, row):
+        """Fold a row's collected pieces into its text (DREAM-571). Called under the lock."""
+        parts = self._parts.pop(id(row), None)
+        if parts is None:
+            return
+        if row['kind'] == 'agent_activity':
+            row['data']['text'] = row['data'].get('text', '') + ''.join(parts)
+        else:
+            row['data'] = str(row['data'] or '') + ''.join(parts)
+
     def snapshot(self, *, with_ids=False):
         with self._lock:
+            for row in list(self.events) if self._parts else ():
+                self._join(row)
             events = [dict(row, id=self._row_ids[id(row)]) for row in self.events] if with_ids else list(self.events)
             return {'events': deepcopy(events), 'trimmed': self.trimmed}
 
@@ -101,5 +117,6 @@ class Conversation:
             self.events.clear()
             self._open.clear()
             self._row_ids.clear()
+            self._parts.clear()
             self.chars = 0
             self.trimmed = False

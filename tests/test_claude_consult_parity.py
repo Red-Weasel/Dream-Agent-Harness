@@ -23,7 +23,7 @@ from dream.core.backends.anthropic import SAFE_BUILTINS, AnthropicBackend
 from dream.core.evaluator import ReviewSettings, ScopedReader, collect_review, review_backend
 from dream.core.providers import get_provider
 from dream.core.subagents import subagents
-from dream.tools import context, moe_tools
+from dream.tools import context
 from dream.tools.context import ToolContext
 
 _SERVER = {'type': 'sdk', 'name': config.MCP_SERVER_NAME, 'instance': object()}
@@ -219,21 +219,6 @@ async def test_council_threads_mode_and_records_claude_provenance(tmp_path, monk
     assert row['isolation']['permission_mode'] == 'plan'
 
 
-async def test_consult_tool_passes_mode_and_says_how_claude_ran(tmp_path, monkeypatch):
-    calls = []
-    async def advisor(provider, prompt, **kwargs):
-        calls.append(kwargs)
-        return 'advice'
-    monkeypatch.setattr(moe, '_consult_anthropic', advisor)
-    cfg = moe.MoeConfig('machx', ['anthropic'])
-    session = SimpleNamespace(moe_config=cfg, workspace=tmp_path, mode_getter=lambda: 'auto')
-    with context.bind_context(session):
-        result = await moe_tools.consult.handler({'advisor': 'anthropic', 'question': 'q'})
-    text = result['content'][0]['text']
-    assert calls[0]['mode'] == 'auto'
-    assert 'runs like Claude Code' in text and 'advice' in text
-
-
 def test_tool_context_carries_the_claude_tool_bundle():
     assert ToolContext.__dataclass_fields__['claude_tools'].default is None
 
@@ -305,7 +290,9 @@ def test_advisor_ui_text_no_longer_claims_read_only():
     for name in ('tui/picker.py', 'desktop/onboarding.py'):
         text = (root / name).read_text()
         assert 'read-only advisors' not in text and 'Advisors are read-only' not in text
-        assert "Dream's permission mode" in text or "Dream\\'s permission mode" in text
+        # Both start screens dropped their advisor section when Chat > Dream Agents replaced Council (2026-10-19),
+        # so there is no advisor wording left to say whose permission mode applies.
+        assert 'advisor' not in text.lower()
 
 
 # Gate round 1: Dream's session-state tools must not ride the main path's pre-approval
@@ -403,7 +390,7 @@ _OWNER_FACING = ('questions_v2', 'ask_user_input', 'suggest_research', 'visual_c
                  'quiz_display_v0', 'step_card_display_v0', 'translation_display_v0',
                  # gate round 3: offer cards that spend the main session's once-per-session offer,
                  # and see, which mirrors into the owner's pane (a consult uses Read instead)
-                 'suggest_plugin_install', 'suggest_skills', 'see')
+                 'suggest_plugin_install', 'suggest_skills', 'view_image')
 _LOOKING = ('media_read', 'web_search', 'browse')
 
 
@@ -432,7 +419,8 @@ def test_owner_facing_tools_are_registered_where_the_rule_expects_them():
     from dream.tools import registry
     names = set(registry.build()['names'])
     # visual_check joins the toolset outside registry.build(); the callback still refuses it by name.
-    assert set(_OWNER_FACING) - {'visual_check'} <= names and set(_LOOKING) <= names
+    assert set(_OWNER_FACING) - {'visual_check'} <= names
+    assert 'see' not in names and set(_LOOKING) <= names
 
 
 @pytest.mark.parametrize('mode', ['plan', 'ask', 'accept-edits', 'auto'])

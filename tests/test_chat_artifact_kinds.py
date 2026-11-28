@@ -1,5 +1,6 @@
 """The panel beside the chat shows more than pages (DREAM-236): a report (`.md`, rendered), an image, a video and
-an audio file (a player), and a document the frame cannot render (a card with the ways out) -- each with its card
+an audio file (a player), and a document (its pages drawn as pictures, DREAM-431; a card with the ways out when Dream
+cannot draw them) -- each with its card
 in the conversation, the same automatic opening and never-steal rules as a page, a version on each rewrite, and
 the turn's winner rules across kinds. And the panel's header keeps the title readable at the desktop's default
 width (DREAM-235). The same scripted session as tests/test_chat_artifact_panel.py: the real StudioServer, the
@@ -9,6 +10,7 @@ from __future__ import annotations
 import base64
 import io
 import re
+import shutil
 import wave
 
 from PIL import Image
@@ -16,6 +18,7 @@ from playwright.async_api import expect
 
 from dream.core.backends.base import Event
 from test_chat_artifact_panel import COFFEE, GEOMETRY, build, card, shot  # noqa: F401  (build is the fixture)
+from test_document_preview import deck_bytes, needs_office, needs_poppler, pdf_bytes
 from test_studio_media_playback import MP4
 
 REPORT = ("# Quarterly findings\n\nSales rose **12 %** in the north.\n\n| Region | Sales |\n|---|---|\n| North | 10 |\n"
@@ -192,19 +195,25 @@ async def test_a_media_file_over_the_cap_or_one_the_browser_cannot_play_says_so_
     scripted.end()
 
 
-async def test_a_document_gets_a_card_with_open_in_app_and_download_and_never_a_blank_frame(build, monkeypatch):
+async def test_a_document_dream_cannot_draw_gets_a_card_with_open_in_app_and_download_never_a_blank_frame(build, monkeypatch):
+    from dream.gui import document_preview
     from dream.gui import server as server_mod
 
     opened = []
     monkeypatch.setattr(server_mod, "open_in_app", opened.append)
     scripted, page, _, _ = build
+    monkeypatch.setattr(document_preview, "cache_dir", lambda: scripted.ws.parent / "page-cache")
+    real = shutil.which                                                                  # this computer has no LibreOffice
+    monkeypatch.setattr(document_preview.shutil, "which",
+                        lambda name: None if name in ("soffice", "libreoffice") else real(name))
     deck = b"PK" + bytes(range(256)) * 8
     await scripted.turn("make the deck", [], end=False)
     await shell(scripted, {"decks/launch.pptx": deck})
     file = page.locator("#artbody .artfile")
     await expect(file.locator("b")).to_have_text("launch.pptx")
     await expect(file).to_contain_text("Document · 2.0 KB · decks/launch.pptx")
-    await expect(file.locator(".why")).to_have_text("The preview cannot render this kind of file here.")
+    await expect(file.locator(".why")).to_have_text(document_preview._NEEDS_OFFICE)
+    await expect(page.locator("#artbody .artpages")).to_have_count(0)
     await expect(page.locator("#artbody iframe")).to_have_count(0)
     await expect(page.locator("#artpanel .seg")).to_be_hidden()
     assert await card_text(page, "launch.pptx") == "DOC launch.pptx · Document · v1 · Open"
@@ -229,11 +238,53 @@ async def test_a_document_gets_a_card_with_open_in_app_and_download_and_never_a_
         "launch.pptx could not be opened in an application: this machine has no xdg-open. Download it instead.")
     await expect(file.locator(".said")).to_have_class(re.compile(r"\bbad\b"))
     scripted.end()
-    for name in ("paper.pdf", "letter.docx", "sheet.xlsx"):                                # every document kind: the same card
+    for name in ("paper.pdf", "letter.docx", "sheet.xlsx"):          # every document kind Dream cannot draw: the same card
         await scripted.turn("another", [], end=False)
         await shell(scripted, {f"decks/{name}": b"%PDF-1.7 " + name.encode()})
         await expect(page.locator("#artbody .artfile b")).to_have_text(name)
         await expect(page.locator("#artbody iframe")).to_have_count(0)
+        scripted.end()
+    if real("pdfinfo"):
+        await expect(page.locator("#artbody .artfile .why")).to_have_text(document_preview._NEEDS_OFFICE)
+        await scripted.turn("and the paper", [], end=False)
+        await shell(scripted, {"decks/paper.pdf": b"%PDF-1.7 still not a real one"})
+        await expect(page.locator("#artbody .artfile .why")).to_have_text(
+            "paper.pdf could not be read as a PDF; it may be damaged. Open in app or Download instead.")
+        scripted.end()
+
+
+@needs_poppler
+async def test_a_pdf_and_a_deck_show_their_pages_one_under_the_other(build, monkeypatch):
+    from dream.gui import document_preview
+
+    scripted, page, _, _ = build
+    monkeypatch.setattr(document_preview, "cache_dir", lambda: scripted.ws.parent / "page-cache")
+    await scripted.turn("write the brief", [], end=False)
+    await shell(scripted, {"papers/brief.pdf": pdf_bytes((600, 800), (800, 600), (600, 800))})
+    figures = page.locator("#artbody .artpages figure")
+    await expect(figures).to_have_count(3)
+    await expect(figures.nth(1).locator("figcaption")).to_have_text("2 / 3")
+    await page.wait_for_function("""() => { const i = document.querySelectorAll('#artbody .artpages img');
+        return i.length === 3 && i[0].complete && i[0].naturalWidth >= 800 && i[1].complete && i[1].naturalWidth >= 800; }""")
+    boxes = await page.evaluate("""() => [...document.querySelectorAll('#artbody .artpages img')].map(i => {
+        const r = i.getBoundingClientRect(); return [r.width, r.height]; })""")
+    assert boxes[0][1] > boxes[0][0] and boxes[1][0] > boxes[1][1], boxes              # portrait, landscape, kept
+    assert boxes[2][1] > 0, boxes                                                       # a page not loaded yet keeps its place
+    await expect(page.locator("#artnote")).to_contain_text("document · papers/brief.pdf")
+    await expect(page.locator("#artnote")).to_contain_text("3 pages")
+    await expect(page.locator("#artbody .artfile")).to_have_count(0)
+    await expect(page.locator("#artbody iframe")).to_have_count(0)
+    assert await card_text(page, "brief.pdf") == "DOC brief.pdf · Document · v1 · Open"
+    await shot(page, "kinds-pdf-pages-1100x800.png")
+    scripted.end()
+    if not needs_office.args[0]:
+        await scripted.turn("and the deck", [], end=False)
+        await shell(scripted, {"decks/plan.pptx": deck_bytes("Launch plan", "Timeline")})
+        await expect(figures).to_have_count(2, timeout=60_000)                        # converted with LibreOffice first
+        await expect(page.locator("#artnote")).to_contain_text("converted with LibreOffice")
+        await page.wait_for_function("""() => { const i = document.querySelector('#artbody .artpages img');
+            return i && i.complete && i.naturalWidth >= 800; }""")
+        await shot(page, "kinds-deck-pages-1100x800.png")
         scripted.end()
 
 

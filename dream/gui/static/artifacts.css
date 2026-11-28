@@ -5,6 +5,8 @@
 
 /* The home: shown instead of the canvas while body.art-home (the nav entry, a close in the tab), even with an artifact
    open under it (its frame is kept). #studio-empty carries [hidden] while an artifact is open: this rule outranks it. */
+/* Artifacts is a library/viewer; conversation controls belong to Chat. */
+html.companion[data-dream-view=studio] :is(#studio-composer,.studio-foot){display:none!important}
 html[data-dream-view=studio] body.art-home #studio-empty{display:flex!important}
 html[data-dream-view=studio] body.art-home :is(.artbar,#artbody,.artnote,#dream-output-tools,#studio-loading,#studio-frame-error){display:none!important}
 /* The list and a viewer opened from it take the whole tab: the conversation waits in Chat. A question, an approval
@@ -85,7 +87,7 @@ html.companion[data-dream-view=studio] body.art-full #dream-split-size{display:n
 /* A page, laid out 1280 px wide and scaled to the card (artifacts.js sets --art-s); it takes no pointer and no focus. */
 .companion #studio-empty.art-list .thumb iframe{position:absolute;left:0;top:0;width:1280px;height:800px;border:0;background:#fff;color-scheme:light;transform:scale(var(--art-s,.2));transform-origin:0 0;pointer-events:none}
 .companion #studio-empty.art-list .thumb .glyph{position:absolute;inset:0;display:grid;place-items:center;color:var(--a-fg3);font:600 20px/1 var(--mono);letter-spacing:.04em}
-.companion #studio-empty.art-list .thumb .badge{position:absolute;left:8px;top:8px;border-color:transparent;background:rgba(11,10,14,.78);color:#e7e3eb}
+.companion #studio-empty.art-list .thumb .badge{position:absolute;left:8px;top:8px;border-color:transparent;background:rgba(7,7,7,.78);color:#f2f2f2}
 .companion #studio-empty.art-list .art-grid .t{padding:8px 44px 12px 12px}
 .companion #studio-empty.art-list .art-grid .said{padding:0 12px 12px}
 .companion #studio-empty.art-list .art-grid .art-more{position:absolute;right:8px;bottom:12px}
@@ -146,7 +148,7 @@ html.dream-design.companion body.chat-art .artclose{margin-left:0}
   html.dream-design.companion body.chat-art #artext{display:inline-flex;align-items:center;justify-content:center;width:32px;min-height:30px;padding:0;overflow:hidden;font-size:0}
   html.dream-design.companion body.chat-art #artext::after{content:"↗";font-size:15px;line-height:1}
   html.dream-design.companion body.chat-art .artmenu{display:none;position:absolute;top:calc(100% + 4px);right:8px;z-index:7;flex-direction:column;align-items:stretch;gap:4px;min-width:190px;padding:8px;border:1px solid var(--ch-line-strong);border-radius:12px;background:var(--ch-field);box-shadow:0 12px 32px rgb(0 0 0 / .45)}
-  html.dream-design.companion body.chat-art .artmenu.open{display:flex}
+  html.dream-design.companion body.chat-art .artmenu.open{display:flex;overflow-y:auto;overscroll-behavior:contain}
   html.dream-design.companion body.chat-art .artmenu :is(.artmode,.artfollow){display:flex;align-items:center;min-height:32px;margin:0;padding:6px 12px;border:0;border-radius:8px;background:none;color:var(--ch-text);text-decoration:none;text-align:left}
   html.dream-design.companion body.chat-art .artmenu :is(.artmode,.artfollow):hover{background:var(--ch-bubble)}
 }
@@ -158,5 +160,5 @@ html.dream-design.companion body.chat-art .artclose{margin-left:0}
 html.dream-design.companion #artbody.report{background:var(--ch-surface);color:var(--ch-text);color-scheme:dark}
 html.dream-design.companion .artdoc{max-width:720px;padding:32px 28px 56px;font:400 16px/1.65 var(--sans)}
 html.dream-design.companion #artbody.report pre{padding:12px 16px;white-space:pre}
-.companion #artbody.media{background:#111;color-scheme:dark}
+.companion #artbody.media{background:#010101;color-scheme:dark}
 .companion #artbody.file{background:var(--bg);color-scheme:dark}

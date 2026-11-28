@@ -21,7 +21,7 @@ typing coordinates: lofting hand-typed cross-sections gets proportions wrong.
    silhouette against the plane. Fix proportions (length, wheelbase, hood, cabin, roof)
    before any detail.
 6. After each part: `compare_to_reference("refs/<photo>.png", "front34", name=...)` against
-   the closest photo, `see` the printed PNG (photo | model), fix, then move on. Views:
+   the closest photo, `view_image` the printed PNG (photo | model), fix, then move on. Views:
    front, rear, left, right, top, front34, rear34 (and `...r` for the right side), or
    `(azimuth, elevation)`, or a camera's name. Pass the photo's `box` so the model's width
    and ground line land on the car in the photo; a wrong height or shape then shows. If the

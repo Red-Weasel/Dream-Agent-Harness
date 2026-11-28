@@ -211,7 +211,9 @@ def set_mtime(p: Path, when: float) -> None:
 async def test_with_a_map_it_gives_layers_key_files_top_symbols_and_domains(ws):
     small_project(ws)
     write_map(ws)
-    old = time.time() - 30 * 86400
+    # Before the fixture map's own date (2026-09-20), not "30 days ago": that stopped being before the map a month
+    # after this test was written, and every file then read as changed since the map.
+    old = time.mktime((2026, 9, 1, 0, 0, 0, 0, 0, -1))
     for p in ws.rglob("*"):
         if p.is_file() and ".ua" not in p.parts:
             set_mtime(p, old)                              # nothing changed since the map

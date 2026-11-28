@@ -27,7 +27,9 @@ def test_codex_cached_models_and_efforts(tmp_path, monkeypatch):
     from dream.core.model_catalog import model_choices
     choices = model_choices('codex')
     assert len(choices) == 8
-    assert choices[-1] == {'id': 'test-new', 'label': 'New model', 'efforts': ['high', 'ultra']}
+    assert choices[-1] == {'id': 'test-new', 'label': 'New model', 'efforts': ['high', 'ultra'],
+                           'catalog_source': 'installed_codex_cache', 'catalog_freshness': 'unknown',
+                           'availability_checked': False}
     assert choices[0]['id'] == 'gpt-6.1-sol'
     assert effort_choices('codex', model='test-new') == ['high', 'ultra']
     assert validate_effort('codex', 'ultra', model='test-new') == 'ultra'

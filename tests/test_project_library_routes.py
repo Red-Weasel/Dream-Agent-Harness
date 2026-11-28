@@ -103,3 +103,22 @@ async def test_deep_json_request_is_rejected_without_server_error(api):
                                  headers={'x-dream-token':'test'}) as client:
         response = await client.post('/api/projects', content='['*10000+'0'+']'*10000)
         assert response.status_code == 400
+
+
+async def test_managed_project_metadata_search_and_current_move_guard(api):
+    app, _ = api
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test', headers={'x-dream-token':'test'}) as client:
+        managed = (await client.post('/api/projects', json={'name':'Name only','managed_workspace':True})).json()['project']
+        assert managed['session_count'] == 0 and managed['managed_workspace']
+        current = (await client.post('/api/projects', json={'name':'Current folder'})).json()['project']
+        path = '/api/projects/' + current['id'] + '/sessions/current'
+        renamed = await client.post(path, json={'expected_revision':current['revision'],'title':'Owner title','pinned':True})
+        assert renamed.status_code == 200
+        project = renamed.json()['project']
+        assert renamed.json()['session']['title'] == 'Owner title'
+        assert (await client.post(path, json={'expected_revision':current['revision'],'title':'stale'})).status_code == 409
+        result = (await client.get('/api/projects/' + current['id'] + '/sessions/search?q=unsaved')).json()
+        assert result['sessions'][0]['id'] == 'current'
+        assert (await client.post(path + '/move', json={'target_project_id':managed['id'], 'expected_revision':project['revision'], 'target_expected_revision':managed['revision'],'confirmed':True})).status_code == 400
+        assert (await client.post(path, headers={'origin':'http://evil'}, json={'expected_revision':project['revision'],'archived':True})).status_code == 403
+        assert (await client.post('/api/projects', json={'name':'invalid','managed_workspace':1})).status_code == 400

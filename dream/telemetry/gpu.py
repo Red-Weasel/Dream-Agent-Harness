@@ -12,20 +12,26 @@ Reads what the xe/i915 drivers publish without root:
   every ``XPU_SMI_PERIOD_S`` (authoritative; the last value stands in
   between), falling back to the sum of fdinfo residents.
 
-Everything is best-effort: a missing file is a ``None`` field, a missing GPU
-vendor is a disabled sampler with a reason, and no failure ever propagates —
-the monitor pane degrades, the session never breaks. All the I/O happens on a
-daemon thread; the TUI only ever calls ``snapshot()``.
+Everything is best-effort: a missing file is a ``None`` field and a missing GPU
+vendor disables sampling with a reason. Background worker failures disable
+telemetry rather than terminating its session. Background I/O happens in a
+dedicated subprocess; the TUI only ever calls ``snapshot()``. A daemon thread
+supervises that process without touching GPU drivers or scanning procfs.
 """
 
 from __future__ import annotations
 
 import os
+import json
+import math
 import re
+import selectors
+import signal
 import subprocess
+import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Callable
 
@@ -119,7 +125,10 @@ class _Device:
 
 
 class GpuSampler:
-    """Samples every Intel GPU on a daemon thread; the TUI reads snapshot()."""
+    """Isolated background sampling, with explicit synchronous ticks for preflight."""
+
+    _MAX_FRAME = 1024 * 1024
+    _SAMPLE_TIMEOUT = 15.0  # includes xpu-smi's 10-second deadline
 
     def __init__(
         self,
@@ -130,6 +139,8 @@ class GpuSampler:
         xpu_smi: str | None = "xpu-smi",
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("GPU sampling interval must be finite and positive")
         self.interval = interval
         self._drm_root = Path(drm_root)
         self._proc_root = Path(proc_root)
@@ -141,43 +152,136 @@ class GpuSampler:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._lifecycle = threading.Lock()
+        self._process: subprocess.Popen | None = None
+        self._discovered = False
         # fdinfo state from the previous sweep, keyed by (pdev, client-id):
         # {engine_class: cycles} plus the shared total per class.
         self._prev_clients: dict[tuple[str, str], dict[str, Any]] = {}
         self._prev_sweep_t: float | None = None
-        self._discover()
+        # Retain eager discovery for explicit fixture/custom roots. Production
+        # discovery belongs to the worker (or an explicit sample_once preflight).
+        if self._drm_root != Path("/sys/class/drm") and self._proc_root != Path("/proc"):
+            self._discover()
 
     # --- lifecycle -----------------------------------------------------------
 
     def start(self) -> None:
-        if self._thread is not None or not self._devices:
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="gpu-sampler", daemon=True)
-        self._thread.start()
+        with self._lifecycle:
+            if self._thread is not None or self._process is not None or (self._discovered and not self._devices):
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="gpu-sampler", daemon=True)
+            self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
-        t, self._thread = self._thread, None
-        if t is not None:
-            t.join(timeout=2.0)
+        with self._lifecycle:
+            self._stop.set()
+            t = self._thread
+            if t is not None:
+                t.join(timeout=3.0)
+                # Never clear a live supervisor and accidentally start a second
+                # worker against the same stop event.
+                if not t.is_alive():
+                    self._thread = None
+            if self._thread is None and self._process is not None:
+                self._cleanup_worker(self._process)
 
     def snapshot(self) -> GpuSnapshot:
         with self._lock:
             return self._snapshot
 
+    def _worker_command(self) -> list[str]:
+        # Execute this stdlib-only file directly, never dream.__init__, site
+        # hooks, GTK, ML libraries or provider SDKs in the telemetry interpreter.
+        return [sys.executable, "-I", "-S", str(Path(__file__).resolve()),
+                "--worker", str(self._drm_root), str(self._proc_root),
+                self._xpu_smi or "", str(self.interval)]
+
+    def _unavailable(self, reason: str) -> None:
+        with self._lock:
+            self._snapshot = GpuSnapshot(ok=False, reason=reason)
+
+    def _cleanup_worker(self, proc: subprocess.Popen) -> None:
+        try:
+            # A new session/process group contains only telemetry and xpu-smi.
+            # Do not reap the leader before signalling its owned helpers.
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            # An uninterruptible kernel wait cannot be fixed by starting another
+            # worker. Keep ownership for a later stop() and prohibit restart.
+            self._unavailable("GPU telemetry worker cleanup pending; sampling disabled")
+            return
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        self._process = None
+
     def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self.sample_once()
-            except Exception as e:  # a sampler bug must never take the TUI down
-                with self._lock:
-                    self._snapshot = GpuSnapshot(ok=False, reason=f"sampler error: {e}")
-            self._stop.wait(self.interval)
+        proc = None
+        try:
+            if self._stop.is_set():
+                return
+            proc = subprocess.Popen(
+                self._worker_command(), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True,
+            )
+            self._process = proc
+            assert proc.stdout is not None
+            os.set_blocking(proc.stdout.fileno(), False)
+            pending = bytearray()
+            last_sample = time.monotonic()
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while not self._stop.is_set():
+                    if time.monotonic() - last_sample > max(self._SAMPLE_TIMEOUT, self.interval * 3):
+                        self._unavailable("GPU telemetry worker timed out; sampling disabled")
+                        break
+                    if not selector.select(timeout=0.1):
+                        continue
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        # EOF may precede reaping the leader. Terminate its
+                        # remaining helpers while that PID still belongs to us.
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        code = proc.wait(timeout=0.5)
+                        detail = f"signal {-code}" if code < 0 else f"exit {code}"
+                        self._unavailable(f"GPU telemetry worker stopped ({detail}); sampling disabled")
+                        break
+                    pending.extend(chunk)
+                    while b"\n" in pending:
+                        frame, _, rest = pending.partition(b"\n")
+                        pending = bytearray(rest)
+                        if len(frame) > self._MAX_FRAME:
+                            raise ValueError("oversized telemetry frame")
+                        snapshot = _decode_snapshot(frame)
+                        with self._lock:
+                            self._snapshot = snapshot
+                        last_sample = time.monotonic()
+                    if len(pending) > self._MAX_FRAME:
+                        raise ValueError("oversized telemetry frame")
+        except Exception as exc:
+            if not self._stop.is_set():
+                self._unavailable(f"GPU telemetry worker unavailable ({type(exc).__name__}); sampling disabled")
+        finally:
+            if proc is not None:
+                self._cleanup_worker(proc)
+            if self._stop.is_set() and self._process is None:
+                self._unavailable("GPU telemetry stopped")
 
     # --- discovery -----------------------------------------------------------
 
     def _discover(self) -> None:
+        self._discovered = True
         devices: list[_Device] = []
         try:
             cards = sorted(
@@ -259,7 +363,9 @@ class GpuSampler:
     # --- sampling ------------------------------------------------------------
 
     def sample_once(self) -> GpuSnapshot:
-        """One synchronous tick — the thread calls this; tests call it directly."""
+        """One synchronous tick for the worker, explicit preflights and tests."""
+        if not self._discovered:
+            self._discover()
         if not self._devices:
             return self.snapshot()
         if self._xpu_at is not None and self._clock() - self._xpu_at >= XPU_SMI_PERIOD_S:
@@ -460,3 +566,61 @@ def _short_name(name: str) -> str:
     n = re.sub(r"\((R|TM)\)", "", name)
     n = n.replace("Intel", "").replace("Graphics", "").strip()
     return " ".join(n.split()) or name
+
+
+def _decode_snapshot(frame: bytes) -> GpuSnapshot:
+    """Validate the bounded worker frame before exposing it to UI consumers."""
+    def record(cls, value, nested=None):
+        if type(value) is not dict or set(value) != {f.name for f in fields(cls)}:
+            raise ValueError("invalid telemetry record")
+        value = dict(value)
+        for field in fields(cls):
+            item = value[field.name]
+            if nested and field.name in nested:
+                subtype, limit = nested[field.name]
+                if type(item) is not list or len(item) > limit:
+                    raise ValueError("invalid telemetry list")
+                value[field.name] = tuple(record(subtype, child,
+                    {"procs": (GpuProc, 4096)} if subtype is GpuDeviceSample else None)
+                    for child in item)
+                continue
+            expected = field.type  # postponed annotations, all scalar here
+            if item is None and "None" in expected:
+                continue
+            if expected.startswith("str"):
+                valid = type(item) is str and len(item) <= 1024
+            elif expected == "bool":
+                valid = type(item) is bool
+            elif expected.startswith("int"):
+                valid = type(item) is int and abs(item) < 2**63
+            else:
+                valid = type(item) in (int, float) and math.isfinite(item)
+            if not valid:
+                raise ValueError("invalid telemetry field")
+        return cls(**value)
+
+    return record(GpuSnapshot, json.loads(frame), {"devices": (GpuDeviceSample, 64)})
+
+
+def _worker_main() -> None:
+    # Do not write native core dumps containing telemetry or inherited data.
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    _, _, drm_root, proc_root, xpu_smi, interval = sys.argv
+    sampler = GpuSampler(float(interval), drm_root=drm_root,
+                         proc_root=proc_root, xpu_smi=xpu_smi or None)
+    while True:
+        try:
+            snapshot = sampler.sample_once()
+        except Exception as exc:
+            snapshot = GpuSnapshot(ok=False, reason=f"sampler error: {type(exc).__name__}")
+        frame = json.dumps(asdict(snapshot), allow_nan=False, separators=(",", ":"))
+        if len(frame.encode("utf-8")) > sampler._MAX_FRAME - 1:
+            frame = json.dumps(asdict(GpuSnapshot(ok=False, reason="GPU telemetry sample too large")))
+        print(frame, flush=True)
+        time.sleep(sampler.interval)
+
+
+if __name__ == "__main__":
+    _worker_main()

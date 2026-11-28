@@ -56,7 +56,9 @@ def _page(args: dict[str, Any]) -> tuple[Path | None, dict[str, Any] | None]:
 # What the owner's preview panel shows of a file that is not a page (DREAM-236). The session's artifact registry
 # opens it there when `done` or `show_to_user` returns; without a registry (no Studio) nothing shows it.
 _PANEL_SHOWS = {"report": "a report (its Markdown rendered)", "image": "an image", "video": "a video with a player",
-                "audio": "audio with a player", "document": "a document card (Open in app, Download)"}
+                "audio": "audio with a player",
+                "document": "a document as pictures of its pages (a Word, PowerPoint or Excel file converted with "
+                            "LibreOffice first), with Open in app and Download"}
 
 
 def _panel_shows(p: Path) -> str | None:
@@ -436,12 +438,12 @@ def _visual_next_step() -> str:
         multimodal = None
     prefix = "Saved paths are not visual evidence. "
     if multimodal is True:
-        return (prefix + "Call `see` on a saved path to supply image pixels for inspection. "
-                "If its signature is deferred, load it once with tool_schema(name=\"see\") "
-                "when that lookup is available and lists see. If unavailable, report visual checks as unverified.")
+        return (prefix + "Call `view_image` on a saved path to supply image pixels for inspection. "
+                "If its signature is deferred, load it once with tool_schema(name=\"view_image\") "
+                "when that lookup is available and lists view_image. If unavailable, report visual checks as unverified.")
     if multimodal is False:
         return prefix + "This session's image input is disabled; report visual checks as unverified."
-    return (prefix + "Use `see` if listed; if tool_schema lists it as deferred, load name=\"see\" once. "
+    return (prefix + "Use `view_image` if listed; if tool_schema lists it as deferred, load name=\"view_image\" once. "
             "Otherwise report visual checks as unverified.")
 
 
@@ -453,8 +455,8 @@ def _visual_next_step() -> str:
     "then captures; for a single plain screenshot use one step with no code. Several "
     "captures get numeric prefixes (01-name.png, 02-name.png). hq=true captures PNG "
     "instead of low-quality JPEG — avoid unless you need lossless. Does NOT return the "
-    "image. Use `see` on a returned path if listed, or load its deferred schema once "
-    "with tool_schema(name=\"see\") when that lookup lists it; "
+    "image. Use `view_image` on a returned path if listed, or load its deferred schema once "
+    "with tool_schema(name=\"view_image\") when that lookup lists it; "
     "otherwise visual inspection is unavailable. A path does not supply image pixels.",
     {
         "type": "object",
@@ -518,7 +520,7 @@ async def save_screenshot(args: dict[str, Any]) -> dict[str, Any]:
     "Take up to 12 screenshots of the hidden preview frame, running a JS snippet before "
     "each capture — different slides, UI states, scroll positions. Every step needs "
     "`code`. Images land in Dream's screenshot folder. Paths do not supply pixels; "
-    "inspect with `see` if listed, or load it once when tool_schema lists it as deferred.",
+    "inspect with `view_image` if listed, or load it once when tool_schema lists it as deferred.",
     {
         "type": "object",
         "properties": {
@@ -626,7 +628,7 @@ async def eval_js_user_view(args: dict[str, Any]) -> dict[str, Any]:
     "Screenshot the USER's Studio panel — the artifact they have open, as they see it "
     "now. Takes a snapshot of its live DOM (typed values and toggled states included; "
     "state held only in JavaScript variables is not), renders it in your hidden frame, "
-    "and returns an image path, not pixels. Inspect with `see` if listed, or load it "
+    "and returns an image path, not pixels. Inspect with `view_image` if listed, or load it "
     "once when tool_schema lists it as deferred. Only when the hidden frame cannot reproduce "
     "the state; for normal verification use save_screenshot. The hidden frame then "
     "holds the snapshot — show_html to go back to your own page.",

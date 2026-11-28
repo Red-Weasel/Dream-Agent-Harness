@@ -1,6 +1,7 @@
 """Sleepwalk phase 4 (DREAM-161): the background timer's unit files and toggle against a fake systemctl, and
 `dream sleepwalk run-due` with a fake clock and a stubbed runner, sharing its lock with an open Dream."""
 import asyncio
+import os
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -146,8 +147,16 @@ async def test_run_due_yields_to_an_open_dream(home, monkeypatch, tmp_path, caps
 
 
 def test_the_cli_entry_point(tmp_path):
+    # DREAM-688: a root of its own. The child imports its own config, so the suite's redirects do not reach it; with
+    # the owner's environment it read the owner's real automations and could have run one that was due.
+    root = tmp_path / 'root'
+    root.mkdir()
+    env = {**os.environ, 'DREAM_ROOT': str(root), 'DREAM_DB': str(root / 'data' / 'dream.db'),
+           'PYTHONPATH': os.pathsep.join(filter(None, [str(Path(__file__).resolve().parents[1]),
+                                                       os.environ.get('PYTHONPATH')]))}
     done = subprocess.run([sys.executable, '-m', 'dream', 'sleepwalk', 'run-due'], capture_output=True, text=True,
-                          timeout=120, cwd=Path(__file__).resolve().parents[1])
+                          timeout=120, cwd=Path(__file__).resolve().parents[1], env=env)
+    assert not (root / 'data' / 'sleepwalk' / 'runs').exists()                       # nothing was there to run
     assert done.returncode == 0 and done.stdout.startswith('sleepwalk run-due: ')     # 0 runs, or no login session
 
 

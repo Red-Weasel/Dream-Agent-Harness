@@ -5,7 +5,8 @@ parallel and sub-agent context are its own launch settings, on the load screen, 
 show nor change them, and a refused key writes nothing. A global file that still holds an engine section -- any shape
 -- loads without an error or a warning, `dream settings check` asks the engine nothing about lanes, and the next save
 through the settings writer drops the section. A project file may still not set `engine` (S5's forbidden list). The
-layout view (`dream engine layout`, the Settings tab's Local engine layout) still reports the lanes each server runs.
+explicit `dream engine layout` view still reports each server's lanes. DREAM-340 removed the read-only Settings
+layout section, so opening Preferences must not probe the engine.
 
 No engine, no GPU: machx.BASE_URL points at an unroutable port or at a fake server on an ephemeral loopback port.
 """
@@ -146,6 +147,10 @@ def studio(tmp_path):
     server = StudioServer(EventBus(), on_control=app._runtime_control)
     with TestClient(server.app, base_url="http://127.0.0.1") as client:
         def call(payload, status=200):
+            if payload.get("action") == "settings_save":
+                identity = call({"action": "settings_get"})
+                payload = {"expected_workspace": identity["workspace"],
+                           "expected_session_id": identity["session_id"], **payload}
             reply = client.post("/api/control", headers={"x-dream-token": server.token}, json=payload)
             assert reply.status_code == status, reply.text
             return reply.json()["result"] if status == 200 else reply.json()["error"]
@@ -253,10 +258,15 @@ def test_the_layout_view_reports_each_supervised_servers_lanes(front, tmp_path):
     assert "16 lanes" in lines[1] and "3 lanes" in lines[2]
 
 
-def test_the_settings_tab_layout_rows_carry_the_lanes(studio, front, monkeypatch):
+def test_settings_does_not_probe_engine_but_explicit_layout_keeps_lanes(studio, front, monkeypatch):
+    from dream.core import engine_layout
+
     _, call = studio
     monkeypatch.setattr(machx, "BASE_URL", front.root + "/v1")
-    view = call({"action": "settings_get"})
-    engine = next(s for s in view["sections"] if s["id"] == "engine")
-    servers = next(row for row in engine["rows"] if row["key"] == "engine.servers")
-    assert servers["value"][0]["lanes"] == 2 and '"lanes": 2' in servers["display"]
+    with monkeypatch.context() as patch:
+        patch.setattr(engine_layout, "layout_view", lambda *a, **kw: pytest.fail("Settings must not probe the engine"))
+        view = call({"action": "settings_get"})
+    assert not any(section["id"] == "engine" for section in view["sections"])
+    layout = engine_layout.layout_view(front.root)
+    assert layout["servers"][0]["lanes"] == 2
+    assert "2 lanes" in " ".join(engine_layout.describe(layout))

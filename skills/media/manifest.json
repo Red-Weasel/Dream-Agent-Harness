@@ -6,7 +6,7 @@
   "capabilities": [
     "media_read",
     "media_create",
-    "see",
+    "view_image",
     "image_metadata"
   ]
 }

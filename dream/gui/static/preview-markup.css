@@ -1,0 +1,40 @@
+/* Feedback shares the preview's surface and Dream's existing Rose tokens. */
+#artpanel .pm-open{display:inline-flex;align-items:center;white-space:nowrap}
+#artpanel.pm-active #artbody{display:none}
+.pm-workspace{flex:1;min-height:0;display:flex;flex-direction:column;position:relative;background:var(--bg,#111);color:var(--fg,#eee);overflow:hidden}
+.pm-workspace[hidden],.pm-workspace [hidden]{display:none!important}
+.pm-workspace:focus{outline:none}
+.pm-toolbar{display:flex;align-items:center;gap:5px;position:absolute;z-index:2;left:50%;top:14px;transform:translateX(-50%);padding:5px;border:1px solid var(--line,#444);border-radius:12px;background:var(--panel,#232323);box-shadow:0 6px 24px #0005;white-space:nowrap}
+.pm-toolbar button{min-height:32px;padding:5px 11px;border:0;border-radius:7px;background:transparent;color:inherit;font:inherit;cursor:pointer}
+.pm-toolbar button[aria-pressed=true]{background:#292929;color:var(--accent,#ee5ba3)}
+.pm-toolbar .pm-done{border-left:1px solid var(--line,#444);border-radius:0;padding-left:14px}
+.pm-stage{position:relative;flex:1;min-height:min(170px,40%);display:flex;justify-content:center;align-items:center;overflow:hidden;background:#171717;padding:64px 12px 12px;box-sizing:border-box}
+.pm-picture{position:relative;flex:none}
+.pm-picture>img,.pm-picture>svg{position:absolute;inset:0;width:100%;height:100%;display:block}
+.pm-picture>svg{touch-action:none;cursor:crosshair;overflow:hidden}
+.pm-mark circle{fill:#f35caa;stroke:white;stroke-width:1.5px}
+.pm-mark text{fill:#232323;font:bold 12px sans-serif}
+.pm-region{fill:#f35caa0d;stroke:#f35caa;stroke-width:2;vector-effect:non-scaling-stroke}
+.pm-line{fill:none;stroke:#f35caa;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+.pm-cursor{fill:none;stroke:#fff;stroke-width:2;vector-effect:non-scaling-stroke}
+.pm-empty{max-width:360px;padding:68px 22px 24px;text-align:center;font-size:13px;line-height:1.6}
+.pm-empty strong{font-size:17px;font-weight:500}.pm-empty p{color:var(--muted,#aaa)}
+.pm-empty button{margin:6px 4px;padding:7px 11px}
+/* DREAM-673: the notes may shrink (they scroll) so the action row below always fits a short pane */
+.pm-notes{flex:0 1 auto;min-height:64px;max-height:43%;overflow:auto;padding:13px 16px 12px;border-top:1px solid var(--line,#444);background:var(--panel,#232323)}
+.pm-meta{font-size:12px;color:var(--muted,#aaa);overflow-wrap:anywhere}
+.pm-status{font-size:12px;line-height:1.45;margin:5px 0 10px;color:var(--muted,#aaa)}
+.pm-status.error{color:#ffb3c8}
+.pm-notes-list{display:flex;flex-direction:column;gap:8px;margin-bottom:9px}
+.pm-note-row{display:grid;grid-template-columns:24px minmax(0,1fr) 28px;align-items:start;gap:8px}
+.pm-note-number{display:flex;align-items:center;justify-content:center;margin-top:6px;width:22px;height:22px;border-radius:50%;background:#f35caa;color:#232323;font-size:12px;font-weight:600}
+.pm-workspace textarea{display:block;box-sizing:border-box;width:100%;min-height:34px;border:1px solid var(--line,#444);border-radius:8px;background:var(--bg,#111);color:var(--fg,#eee);font:inherit;font-size:13px;line-height:1.5;padding:7px 10px;resize:vertical}
+.pm-note-row>button{background:transparent;border:0;color:var(--muted,#aaa);padding:7px;font-size:18px;cursor:pointer}
+.pm-actions{display:flex;flex:none;align-items:center;gap:10px;padding:10px 16px 12px;background:var(--panel,#232323)}
+.pm-actions button{font:inherit;font-size:12px;padding:8px 10px;border:1px solid var(--line,#444);border-radius:8px;background:transparent;color:inherit;cursor:pointer}
+.pm-actions .pm-add{margin-left:auto;border-color:var(--accent,#ee5ba3);background:#242424;font-weight:600;white-space:nowrap}
+.pm-draft-hint{font-size:11px;color:var(--muted,#aaa);line-height:1.4}
+.pm-workspace button:disabled{opacity:.45;cursor:default}
+.pm-workspace :is(button,textarea,svg):focus-visible{outline:2px solid var(--accent,#ee5ba3);outline-offset:3px}
+@media(max-width:900px){.pm-draft-hint{display:none}.pm-notes{padding:10px}.pm-toolbar{top:8px;gap:1px}.pm-toolbar button{padding:5px 8px}}
+@media(max-width:520px){.pm-actions{flex-wrap:wrap;gap:6px}.pm-notes{max-height:48%}.pm-toolbar button{font-size:12px}.pm-stage{min-height:min(150px,40%)}}

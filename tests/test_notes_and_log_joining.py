@@ -214,7 +214,7 @@ def test_carriage_return_progress_reaches_the_log_as_it_is_written(tmp_path):
     text = out.read_bytes()
     assert grown > 0
     # Every segment is stamped; without the stamps the engine's bytes are exactly what it wrote.
-    assert re.sub(rb"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}\] ", b"", text) == \
+    assert re.sub(rb"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}\] ", b"", text) ==\
         b"layer 1/43\rlayer 2/43\rloaded\r\n[ie] serving\n"
     assert len(re.findall(rb"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}\] ", text)) == 4
 
@@ -351,7 +351,7 @@ def _fixture(root, t0=1_790_000_000.0):
         {"event": "turn_started", "session": "S", "turn": 1, "elapsed_s": 0.0, "ts": t0},
         {"event": "usage", "session": "S", "turn": 1, "elapsed_s": 60.0, "ts": t0 + 60, "input_tokens": 20000,
          "output_tokens": 100, "cached_tokens": 0, "response_id": "chatcmpl-1"},
-        {"event": "tool_started", "session": "S", "turn": 1, "elapsed_s": 61.0, "ts": t0 + 61, "tool": "see"},
+        {"event": "tool_started", "session": "S", "turn": 1, "elapsed_s": 61.0, "ts": t0 + 61, "tool": "view_image"},
         {"event": "usage", "session": "S", "turn": 1, "elapsed_s": 90.0, "ts": t0 + 90, "input_tokens": 20400,
          "output_tokens": 50, "cached_tokens": 20100, "response_id": "chatcmpl-2"},
         {"event": "context_compacted", "session": "S", "turn": 1, "elapsed_s": 91.0, "ts": t0 + 91, "messages": 9},

@@ -83,14 +83,17 @@ def test_override_refuses_unpreservable_markdown_links(roots, link):
     assert not editor.read('example')['managed']
 
 
-def test_managed_directory_symlink_cannot_read_or_overwrite_external_package(roots):
+def test_managed_directory_symlink_cannot_read_or_overwrite_external_package(roots, monkeypatch):
     package = roots / 'example'
     package.mkdir()
     (package / 'SKILL.md').write_text(body())
     managed = config.DATA_DIR / 'skills'
     managed.mkdir(parents=True)
     (managed / 'example').symlink_to(package, target_is_directory=True)
-    with pytest.raises(OSError):
+    # Without independent external-root authorization, a private link does not
+    # make its target an editable or readable library entry.
+    monkeypatch.setattr(editor, '_catalog', lambda: loader.discover([managed])[0])
+    with pytest.raises(editor.NotFound):
         editor.read('example')
     assert (package / 'SKILL.md').read_text() == body()
 
@@ -179,3 +182,32 @@ def test_new_and_managed_skills_reject_escaping_references(roots):
     with pytest.raises(ValueError):
         editor.save('example', body(text='[private](../private.md)'), old['sha256'])
     assert editor.read('example')['content'] == old['content']
+
+
+def test_pasted_header_without_opening_fence_saves_and_preserves_body(roots):
+    pasted = body('anti-slop-ui', text='# Anti-Slop UI\n\nUse "real" content.\n\n```bash\npython scripts/slop_scan.py .\n```')[4:]
+    saved = editor.create('anti-slop-ui', pasted)
+    assert saved['content'] == '---\n' + pasted
+    assert 'opening ---' in ' '.join(saved['notices'])
+    assert editor.read('anti-slop-ui')['content'] == saved['content']
+    revised = pasted + '\nReview keyboard access.\n'
+    updated = editor.save('anti-slop-ui', revised, saved['sha256'])
+    assert updated['content'] == '---\n' + revised
+
+
+def test_windows_header_and_bom_are_accepted_without_rewriting_body(roots):
+    pasted = '\ufeff' + body().replace('\n', '\r\n')
+    saved = editor.create('example', pasted)
+    assert saved['content'] == pasted[1:]
+    assert 'UTF-8 marker' in ' '.join(saved['notices'])
+
+
+@pytest.mark.parametrize('pasted', [
+    'name: example\ndescription: Fixture\n\nNo closing fence.',
+    'name: example\ndescription: [bad YAML\n---\nBody',
+    'name: other\ndescription: Fixture\n---\nBody',
+])
+def test_ambiguous_or_invalid_paste_does_not_create_skill(roots, pasted):
+    with pytest.raises(ValueError):
+        editor.create('example', pasted)
+    assert not (config.DATA_DIR / 'skills' / 'example').exists()

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from functools import wraps
+import inspect
 import json
 from pathlib import Path
 import re
@@ -25,7 +26,75 @@ from .recovery_runtime import (RecoveryPending, RecoveryRuntime, research_digest
 _CURRENT: ContextVar[ManagedTaskCoordinator | None] = ContextVar('dream_managed_task', default=None)
 _ALLOW_TOOLS: ContextVar[bool] = ContextVar('dream_managed_tool_admission', default=True)
 _CHILD: ContextVar[tuple | None] = ContextVar('dream_managed_child_lease', default=None)
-_DISPOSITIONS = {'returned-success', 'error', 'refused', 'interrupted', 'unknown'}
+# DREAM-608: an unresolved action is one whose outcome Dream does not know (the handler raised, was cancelled,
+# or returned an error nobody can place). A failed call whose outcome IS known is an ordinary result: the
+# worker is told it and goes on. Only the handler knows, so it states the outcome itself, where it knows it
+# (note_outcome). Each disposition here settles the action; the value is its receipt's effect_status.
+_STATED = {
+    'refused': 'host_refused_before_effect',        # refused before any file, process or network access
+    'failed-no-effect': 'failed_without_effect',    # ran and failed, and can have changed nothing (a read)
+    'completed-with-error': 'ran_to_its_end',       # a command ran to its end and reported failure
+    'ended-at-limit': 'ended_at_time_limit',        # a command Dream itself ended at its time limit
+}
+_DISPOSITIONS = {'returned-success', 'error', 'interrupted', 'unknown', *_STATED}
+# A handler that ran and failed counts for the recovery controller's repeat counters as it did when every
+# failure was recorded as 'error'. A refusal is not a handler outcome and never counted.
+_HANDLER_ERRORS = {'error', *_STATED} - {'refused'}
+# The statement belongs to the one handler the receipt wrapper is running; a result's text or fields can
+# never set it.
+_OUTCOME: ContextVar[_Outcome | None] = ContextVar('dream_managed_outcome', default=None)
+_OUTCOME_REASON = re.compile(r'[a-z][a-z0-9_]{0,63}')
+
+
+class _Outcome:
+    __slots__ = ('handler', 'action_id', 'stated', 'reason', 'unclear')
+
+    def __init__(self, handler, action_id):
+        self.handler, self.action_id, self.stated, self.reason, self.unclear = handler, action_id, None, None, False
+
+
+@contextmanager
+def _watch_outcome(tool, action_id):
+    observation = _Outcome(inspect.unwrap(tool.handler), action_id)
+    token = _OUTCOME.set(observation)
+    try:
+        yield observation
+    finally:
+        _OUTCOME.reset(token)
+
+
+def note_outcome(handler, outcome: str, reason: str) -> None:
+    """DREAM-608: a tool's own handler states how its failing call ended, at the point it knows.
+
+    `outcome` is one of the dispositions in _STATED and `reason` a fixed short word for the ledger (never a
+    path or another argument). The call then settles under that disposition instead of as an action whose
+    effects nobody knows. State it once: two different statements about one call count as none. Outside a
+    managed call, or from another handler than the one running, it does nothing.
+    """
+    observation = _OUTCOME.get()
+    if (type(observation) is not _Outcome or observation.handler != inspect.unwrap(handler)
+            or not isinstance(outcome, str) or outcome not in _STATED
+            or not isinstance(reason, str) or not _OUTCOME_REASON.fullmatch(reason)):
+        return
+    if observation.stated is None and not observation.unclear:
+        observation.stated, observation.reason = outcome, reason
+    elif (observation.stated, observation.reason) != (outcome, reason):
+        observation.stated, observation.reason, observation.unclear = None, None, True
+
+
+def note_refusal(handler, reason: str) -> None:
+    """DREAM-608: a host guard refuses this call before any file, process or network access (see note_outcome)."""
+    note_outcome(handler, 'refused', reason)
+
+
+def _proven_outcome(observation, action_id):
+    if observation is None:
+        return None
+    if (type(observation) is not _Outcome or observation.action_id != action_id
+            or observation.stated not in _STATED or not isinstance(observation.reason, str)
+            or not _OUTCOME_REASON.fullmatch(observation.reason)):
+        raise ValueError('Invalid host outcome observation')
+    return observation.stated, observation.reason
 
 
 def tools_admitted() -> bool:
@@ -581,7 +650,7 @@ class ManagedTaskCoordinator:
         return action_id
 
     def finish_action(self, action_id: str, disposition: str, result=None, *, _research_digest='',
-                      _read_failure=None):
+                      _read_failure=None, _outcome=None):
         """A successful return establishes no task-completion or effect guarantee."""
         if disposition not in _DISPOSITIONS:
             raise ValueError('Invalid action disposition')
@@ -589,6 +658,11 @@ class ManagedTaskCoordinator:
         read_failure = proven_read_failure(_read_failure, action_id)
         if read_failure and disposition != 'error':
             raise ValueError('Read-failure observation requires an error receipt')
+        # DREAM-608: only the wrapper's own observation for this action, stated by the handler it ran, counts,
+        # and the receipt must be the one it states. ('refused' alone was a disposition before this work.)
+        stated = _proven_outcome(_outcome, action_id)
+        if (stated[0] != disposition if stated else disposition in _STATED and disposition != 'refused'):
+            raise ValueError('A stated outcome and its receipt must agree')
         state = self._state
         result_hash = _hash(result)
         intent = state['unresolved'].get(action_id)
@@ -605,7 +679,11 @@ class ManagedTaskCoordinator:
                    'reported_artifacts': reported_handles(result)}
         if read_failure:
             receipt.update(effect_status='host_observed_no_effect', effect_observation=read_failure)
-        if disposition in {'returned-success', 'refused'} or read_failure:
+        if stated:
+            # DREAM-608: the outcome is known, so there is nothing to reconcile; the receipt says which it was.
+            receipt.update(effect_status=_STATED[disposition],
+                           **{'refusal_reason' if disposition == 'refused' else 'outcome_reason': stated[1]})
+        if disposition == 'returned-success' or disposition in _STATED or read_failure:
             del state['unresolved'][action_id]
         else:
             # A handler error/cancellation may follow a real effect. Explicit
@@ -623,7 +701,7 @@ class ManagedTaskCoordinator:
                 state['recovery_before_stop'] = runtime.snapshot()
             state['recovery'] = runtime.observe(
                 call_digest=_hash([intent['tool'], intent['arguments_sha256']]),
-                error_digest=_hash([intent['tool'], result]) if disposition == 'error' else '',
+                error_digest=_hash([intent['tool'], result]) if disposition in _HANDLER_ERRORS else '',
                 evidence_digest=_research_digest if disposition == 'returned-success' else '',
                 stopped=self._stopped or disposition == 'interrupted')
         self._record('action_returned', state, action=receipt,
@@ -802,20 +880,49 @@ class ManagedTaskCoordinator:
         The caller owns execution containment/timeouts for its callable. The key
         is supplied by trusted host setup, never through model tool arguments.
         """
-        if authority is not self.__recovery_check_authority:
-            raise PermissionError('Only the trusted host may execute recovery checks')
-        if self.journal.state.get('help_continuation') is not None:
-            raise RecoveryPending('Assisted checks require the dedicated pinned host stage')
-        if (not isinstance(name, str) or not name.strip() or len(name) > 256
-                or not callable(check) or asyncio.iscoroutinefunction(check)):
-            raise ValueError('A bounded named synchronous host check is required')
-        if self._stopped or self._storage_failed or self.pending_recovery:
-            raise RecoveryPending('Recovery check admission is closed')
+        self._admit_host_check(name, check, authority=authority, asynchronous=False)
         error = None
         try:
             passed = check()
         except Exception as exc:
             passed, error = False, exc
+        return self._observe_host_check(name, passed, error)
+
+    def _admit_host_check(self, name, check, *, authority, asynchronous):
+        if authority is not self.__recovery_check_authority:
+            raise PermissionError('Only the trusted host may execute recovery checks')
+        if self.journal.state.get('help_continuation') is not None:
+            raise RecoveryPending('Assisted checks require the dedicated pinned host stage')
+        if (not isinstance(name, str) or not name.strip() or len(name) > 256
+                or not callable(check) or asyncio.iscoroutinefunction(check) is not asynchronous):
+            kind = 'asynchronous' if asynchronous else 'synchronous'
+            raise ValueError(f'A bounded named {kind} host check is required')
+        if (self._stopped or self._storage_failed or self.pending_recovery
+                or getattr(self, '_async_host_check_active', False)):
+            raise RecoveryPending('Recovery check admission is closed')
+
+    async def execute_check_async(self, name: str, check, *, authority):
+        """Await a contained host check without weakening check/receipt authority.
+
+        The phase caller records its intent before entry. Cancellation propagates
+        after the callable's cleanup; it creates no successful outcome and leaves
+        that intent for explicit check-ID reconciliation.
+        """
+        self._admit_host_check(name, check, authority=authority, asynchronous=True)
+        self._async_host_check_active = True
+        error = None
+        try:
+            try:
+                passed = await check()
+            except Exception as exc:
+                passed, error = False, exc
+            if self._stopped or self._storage_failed:
+                raise RecoveryPending('Recovery check admission closed during execution')
+            return self._observe_host_check(name, passed, error)
+        finally:
+            self._async_host_check_active = False
+
+    def _observe_host_check(self, name, passed, error):
         if type(passed) is not bool:
             raise ValueError('Host check must return a boolean execution result')
         state = self._state
@@ -1021,7 +1128,7 @@ def wrap_tool(tool):
         from .read_effects import capture_read_failure
         try:
             before = file_observation(tool, arguments, coordinator.journal.state, coordinator.journal.path)
-            with capture_read_failure(tool, action_id) as read_failure:
+            with capture_read_failure(tool, action_id) as read_failure, _watch_outcome(tool, action_id) as outcome:
                 result = await tool.handler(arguments)
         except asyncio.CancelledError as exc:
             try:
@@ -1034,15 +1141,21 @@ def wrap_tool(tool):
             coordinator.finish_action(action_id, 'error', {'exception_type': type(exc).__name__})
             raise
         failed = isinstance(result, dict) and bool(result.get('is_error') or result.get('isError'))
+        # DREAM-608: an error whose outcome the handler itself stated (refused before any effect, failed without
+        # one, a command that ran to its end or was ended at its limit) is known, so it must not stop the run
+        # for reconciliation. Every other error, and every raise or cancellation above, stays an unresolved
+        # action exactly as before.
+        stated = outcome.stated if failed else None
         observed = research_digest(tool, result, coordinator.journal.state['goal'],
                                    coordinator.journal.state['contract']) if not failed else ''
         if not failed and before is not None:
             after = file_observation(tool, arguments, coordinator.journal.state, coordinator.journal.path)
             observed = file_evidence(before, after, arguments, result) or observed
-        coordinator.finish_action(action_id, 'error' if failed else 'returned-success', result,
+        coordinator.finish_action(action_id, stated or ('error' if failed else 'returned-success'), result,
                                   _research_digest=observed,
                                   _read_failure=read_failure if failed and read_failure is not None
-                                                and read_failure.reason is not None else None)
+                                                and read_failure.reason is not None else None,
+                                  _outcome=outcome if stated else None)
         return result
     wrapped = SdkMcpTool(name=tool.name, description=tool.description,
                          input_schema=tool.input_schema, handler=handler,

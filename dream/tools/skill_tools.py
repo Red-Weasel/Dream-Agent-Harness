@@ -10,7 +10,7 @@ from typing import Any
 
 from claude_agent_sdk import tool
 
-from ..memory import longterm, skills
+from ..memory import skills
 from ..memory.store import ScopeError
 from .context import ctx, err, in_thread, ok
 
@@ -97,7 +97,6 @@ async def skill_save(args: dict[str, Any]) -> dict[str, Any]:
         where = "is unassigned" if e.owner == "unassigned" else f"belongs to project {e.owner}"
         return err(f"skill_save: skill {args.get('slug')!r} {where}, not this project. "
                    "Leave out slug to save this one here.")
-    await in_thread(longterm.write_markdown, mem)
     return ok(f"Saved skill '{mem['title']}' (slug: {mem['slug']}).")
 
 
@@ -149,7 +148,6 @@ async def skill_patch(args: dict[str, Any]) -> dict[str, Any]:
         return err(str(e))
     if mem is None:
         return err(f"No skill with slug '{args['slug']}'. Use skill_list to see them.")
-    await in_thread(longterm.write_markdown, mem)
     amended = ", ".join(fields) if fields else "nothing — re-verified only"
     return ok(f"Patched skill '{mem['slug']}' ({amended}).")
 

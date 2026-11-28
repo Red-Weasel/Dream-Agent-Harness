@@ -507,6 +507,17 @@ def _is_supervisor(pid: int) -> bool:
     return any(part == "supervise" or " supervise " in part for part in _cmdline(pid) or [])
 
 
+def is_engine(pid: int) -> bool:
+    """The process is a MachX engine: `ie serve` or `ie supervise`, or the shell about to exec one (DREAM-751). A pid
+    file outlives an engine stopped from outside, and process numbers come round again, so a recorded number alone is
+    no reason to signal whatever has it now. A process that cannot be read is not called an engine."""
+    args = _cmdline(pid) or []
+    if len(args) >= 2 and Path(args[0]).name == "ie" and args[1] in ("serve", "supervise"):
+        return True
+    return (len(args) >= 3 and Path(args[0]).name in ("bash", "sh") and args[1] in ("-c", "-lc")
+            and any(f"exec ./build/src/ie {word} " in args[2] for word in ("serve", "supervise")))
+
+
 def _stop_supervisor(pid: int, timeout: float) -> bool:
     """Stop a supervisor through its front's POST /admin/shutdown (the same as SIGTERM to it: it tells every
     child to stop and waits for them, up to the slowest child's load plus its stop), then wait -- and never

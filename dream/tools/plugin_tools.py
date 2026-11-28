@@ -14,11 +14,9 @@ from ..skills import loader
 from . import installed_skill_tools
 from .context import ctx, err, ok, studio
 
-_OFFERED: dict[str, bool] = {"plugins": False, "skills": False}
-
 
 def reset_offers() -> None:
-    _OFFERED.update(plugins=False, skills=False)
+    ctx().suggestion_offers.clear()
 
 
 def _ids(raw: Any) -> list[str]:
@@ -38,10 +36,11 @@ def _again(raw: Any) -> bool:
 def _card(kind: str, items: list[dict[str, str]], again: bool) -> dict[str, Any]:
     """Render the offer: a Studio card when the panel is up, its text form
     otherwise — and only once per session unless `again`."""
-    if _OFFERED[kind] and not again:
+    offered = ctx().suggestion_offers
+    if kind in offered and not again:
         return ok(f"A {kind} suggestion card was already shown this session; pass again=true "
                   "if the user asked to see it again. Otherwise say it in words.")
-    _OFFERED[kind] = True
+    offered.add(kind)
     lines = [f"[{kind} to enable]" if kind == "plugins" else "[skills to try]"]
     for it in items:
         lines.append(f"  • {it['id']} — {it['what']}")
@@ -88,7 +87,7 @@ async def search_skills(args: dict[str, Any]) -> dict[str, Any]:
     q = str(args.get("query") or "").strip()
     if not q:
         return err("search_skills: give a word or two.")
-    hits = loader.find(installed_skill_tools.installed(), q)[:25]
+    hits = loader.find(installed_skill_tools.model_skills(), q)[:25]
     if not hits:
         return ok(f"No installed skill matches '{q}'.")
     return ok(f"{len(hits)} skill(s) for '{q}':\n" + "\n".join(f"• {s.index_line}" for s in hits))
@@ -137,7 +136,7 @@ async def suggest_skills(args: dict[str, Any]) -> dict[str, Any]:
     ids = list(dict.fromkeys(_ids(args.get("ids"))))
     if not ids:
         return err("suggest_skills: ids is empty.")
-    by_name = {s.name: s for s in installed_skill_tools.installed()}
+    by_name = {s.name: s for s in installed_skill_tools.model_skills()}
     items, missing = [], []
     for i in ids[:6]:
         s = by_name.get(i)

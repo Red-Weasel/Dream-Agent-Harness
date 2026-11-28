@@ -152,7 +152,7 @@ def test_the_view_shows_the_new_roles_with_their_defaults_and_sources(monkeypatc
     assert report["ok"] and set(report["roles"]) == {"roles.critic", "roles.evaluator", "roles.reviewer"}
     monkeypatch.setenv("DREAM_EVALUATOR_PROVIDER", "openai")
     row = settings.effective()["roles.evaluator"]
-    assert row.source == "env DREAM_EVALUATOR_PROVIDER" and row.value == {"provider": "openai", "model": "judge"}
+    assert row.source == "env DREAM_EVALUATOR_PROVIDER" and row.value == {"provider": "openai"}
     monkeypatch.setenv("DREAM_EVALUATOR_MODEL", "env-model")
     row = settings.effective()["roles.evaluator"]
     assert row.source == "env DREAM_EVALUATOR_PROVIDER, DREAM_EVALUATOR_MODEL"
@@ -270,7 +270,7 @@ def test_the_evaluator_role_sits_between_the_environment_and_the_worker(monkeypa
     assert (chosen.provider.key, chosen.model) == ("codex", "judge-model")
     monkeypatch.setenv("DREAM_EVALUATOR_PROVIDER", "anthropic")
     chosen = ReviewSettings.resolve(worker)
-    assert (chosen.provider.key, chosen.model) == ("anthropic", "judge-model")    # env provider; the role's model still applies
+    assert (chosen.provider.key, chosen.model) == ("anthropic", get_provider("anthropic").default_model)  # saved model stays with codex
     monkeypatch.setenv("DREAM_EVALUATOR_MODEL", "env-model")
     assert ReviewSettings.resolve(worker).model == "env-model"
     explicit = ReviewSettings.resolve(worker, provider="xai", model="explicit")
@@ -327,7 +327,8 @@ async def test_the_prompt_optimizer_drafts_with_the_evaluator_role_and_reads_no_
     _write({"roles": {"evaluator": {"provider": "openai", "model": "role-eval-model"}}})
     await app._prepare_optimized_prompt(_draft(app))
     chosen = seen[-1][1]
-    assert (chosen.provider.key, chosen.model, chosen.timeout) == ("openai", "role-eval-model", 120.0)
+    # no time limit on a cloud role any more (the owner: no caps on how long a model may work); local models keep one
+    assert (chosen.provider.key, chosen.model, chosen.timeout) == ("openai", "role-eval-model", None)
     assert chosen.profile is not None
     _write({"roles": {"evaluator": {"model": "judge"}}})                # model only: on the lead's provider
     await app._prepare_optimized_prompt(_draft(app))
@@ -409,7 +410,7 @@ async def test_review_uses_the_reviewer_role_s_backend_when_set(repo, monkeypatc
     assert len(asked) == 1                                                             # the lead was not asked
     reviewer, = FakeReviewer.made
     assert (reviewer.settings.provider.key, reviewer.settings.model) == ("codex", "review-model")
-    assert reviewer.settings.timeout == 600.0 and reviewer.settings.mode == app.mode
+    assert reviewer.settings.timeout is None and reviewer.settings.mode == app.mode      # 600 s is for local models only
     assert reviewer.tools == [] and str(reviewer.cwd) == str(repo)
     assert len(reviewer.prompts) == 1 and "return 2" in reviewer.prompts[0]
     out = app.renderer.console.file.getvalue()

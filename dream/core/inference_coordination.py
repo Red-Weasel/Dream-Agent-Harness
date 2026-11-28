@@ -356,7 +356,11 @@ class EndpointCoordinator:
         finally:
             os.close(fd)
 
-    def _write(self, directory, record, key=None):
+    def _write(self, directory, record, key=None, *, flush=True):
+        """Replace the record atomically. `flush` (DREAM-574) forces it to disk: needed only against a power
+        failure, which takes the engine down too, and costs ~5 ms a write; the per-request running/idle
+        transitions skip it, the uncertain-outcome record keeps it. A record a dead process left behind is
+        resolved by the stale-owner check whether or not it reached the disk."""
         key = key or self.key
         temporary = key + '.' + uuid4().hex + '.tmp'
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
@@ -364,9 +368,11 @@ class EndpointCoordinator:
             with os.fdopen(fd, 'wb') as output:
                 output.write(json.dumps(record, allow_nan=False).encode())
                 output.flush()
-                os.fsync(output.fileno())
+                if flush:
+                    os.fsync(output.fileno())
             os.replace(temporary, key + '.json', src_dir_fd=directory, dst_dir_fd=directory)
-            os.fsync(directory)
+            if flush:
+                os.fsync(directory)
         finally:
             try:
                 os.unlink(temporary, dir_fd=directory)
@@ -504,7 +510,7 @@ class EndpointCoordinator:
             self.waiting = False
             record = {'schema_version': 1, 'state': 'running', 'request_id': uuid4().hex,
                       'pid': os.getpid(), 'started_at': time.time()}
-            self._write(directory, record, key)
+            self._write(directory, record, key, flush=False)          # DREAM-574: per request, unflushed
             try:
                 if on_event:
                     on_event({'state': 'running', 'wait_s': time.monotonic() - started})
@@ -513,7 +519,7 @@ class EndpointCoordinator:
                 self._write(directory, {**record, 'state': 'uncertain', 'updated_at': time.time()}, key)
                 raise
             else:
-                self._write(directory, {'schema_version': 1, 'state': 'idle', 'request_id': None}, key)
+                self._write(directory, {'schema_version': 1, 'state': 'idle', 'request_id': None}, key, flush=False)
         except OSError as exc:
             raise CoordinationError('Cannot safely access local request state; no automatic retry is permitted.') from exc
         finally:

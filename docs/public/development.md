@@ -15,6 +15,7 @@ applicable, and permission to create local sockets/subprocesses. A skip is not a
 For packaging:
 
 ```bash
+uv run --locked python scripts/audit_raw_privacy.py .
 uv build --wheel --out-dir /tmp/dream-wheel
 uv run --locked python scripts/audit_distribution.py /tmp/dream-wheel
 ```

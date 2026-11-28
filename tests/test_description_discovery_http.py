@@ -52,7 +52,7 @@ def _no_ambient_mode(monkeypatch):
 def _catalog_entries(description):
     """The tool names a catalog lists: every line under `Available:` is one tool except a bracketed notice."""
     body = description.split("Available:\n", 1)[1] if "Available:\n" in description else ""
-    return [line.split(" — ", 1)[0] for line in body.splitlines() if discovery.is_entry(line)]
+    return [discovery.line_name(line) for line in body.splitlines() if discovery.is_entry(line)]   # DREAM-706: a line names its arguments
 
 
 def _tool(name, calls, description=None, required=()):
@@ -267,7 +267,7 @@ async def test_a_tool_found_by_a_deep_word_is_defined_on_demand_and_then_really_
     ])
     assert _subtype(events) == "success"
     payloads = backend._client.payloads
-    assert "ext__moon_phase — " not in payloads[0]["tools"][0]["function"]["description"], \
+    assert "ext__moon_phase" not in _catalog_entries(payloads[0]["tools"][0]["function"]["description"]),\
         "the premise: the tool had no catalog line and its word was past any preview"
 
     found, defined, ran = _results(events)
@@ -306,13 +306,13 @@ async def test_a_real_name_called_directly_still_takes_the_ordinary_path():
 # --- what must not run ------------------------------------------------------------------
 
 
+# DREAM-466/469: a wrapped lookup now runs (lead) and args beside `arguments` are unwrapped, so those two
+# shapes moved out of this refused-shapes list (covered by test_description_discovery + tool_schema_recovery).
 @pytest.mark.parametrize("args, says", [
     ({"name": "no_such_tool", "arguments": {}}, "unknown tool"),
     ({"name": INVOKE, "arguments": {"name": "custom_0000", "arguments": {}}}, "control"),
     ({"name": "task", "arguments": {"subagent_type": "researcher", "prompt": "do it"}}, "control"),
-    ({"name": LOOKUP, "arguments": {"name": "custom_0000"}}, "control"),
     ({"name": "snip", "arguments": {"from_id": "m0001", "to_id": "m0001"}}, "control"),
-    ({"name": "custom_0000", "p0": "x"}, "inside `arguments`"),
     ({"name": "custom_0000", "arguments": "{not json"}, "JSON object"),
     ({"name": "custom_0000", "arguments": [1, 2]}, "JSON object"),
     ({"arguments": {"p0": "x"}}, "needs `name`"),
@@ -354,7 +354,7 @@ async def test_a_disabled_tool_is_not_described_found_defined_or_run(monkeypatch
         _text_round(),
     ])
     catalog = backend._client.payloads[0]["tools"][0]["function"]["description"]
-    assert "custom_0000 — " in catalog and f"{off} — " not in catalog
+    assert "custom_0000" in _catalog_entries(catalog) and off not in _catalog_entries(catalog)
     found, defined, ran = _results(events)
     assert off not in found["content"].replace(repr(off), "")
     assert defined["is_error"] is True and "disabled" in defined["content"] and "parameters" not in defined["content"]
@@ -435,14 +435,14 @@ async def test_a_stop_while_permission_is_pending_runs_nothing_and_pairs_the_cal
 # Driven through the real worker path: _run_subagent -> _subagent_loop -> _guarded_exec -> _exec_tool, with the
 # worker's requests served by the same scripted SSE rounds as the lead's. Nothing of the loop is stubbed.
 
-_INSPECTIONS = ("show_html", "get_webview_logs", "save_screenshot", "see")
+_INSPECTIONS = ("show_html", "get_webview_logs", "save_screenshot", "view_image")
 
 
 def _inspection(name, calls):
     async def handler(args):
         calls.append((name, args))
         content = [{"type": "text", "text": f"{name} ran"}]
-        if name == "see":                      # the pixels a PASS needs to have been submitted
+        if name == "view_image":                      # the pixels a PASS needs to have been submitted
             content.append({"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="})
         return {"content": content}
 
@@ -497,18 +497,18 @@ async def test_a_check_inside_the_conversation_looks_up_and_runs_its_inspections
         _wrapped("show_html", {"p0": "page.html"}, "v2"),
         _wrapped("get_webview_logs", None, "v3"),
         _wrapped("save_screenshot", {"p0": "shot.png"}, "v4"),
-        _wrapped("see", {"p0": "shot.png"}, "v5"),
+        _wrapped("view_image", {"p0": "shot.png"}, "v5"),
         _text_round("PASS"),
     ])
     assert (text, failed) == ("PASS", False), "every required inspection really ran, so the PASS stands"
     assert calls == [("show_html", {"p0": "page.html"}), ("get_webview_logs", {}),
-                     ("save_screenshot", {"p0": "shot.png"}), ("see", {"p0": "shot.png"})], \
+                     ("save_screenshot", {"p0": "shot.png"}), ("view_image", {"p0": "shot.png"})],\
         "the real handlers, the inner arguments, once each, in order"
 
     payloads = backend._client.payloads
     assert len(payloads) == 6
     names = _names(payloads[0])
-    assert names[:2] == [LOOKUP, INVOKE] and not set(names) & set(_INSPECTIONS), \
+    assert names[:2] == [LOOKUP, INVOKE] and not set(names) & set(_INSPECTIONS),\
         "the premise: the check is sent the lead's description array, not its own tools"
     assert all(p["tools"] == payloads[0]["tools"] for p in payloads), "and that array never moves"
     assert all(p["messages"][0] == payloads[0]["messages"][0] for p in payloads)
@@ -522,7 +522,7 @@ async def test_a_check_inside_the_conversation_looks_up_and_runs_its_inspections
     assert results["v2"] == "show_html ran" and results["v3"] == "get_webview_logs ran"
     # the bookkeeping names the tool that ran, under the same id
     assert started == [("v1", LOOKUP), ("v2", "show_html"), ("v3", "get_webview_logs"),
-                       ("v4", "save_screenshot"), ("v5", "see")]
+                       ("v4", "save_screenshot"), ("v5", "view_image")]
 
 
 async def test_a_check_cannot_use_the_wrapper_or_the_lookup_to_leave_its_own_tools():
@@ -549,8 +549,11 @@ async def test_a_check_cannot_use_the_wrapper_or_the_lookup_to_leave_its_own_too
     results = _tool_messages(backend)
     assert list(results) == ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"], "each call got its own answer"
     assert "not available to this subagent" in results["r1"]
-    for call_id in ("r2", "r3", "r4"):
+    for call_id in ("r2", "r3"):
         assert "control" in results[call_id] and "Nothing ran" in results[call_id]
+    # DREAM-469: a wrapped lookup is no longer a blanket "control" refusal; for a scoped check it is refused by
+    # scope (the lookup is not among the check's own tools), so it still cannot leave its own tools.
+    assert "not available to this subagent" in results["r4"] and "tool_schema" in results["r4"]
     assert "not available to this check" in results["r5"] and "parameters" not in results["r5"]
     assert "custom_0000" not in results["r6"] and "No enabled tool matches" in results["r6"]
     assert "not available to this subagent" in results["r7"] and "not available to this subagent" in results["r8"]
@@ -558,23 +561,23 @@ async def test_a_check_cannot_use_the_wrapper_or_the_lookup_to_leave_its_own_too
     assert "Declined" in results["r9"]
     assert calls == [], "nothing ran"
     assert failed is True and text.startswith("Verification unverified"), "a PASS without inspections is refused"
-    assert "show_html" in text and "see" in text
+    assert "show_html" in text and "view_image" in text
 
 
 async def test_a_refused_wrapper_is_answered_and_the_check_can_still_pass_by_really_inspecting():
     calls: list = []
     backend = _checking_backend(calls)
     text, failed = await _check(backend, [
-        _call_round(INVOKE, {"name": "show_html", "p0": "page.html"}, "m1"),      # arguments beside `arguments`
+        _call_round(INVOKE, {"name": "task", "arguments": {"subagent_type": "v", "prompt": "x"}}, "m1"),  # a control, refused
         _call_round(INVOKE, '{"name": "show_html", "arguments": {', "m2"),         # not valid JSON
         _wrapped("show_html", {"p0": "page.html"}, "m3"),
         _wrapped("get_webview_logs", {}, "m4"),
         _wrapped("save_screenshot", {}, "m5"),
-        _wrapped("see", {}, "m6"),
+        _wrapped("view_image", {}, "m6"),
         _text_round("PASS"),
     ])
     results = _tool_messages(backend)
-    assert "inside `arguments`" in results["m1"] and "not valid JSON" in results["m2"]
+    assert "control" in results["m1"] and "not valid JSON" in results["m2"]
     assert [name for name, _ in calls] == list(_INSPECTIONS)
     assert (text, failed) == ("PASS", False)
 
@@ -589,7 +592,7 @@ async def test_a_check_that_skips_an_inspection_is_still_unverified_in_descripti
     ])
     assert [name for name, _ in calls] == ["show_html", "get_webview_logs"]
     assert failed is True and text.startswith("Verification unverified")
-    assert "save_screenshot" in text and "see" in text and "show_html" not in text.split(";")[0]
+    assert "save_screenshot" in text and "view_image" in text and "show_html" not in text.split(";")[0]
 
 
 async def test_an_independent_worker_is_handed_its_own_tools_whole_and_gets_no_wrapper():

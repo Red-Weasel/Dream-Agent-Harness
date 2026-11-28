@@ -74,7 +74,9 @@ def test_the_truncation_message_names_the_knob_and_the_value():
     window = src[i - 700:i + 300]
     assert "DREAM_MAX_TOKENS" in window
     assert "{cap:,}" in window  # the ACTUAL number in force, not a bare name
-    assert "/new" in window     # and the way out when the window is the limit
+    # It used to point at /new as well. A cut-off call is no evidence that the conversation is full
+    # (test_small_output_cap_does_not_claim_context_is_full), so the line no longer says so.
+    assert "/maxtokens" in window
 
 
 # --- changing it must not cost you the session -------------------------------

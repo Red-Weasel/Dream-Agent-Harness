@@ -15,6 +15,7 @@ blocking the loop should wrap calls in ``anyio.to_thread.run_sync``.
 from __future__ import annotations
 
 import math
+import hashlib
 import json
 import re
 import sqlite3
@@ -29,10 +30,13 @@ from .. import config
 from .project import UNASSIGNED, USER
 
 
+STARTUP_BUSY_SECONDS = 0.25
 MEM_TYPES = ("user", "feedback", "project", "reference")
 MAX_RECALL_QUERY_CHARS = 256
 MAX_RECALL_RESULTS = 20
 MAX_ALTERNATIVE_QUERIES = 3
+# Provisional retrieval admission threshold; not a calibrated confidence score.
+ACTIVE_MEMORY_MIN_COSINE = 0.5
 
 # A read that names no scope looks where the store's own session is: its project plus
 # user-wide items (DREAM-108). ``scope=None`` is every project, for maintenance and for an
@@ -68,6 +72,13 @@ def default_type(kind: str, title: str = "", body: str = "") -> str:
     return "user" if curation.classify_facet(title, body) == curation.PERSONAL else "reference"
 
 
+# DREAM-558: active recall ranks this many candidates and reads at most this many bytes of rows.
+_ACTIVE_CANDIDATES = 256
+_ACTIVE_READ_BYTES = 4 * 262144
+# DREAM-560: what must be unchanged since a merge read a memory for the merge to touch it.
+_MERGE_FIELDS = ("kind", "title", "body", "tags", "project", "lifecycle", "lifecycle_error")
+
+
 @dataclass
 class MergeResult:
     """Outcome of merge_duplicates: how many were dropped, which survivors changed, and
@@ -76,6 +87,10 @@ class MergeResult:
     count: int
     updated: list[str] = field(default_factory=list)
     deleted: list[str] = field(default_factory=list)
+    # DREAM-560: clusters left alone because a member changed after it was read, and the error that stopped the
+    # pass early, if one did. `updated` and `deleted` are what WAS applied, error or not.
+    skipped: int = 0
+    error: str = ""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -295,9 +310,15 @@ def _bounded_alternative_queries(query: str, alternatives: list[str]) -> list[st
     return canonical
 
 
+# DREAM-603: with a project given (twice, as parameters), the record must be that project's or nobody's; with
+# none given the condition is always true and the update is by id alone, as before.
+_OWNED = " AND (?='' OR project IS NULL OR project='' OR project=?)"
+
+
 class MemoryStore:
     def __init__(
-        self, db_path: str | Path, embedder=None, reranker=None, readonly: bool = False
+        self, db_path: str | Path, embedder=None, reranker=None, readonly: bool = False,
+        *, timeout: float = 5.0
     ):
         self.db_path = str(db_path)
         self.embedder = embedder  # optional; enables semantic (vector) recall
@@ -312,26 +333,32 @@ class MemoryStore:
         self._ann = None
         self._ann_labels: list[int] = []
         self._ann_dirty = True
+        self._ann_key = None
         if readonly:
             # A measurement must not disturb the thing measured: no directory
             # creation, no schema, no migrations, no WAL flip. SQLite enforces it.
             self._conn = sqlite3.connect(
-                f"file:{self.db_path}?mode=ro", uri=True, check_same_thread=False
+                f"file:{self.db_path}?mode=ro", uri=True, check_same_thread=False, timeout=timeout
             )
             self._conn.row_factory = sqlite3.Row
             self._mem_cols = self._memory_columns()
+            self._provenance_columns()
             return
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=timeout)
+        try:
+            self._initialize_schema()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _initialize_schema(self):
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         # WAL already survives a process crash without fsyncing every commit; FULL
         # only adds durability across an OS/power failure, and costs ~2.8ms of fsync
         # per commit — paid on every turn logged. NORMAL is the standard WAL pairing.
         self._conn.execute("PRAGMA synchronous=NORMAL")
-        # WAL allows one writer: a second Dream instance mid-consolidation should make
-        # us wait, not raise "database is locked".
-        self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.execute("PRAGMA foreign_keys=ON")
         with self._lock:
             self._conn.executescript(_SCHEMA)
@@ -339,6 +366,10 @@ class MemoryStore:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(memories)")}
             if "embedding" not in cols:
                 add_column(self._conn, "memories", "embedding", "BLOB")
+            # Derived vectors are usable only in the model/prompt/chunk space that
+            # produced them. NULL deliberately means unknown legacy provenance.
+            for table in ("memories", "memory_chunks", "memory_links"):
+                add_column(self._conn, table, "embedding_fingerprint", "TEXT")
             # Migration: curation tags each memory's facet — 'personal' (about the user,
             # always in the room) vs 'reference' (world/tech, looked up on demand);
             # '' until classified.
@@ -402,6 +433,7 @@ class MemoryStore:
                 "CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project, started_at)")
             self._conn.commit()
         self._mem_cols = self._memory_columns()
+        self._provenance_columns()
 
     # --- scope (DREAM-108) ---------------------------------------------------------------
 
@@ -456,61 +488,136 @@ class MemoryStore:
         caller outside the vector code reads. Read from the live table so a column
         added later can't silently drop out of recall results."""
         cols = [r[1] for r in self._conn.execute("PRAGMA table_info(memories)")]
-        return ", ".join(c for c in cols if c != "embedding")
+        return ", ".join(c for c in cols if c not in {"embedding", "embedding_fingerprint"})
 
     def _embed_available(self) -> bool:
         return self.embedder is not None and self.embedder.available()
 
+    def _provenance_columns(self) -> None:
+        self._index_columns = {
+            table: {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            for table in ("memories", "memory_chunks", "memory_links")
+        }
+        self._has_provenance = {
+            table: "embedding_fingerprint" in columns
+            for table, columns in self._index_columns.items()
+        }
+
+    def _embedding_fingerprint(self, embedder=None) -> str | None:
+        """None is the explicit compatibility path for old duck-typed embedders.
+        Real embedders supply their pinned model, prompts and output dimensions.
+        Chunk policy participates so a configuration change rebuilds all chunks.
+        """
+        embedder = self.embedder if embedder is None else embedder
+        identity = getattr(embedder, "fingerprint", None)
+        if not isinstance(identity, str) or not identity:
+            return None
+        policy = ["dream-memory-v1", identity, "word-chunks-v1",
+                  config.CHUNK_THRESHOLD, config.CHUNK_SIZE]
+        return hashlib.sha256(json.dumps(policy).encode()).hexdigest()
+
+    def _vector_where(self, table: str = "memories", alias: str = "") -> tuple[str, list]:
+        fingerprint = self._embedding_fingerprint()
+        if not self._has_provenance[table]:
+            return ("1=1", []) if fingerprint is None else ("0=1", [])
+        column = f"{alias + '.' if alias else ''}embedding_fingerprint"
+        return f"{column} IS ?", [fingerprint]
+
+    @staticmethod
+    def _document_vector(embedder, text: str, title: str, *, chunk=False):
+        method = getattr(embedder, "embed_document", None)
+        if callable(method):
+            return method(text, title=title)
+        return embedder.embed(text if chunk else f"{title}\n{text}")
+
+    @staticmethod
+    def _valid_vector(vector, dimension=None):
+        import numpy as np
+
+        if vector is None:
+            return None
+        try:
+            value = np.asarray(vector, dtype="float32")
+            if (value.ndim == 1 and value.size
+                    and (dimension is None or value.size == dimension)
+                    and np.isfinite(value).all() and 0 < np.linalg.norm(value) < float("inf")):
+                return value
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    def _embedding_dimension(self):
+        dimension = getattr(self.embedder, "dim", None)
+        return dimension if type(dimension) is int and dimension > 0 else None
+
+    def _blob_vector(self, blob, dimension=None):
+        import numpy as np
+
+        try:
+            return self._valid_vector(np.frombuffer(blob, dtype="float32"),
+                                      dimension or self._embedding_dimension())
+        except (TypeError, ValueError):
+            return None
+
     def _store_embedding(
         self, slug: str, title: str, body: str, body_changed: bool = True
     ) -> bool:
-        """Embed the memory (and, if long, its chunks), record its [[links]], and
-        auto-link it to nearby memories. Runs the model outside the DB lock; marks
-        the ANN index dirty. Returns whether a current vector was installed."""
-        with self._lock:
+        """Install a complete provenanced vector set, conditional on unchanged source.
+        Inference runs outside the lock. Partial/malformed output installs nothing,
+        leaving the source searchable by keywords and eligible for another backfill.
+        """
+        if self.readonly:
+            return False
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             original = self._conn.execute(
                 "SELECT id, title, body FROM memories WHERE slug=?", (slug,)
             ).fetchone()
             if original is None or (original["title"], original["body"]) != (title, body):
                 return False
-            self._store_links(slug, body, clear_auto=body_changed)
-        if not self._embed_available():
+            self._store_links(slug, body, clear_auto=body_changed, commit=False)
+        embedder = self.embedder
+        if embedder is None or not embedder.available():
             return False
-        vec = self.embedder.embed(f"{title}\n{body}")
+        fingerprint = self._embedding_fingerprint(embedder)
+        threshold, size = config.CHUNK_THRESHOLD, config.CHUNK_SIZE
+        vec = self._valid_vector(self._document_vector(embedder, body, title), self._embedding_dimension())
+        if vec is None:
+            return False
         chunk_vecs: list[tuple[int, bytes]] = []
-        if vec is not None and len(body) > config.CHUNK_THRESHOLD:
-            for i, chunk in enumerate(_chunk_text(body, config.CHUNK_SIZE)):
-                cv = self.embedder.embed(chunk)
-                if cv is not None:
-                    chunk_vecs.append((i, cv.astype("float32").tobytes()))
-        with self._lock:
+        if len(body) > threshold:
+            for i, chunk in enumerate(_chunk_text(body, size)):
+                cv = self._valid_vector(self._document_vector(embedder, chunk, title, chunk=True))
+                if cv is None or cv.shape != vec.shape:
+                    return False
+                chunk_vecs.append((i, cv.tobytes()))
+        with self._lock, self._conn:
+            # Take the SQLite writer lock before checking the source. Another store
+            # cannot edit/delete between this check and installation.
+            self._conn.execute("BEGIN IMMEDIATE")
             current = self._conn.execute(
                 "SELECT id, title, body FROM memories WHERE slug=?", (slug,)
             ).fetchone()
-            # A save/delete may finish while the optional model is working.
-            # Never attach an old vector to newer content or a reused slug.
-            if current is None or tuple(current) != tuple(original):
+            if (current is None or tuple(current) != tuple(original)
+                    or self.embedder is not embedder
+                    or self._embedding_fingerprint(embedder) != fingerprint):
                 return False
-            if vec is not None:
-                self._conn.execute(
-                    "UPDATE memories SET embedding=? WHERE slug=?",
-                    (vec.astype("float32").tobytes(), slug),
-                )
-                mid_row = self._conn.execute(
-                    "SELECT id FROM memories WHERE slug=?", (slug,)
-                ).fetchone()
-                if mid_row is not None:
-                    mid = mid_row[0]
-                    self._conn.execute("DELETE FROM memory_chunks WHERE memory_id=?", (mid,))
-                    self._conn.executemany(
-                        "INSERT INTO memory_chunks(memory_id, chunk_idx, embedding) VALUES (?,?,?)",
-                        [(mid, idx, blob) for idx, blob in chunk_vecs],
-                    )
-            self._conn.commit()
+            self._conn.execute(
+                "UPDATE memories SET embedding=?, embedding_fingerprint=? WHERE id=?",
+                (vec.tobytes(), fingerprint, current["id"]),
+            )
+            self._conn.execute("DELETE FROM memory_chunks WHERE memory_id=?", (current["id"],))
+            self._conn.executemany(
+                "INSERT INTO memory_chunks(memory_id, chunk_idx, embedding, embedding_fingerprint) "
+                "VALUES (?,?,?,?)",
+                [(current["id"], idx, blob, fingerprint) for idx, blob in chunk_vecs],
+            )
+            self._conn.execute(
+                "DELETE FROM memory_links WHERE (from_slug=? OR to_slug=?) AND auto=1", (slug, slug)
+            )
+            self._auto_link(slug, vec)
             self._ann_dirty = True
-            if vec is not None:
-                self._auto_link(slug, vec)
-        return vec is not None
+        return True
 
     def _store_links(
         self, from_slug: str, body: str, clear_auto: bool = False, *, commit: bool = True
@@ -542,16 +649,20 @@ class MemoryStore:
         upsert; never downgrades a manual link to auto."""
         import numpy as np
 
+        compatible, params = self._vector_where()
         with self._lock:
             rows = self._conn.execute(
                 "SELECT slug, embedding FROM memories "
-                "WHERE embedding IS NOT NULL AND slug != ?",
-                (slug,),
+                "WHERE embedding IS NOT NULL AND slug != ? AND " + compatible,
+                (slug, *params),
             ).fetchall()
-        if not rows:
+        candidates = [(row, self._blob_vector(row["embedding"], len(vec))) for row in rows]
+        candidates = [(row, vector) for row, vector in candidates if vector is not None]
+        if not candidates:
             return
+        rows, vectors = zip(*candidates)
         try:
-            mat = np.vstack([np.frombuffer(r["embedding"], dtype="float32") for r in rows])
+            mat = np.vstack(vectors)
             sims = mat @ np.asarray(vec, dtype="float32")
         except Exception:
             return
@@ -561,24 +672,65 @@ class MemoryStore:
             # Stale-edge cleanup already happened in _store_links (pre-embedding, both
             # directions); this only installs the fresh neighbor set.
             self._conn.executemany(
-                "INSERT OR IGNORE INTO memory_links(from_slug, to_slug, auto) VALUES (?,?,1)",
-                [(slug, n) for n in neighbors],
+                "INSERT OR IGNORE INTO memory_links(from_slug, to_slug, auto, embedding_fingerprint) VALUES (?,?,1,?)",
+                [(slug, n, self._embedding_fingerprint()) for n in neighbors],
             )
-            self._conn.commit()
 
     def backfill_embeddings(self) -> int:
-        """Embed any memories that don't have a vector yet (e.g. created before the
-        embedder was available). Returns how many were embedded."""
+        """Rebuild missing, incompatible or incomplete derived vector sets.
+        Returns installed sets, excluding failed or concurrently changed sources.
+        """
+        if self.readonly or self.embedder is None:
+            return 0
+        # DREAM-595: decide from what is stored before touching the model. `available()` loads it, and every
+        # engine start comes through here; with nothing to rebuild the model stays unloaded.
+        size_known = self._embedding_dimension() is not None
+        rows = self._rows_needing_vectors()
+        if not rows and (size_known or not self._vector_sizes_differ()):
+            return 0
         if not self._embed_available():
             return 0
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT slug, title, body FROM memories WHERE embedding IS NULL"
-            ).fetchall()
+        if not size_known and self._embedding_dimension() is not None:
+            # DREAM-595: only the loaded model knows its vector size; look again so a stored vector of
+            # another size is rebuilt, as it was when the model was loaded first.
+            rows = self._rows_needing_vectors()
         return sum(
             self._store_embedding(r["slug"], r["title"], r["body"])
             for r in rows
         )
+
+    def _rows_needing_vectors(self) -> list:
+        """Rows whose stored vector set is missing, from another embedding policy, damaged or incomplete.
+        Reads the database only; never calls the embedder's model."""
+        compatible, params = self._vector_where()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, slug, title, body, embedding, " + compatible + " AS compatible FROM memories", params
+            ).fetchall()
+            return [r for r in rows if not r["compatible"]
+                    or self._blob_vector(r["embedding"]) is None or not self._chunks_complete(r)]
+
+    def _vector_sizes_differ(self) -> bool:
+        """DREAM-595: stored vectors of the current policy that differ in size mean one of them is damaged.
+        Which one, only the model's own size tells, so the model is loaded to find out."""
+        compatible, params = self._vector_where()
+        with self._lock:
+            return self._conn.execute(
+                "SELECT COUNT(DISTINCT length(embedding)) FROM memories "
+                "WHERE embedding IS NOT NULL AND " + compatible, params
+            ).fetchone()[0] > 1
+
+    def _chunks_complete(self, row) -> bool:
+        expected = len(_chunk_text(row["body"], config.CHUNK_SIZE)) if len(row["body"]) > config.CHUNK_THRESHOLD else 0
+        compatible, params = self._vector_where("memory_chunks")
+        chunks = self._conn.execute(
+            "SELECT chunk_idx, embedding FROM memory_chunks WHERE memory_id=? AND " + compatible + " ORDER BY chunk_idx",
+            [row["id"], *params],
+        ).fetchall()
+        main = self._blob_vector(row["embedding"])
+        vectors = [self._blob_vector(r[1]) for r in chunks]
+        return ([r[0] for r in chunks] == list(range(expected)) and main is not None
+                and all(v is not None and v.shape == main.shape for v in vectors))
 
     def close(self) -> None:
         with self._lock:
@@ -615,18 +767,60 @@ class MemoryStore:
             self._conn.commit()
             return notes
 
-    def end_session(self, session_id: str, summary: str | None = None) -> None:
+    def import_session(self, session_id: str, *, title: str, project: str, started_at: str, ended_at: str,
+                       summary: str | None, turns: list[tuple[str, str, str | None, str]]) -> dict[str, Any]:
+        """DREAM-788: save a conversation that was held in another tool, with its own times. `turns` is the WHOLE
+        conversation, oldest first, as (role, content, tool_name, ts). Rows this session already holds are skipped,
+        so bringing the same conversation in again adds only what is new; nothing is deleted or rewritten. A
+        session that belongs to another project, or that holds more than `turns` now does, is left untouched and
+        refused. One transaction: all of it is saved or none. -> {'added', 'total', 'created'}"""
+        if not isinstance(project, str) or not project or not isinstance(session_id, str) or not session_id:
+            raise ValueError("An imported conversation needs its session and its project.")
+        with self._lock:
+            if self._conn.in_transaction:
+                raise RuntimeError("Cannot import a conversation while a transaction is already active")
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT project FROM sessions WHERE id=?", (session_id,)).fetchone()
+                created = row is None
+                if created:
+                    self._conn.execute(
+                        "INSERT INTO sessions(id, title, summary, started_at, ended_at, turn_count, project) "
+                        "VALUES (?,?,?,?,?,0,?)", (session_id, title, summary, started_at, ended_at, project))
+                elif (row[0] or "") != project:
+                    raise ValueError("That conversation was brought in for another project; nothing was changed.")
+                have = self._conn.execute("SELECT COUNT(*) FROM turns WHERE session_id=?", (session_id,)).fetchone()[0]
+                if have > len(turns):
+                    raise ValueError("Dream's copy of that conversation holds more than the source does now; "
+                                     "nothing was changed.")
+                new = turns[have:]
+                self._conn.executemany(
+                    "INSERT INTO turns(session_id, role, content, tool_name, ts) VALUES (?,?,?,?,?)",
+                    [(session_id, role, content, tool, ts) for role, content, tool, ts in new])
+                self._conn.execute(
+                    "UPDATE sessions SET turn_count=?, ended_at=?, summary=COALESCE(?, summary) WHERE id=?",
+                    (len(turns), ended_at, summary, session_id))
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+            return {"added": len(new), "total": len(turns), "created": created}
+
+    def end_session(self, session_id: str, summary: str | None = None, project: str | None = None) -> None:
+        """`project` (DREAM-603): when given, only a record that belongs to it, or to no project, is changed.
+        A session id two sessions were given by chance names the first one's record."""
         with self._lock:
             self._conn.execute(
-                "UPDATE sessions SET ended_at=?, summary=COALESCE(?, summary) WHERE id=?",
-                (_now(), summary, session_id),
+                "UPDATE sessions SET ended_at=?, summary=COALESCE(?, summary) WHERE id=?" + _OWNED,
+                (_now(), summary, session_id, project or "", project or ""),
             )
             self._conn.commit()
 
-    def set_session_title(self, session_id: str, title: str) -> None:
+    def set_session_title(self, session_id: str, title: str, project: str | None = None) -> None:
         with self._lock:
             self._conn.execute(
-                "UPDATE sessions SET title=? WHERE id=?", (title, session_id)
+                "UPDATE sessions SET title=? WHERE id=?" + _OWNED,
+                (title, session_id, project or "", project or ""),
             )
             self._conn.commit()
 
@@ -758,6 +952,86 @@ class MemoryStore:
             ).fetchone()
             return dict(row) if row else None
 
+    def recovery_sessions(self, project: str, current_id: str, limit: int = 200, *, background: bool = False) -> list[dict[str, Any]]:
+        """Repository-scoped nonempty chats, most recently used first, including interrupted chats."""
+        if (not isinstance(project, str) or not project or type(limit) is not int
+                or not 1 <= limit <= 500 or type(background) is not bool):
+            raise ValueError('A repository and a bounded session limit are required.')
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT s.id, s.title, s.started_at, s.ended_at, s.turn_count, "
+                "COALESCE(MAX(t.ts), s.started_at) AS updated_at, MAX(t.id) AS updated_order, "
+                "SUM(CASE WHEN t.role='user' AND (t.tool_name IS NULL OR t.tool_name NOT LIKE 'dream:%' "
+                "OR t.tool_name IN ('dream:guided', 'dream:council') OR t.tool_name LIKE 'dream:invoked:%') "
+                "THEN 1 ELSE 0 END) AS owner_turns "
+                "FROM sessions s JOIN turns t ON t.session_id=s.id "
+                "WHERE s.project=? AND s.id!=? GROUP BY s.id HAVING (owner_turns=0)=? "
+                "ORDER BY updated_at DESC, updated_order DESC, s.started_at DESC, s.id DESC LIMIT ?",
+                (project, current_id, background, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def recovery_dialogue(self, session_id: str, *, project: str, limit: int = 200) -> dict[str, Any]:
+        """Bound retained prose after origin filtering, preserving the latest real owner.
+
+        Iterate newest first without loading the full transcript. A long generated
+        tail can require scanning many rows; retained memory is at most `limit`
+        prose rows plus the latest owner and the current cursor row. The lock and
+        cursor cover one consistent read, and the project fence is part of SQL.
+        """
+        from ..core import turn_origin
+
+        if (not isinstance(project, str) or not project or type(limit) is not int
+                or not 1 <= limit <= 200):
+            raise ValueError('A repository and a bounded dialogue limit are required.')
+        turns = []
+        latest_owner = None
+        trimmed = False
+        with self._lock:
+            cursor = self._conn.execute(
+                "SELECT t.role, t.content, t.tool_name, t.ts FROM turns t "
+                "JOIN sessions s ON s.id=t.session_id WHERE t.session_id=? AND s.project=? "
+                "AND t.role IN ('user', 'assistant') ORDER BY t.id DESC",
+                (session_id, project),
+            )
+            try:
+                for row in cursor:
+                    turn = dict(row)
+                    marker, content = turn['tool_name'], turn['content']
+                    owner = (turn_origin.owner_words(marker, content)
+                             if turn['role'] == 'user' else None)
+                    generated = turn_origin.is_generated(marker, content)
+                    if owner is not None:
+                        turn = {**turn, 'content': owner, 'tool_name': None}
+                    elif generated and marker != turn_origin.RESUME:
+                        continue
+                    if (latest_owner is None and turn['role'] == 'user'
+                            and (owner is not None or not generated)):
+                        latest_owner = turn
+                    if len(turns) < limit:
+                        turns.append(turn)
+                    else:
+                        trimmed = True
+                    if trimmed and latest_owner is not None:
+                        break
+            finally:
+                cursor.close()
+        turns.reverse()
+        return {'turns': turns, 'latest_owner': latest_owner, 'trimmed': trimmed}
+
+    def session_dialogue(self, session_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        """Latest dialogue rows, excluding tool traffic before applying the limit."""
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError('Dialogue limit must be between 1 and 200.')
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT role, content, tool_name, ts FROM ("
+                "SELECT id, role, content, tool_name, ts FROM turns WHERE session_id=? "
+                "AND role IN ('user', 'assistant') ORDER BY id DESC LIMIT ?) ORDER BY id",
+                (session_id, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def session_turns(
         self, session_id: str, limit: int = 200, *, latest: bool = False
     ) -> list[dict[str, Any]]:
@@ -816,6 +1090,8 @@ class MemoryStore:
         lifecycle_error: str = "",
         updated_at: str | None = None,
         source_from_file: bool = False,
+        max_file_chars: int | None = None,
+        allowed_existing_owners: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Upsert a searchable memory; optionally persist its file before commit.
 
@@ -823,6 +1099,9 @@ class MemoryStore:
         never calls the embedder. Markdown persistence excludes the derived index.
         Omitted source_session retains existing provenance; explicit None clears
         it, allowing authoritative file sync to remove a deleted source field.
+        ``max_file_chars`` optionally limits tool-authored Markdown using the
+        final row, including retained metadata. Refusal rolls back the row before
+        any file write; imports and file synchronization remain uncapped.
 
         DREAM-108: a new memory belongs to ``project`` (default: this store's project;
         '' for a store without one). An update keeps the memory's project and is refused
@@ -840,7 +1119,12 @@ class MemoryStore:
         owner = project if project is not None else self.project
         now = updated_at or _now()
         from .longterm import memory_edit_lock
-        with memory_edit_lock() if persist_markdown else nullcontext(), self._lock, self._conn:
+        with (memory_edit_lock() if (persist_markdown or allowed_existing_owners is not None)
+              else nullcontext()) as directory, self._lock, self._conn:
+            # remember authorizes the current row and its update in one SQLite writer
+            # transaction, including moves by connections that do not take the file lock.
+            if allowed_existing_owners is not None and not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
             if not slug:  # the remember tool forwards the model's empty string as-is
                 slug = self._free_slug(kind, title, owner)
             else:
@@ -855,6 +1139,23 @@ class MemoryStore:
             existing = self._conn.execute(
                 "SELECT id, title, body, project FROM memories WHERE slug=?", (slug,)
             ).fetchone()
+            if allowed_existing_owners is not None:
+                from . import longterm
+                target = longterm.path_for({"slug": slug})
+                try:
+                    raw, _info = longterm.read_memory_entry(directory, target.name)
+                except FileNotFoundError:
+                    pass
+                else:
+                    # Do not use read_file's legacy-owner fallback: a missing
+                    # project line is not permission to replace a file.
+                    metadata, _body = longterm.parse_markdown(raw.decode("utf-8"))
+                    file_owner = metadata.get("project", "").strip()
+                    if not file_owner or file_owner not in allowed_existing_owners:
+                        raise ScopeError(f"memory {slug!r}", file_owner)
+            if (existing is not None and allowed_existing_owners is not None
+                    and (existing["project"] or "") not in allowed_existing_owners):
+                raise ScopeError(f"memory {slug!r}", existing["project"] or "")
             if (existing is not None and owner is not None and not reassign
                     and (existing["project"] or "") not in (owner, USER)):
                 raise ScopeError(f"memory {slug!r}", existing["project"] or "")
@@ -888,7 +1189,7 @@ class MemoryStore:
                      description, mem_type or default_type(kind, title, body), owner or ""),
                 )
             if content_changed and existing:
-                self._conn.execute("UPDATE memories SET embedding=NULL WHERE slug=?", (slug,))
+                self._conn.execute("UPDATE memories SET embedding=NULL, embedding_fingerprint=NULL WHERE slug=?", (slug,))
                 self._conn.execute("DELETE FROM memory_chunks WHERE memory_id=?", (existing["id"],))
                 self._ann_dirty = True
             if created_at:
@@ -914,6 +1215,14 @@ class MemoryStore:
             if persist_markdown:
                 from . import longterm
 
+                if max_file_chars is not None:
+                    rendered = longterm._render(row)
+                    if len(rendered) > max_file_chars:
+                        raise ValueError(
+                            f"{slug}: refused — this memory is {len(rendered):,} characters, "
+                            f"over the {max_file_chars:,} cap — consolidate it into fewer, "
+                            "sharper facts (or split it in two), don't shave words. Nothing was written."
+                        )
                 try:
                     path = longterm.write_markdown(row, index=False)
                 except longterm.MemoryDurabilityError as exc:
@@ -967,32 +1276,42 @@ class MemoryStore:
             row = self._conn.execute("SELECT id FROM memories WHERE slug=?", (slug,)).fetchone()
             if row is None:
                 return False
-            mid = row[0]
-            self._conn.execute("DELETE FROM memory_chunks WHERE memory_id=?", (mid,))
-            self._conn.execute(
-                "DELETE FROM memory_links WHERE from_slug=? OR to_slug=?", (slug, slug)
-            )
-            # Adjudications die with the memory — a future slug reuse must not
-            # inherit this memory's reconciliation history.
-            self._conn.execute(
-                "DELETE FROM reconciled_pairs WHERE slug_a=? OR slug_b=?", (slug, slug)
-            )
-            self._conn.execute("DELETE FROM memories WHERE id=?", (mid,))
+            self._delete_row(row[0], slug)
             self._conn.commit()
         self._ann_dirty = True
         return True
+
+    def _delete_row(self, mid: int, slug: str) -> None:
+        """One memory's rows, inside the caller's transaction: nothing is committed here (DREAM-563)."""
+        self._conn.execute("DELETE FROM memory_chunks WHERE memory_id=?", (mid,))
+        self._conn.execute(
+            "DELETE FROM memory_links WHERE from_slug=? OR to_slug=?", (slug, slug)
+        )
+        # Adjudications die with the memory — a future slug reuse must not
+        # inherit this memory's reconciliation history.
+        self._conn.execute(
+            "DELETE FROM reconciled_pairs WHERE slug_a=? OR slug_b=?", (slug, slug)
+        )
+        self._conn.execute("DELETE FROM memories WHERE id=?", (mid,))
 
     # --- links (associative graph) ------------------------------------------
 
     def linked_slugs(self, slug: str) -> list[str]:
         """Neighbors of a memory in the [[link]] graph (both directions)."""
         with self._lock:
+            link_ok, link_params = self._vector_where("memory_links", "l")
+            left_ok, left_params = self._vector_where(alias="a")
+            right_ok, right_params = self._vector_where(alias="b")
+            auto_ok = (f"{link_ok} AND {left_ok} AND {right_ok} "
+                       "AND a.embedding IS NOT NULL AND b.embedding IS NOT NULL")
             rows = self._conn.execute(
-                "SELECT to_slug AS s FROM memory_links WHERE from_slug=? "
-                "UNION SELECT from_slug AS s FROM memory_links WHERE to_slug=?",
-                (slug, slug),
+                "SELECT CASE WHEN l.from_slug=? THEN l.to_slug ELSE l.from_slug END AS s "
+                "FROM memory_links l LEFT JOIN memories a ON a.slug=l.from_slug "
+                "LEFT JOIN memories b ON b.slug=l.to_slug "
+                f"WHERE (l.from_slug=? OR l.to_slug=?) AND (l.auto=0 OR ({auto_ok})) ORDER BY s",
+                [slug, slug, slug, *link_params, *left_params, *right_params],
             ).fetchall()
-            return [r[0] for r in rows]
+            return sorted({r[0] for r in rows})
 
     def _fts_ids(
         self,
@@ -1040,13 +1359,16 @@ class MemoryStore:
 
     def _load_vectors(
         self, kind: str | None, since: str | None = None, until: str | None = None,
-        scope: tuple[str, ...] | None = None,
+        scope: tuple[str, ...] | None = None, dimension: int | None = None,
     ):
         """(labels=memory_ids, matrix) over main + chunk embeddings. One memory may
         contribute several rows (its chunks); callers aggregate by max score."""
         import numpy as np
 
-        conds, params = ["m.embedding IS NOT NULL"], []
+        if "embedding" not in self._index_columns["memories"]:
+            return [], None
+        compatible, provenance_params = self._vector_where(alias="m")
+        conds, params = ["m.embedding IS NOT NULL", compatible], list(provenance_params)
         if kind:
             conds.append("m.kind=?")
             params.append(kind)
@@ -1065,16 +1387,19 @@ class MemoryStore:
             f"SELECT m.id, m.embedding FROM memories m WHERE {where}", params
         ).fetchall()
         chunk_where = where.replace("m.embedding IS NOT NULL", "1=1")
+        chunk_compatible, chunk_params = self._vector_where("memory_chunks", "c")
         chunks = self._conn.execute(
             "SELECT c.memory_id, c.embedding FROM memory_chunks c "
-            f"JOIN memories m ON m.id=c.memory_id WHERE {chunk_where}",
-            params,
-        ).fetchall()
+            f"JOIN memories m ON m.id=c.memory_id WHERE {chunk_where} AND {chunk_compatible}",
+            [*params, *chunk_params],
+        ).fetchall() if self._index_columns["memory_chunks"] else []
         ids: list[int] = []
         vecs = []
         for mid, emb in list(main) + list(chunks):
-            ids.append(mid)
-            vecs.append(np.frombuffer(emb, dtype="float32"))
+            vector = self._blob_vector(emb, dimension)
+            if vector is not None:
+                ids.append(mid)
+                vecs.append(vector)
         if not ids:
             return [], None
         try:
@@ -1087,7 +1412,8 @@ class MemoryStore:
         threshold, exact brute-force is used instead (and is faster). Kindless only."""
         if len(ids) <= config.ANN_THRESHOLD:
             return None
-        if self._ann is not None and not self._ann_dirty and len(self._ann_labels) == len(ids):
+        key = (tuple(ids), hashlib.sha256(mat.tobytes()).digest(), self._embedding_fingerprint())
+        if self._ann is not None and not self._ann_dirty and self._ann_key == key:
             return self._ann
         try:
             import hnswlib
@@ -1099,6 +1425,7 @@ class MemoryStore:
             idx.set_ef(min(len(ids), 128))
             self._ann = idx
             self._ann_labels = list(ids)
+            self._ann_key = key
             self._ann_dirty = False
             return idx
         except Exception:
@@ -1115,7 +1442,7 @@ class MemoryStore:
     ) -> list[int]:
         if query_vec is None:
             return []
-        ids, mat = self._load_vectors(kind, since, until, scope)
+        ids, mat = self._load_vectors(kind, since, until, scope, dimension=len(query_vec))
         if not ids:
             return []
         try:
@@ -1236,12 +1563,16 @@ class MemoryStore:
         scope = self._scope(scope)
         until = self._normalize_until(until)
         time_scoped = bool(since or until)
-        query_vec = self.embedder.embed(query) if self._embed_available() else None
+        embedder = self.embedder
+        fingerprint = self._embedding_fingerprint()
+        query_method = getattr(embedder, "embed_query", None) or getattr(embedder, "embed", None)
+        query_vec = self._valid_vector(query_method(query)) if self._embed_available() else None
         rerank_on = self.reranker is not None and self.reranker.available()
         pool = max(config.RERANK_CANDIDATES, limit) if rerank_on else limit * 3
         with self._lock:
             fts_ids = self._fts_ids(query, kind, pool, since, until, scope)
-            vec_ids = self._vector_ids(query_vec, kind, pool, since, until, scope)
+            vec_ids = (self._vector_ids(query_vec, kind, pool, since, until, scope)
+                       if self.embedder is embedder and self._embedding_fingerprint() == fingerprint else [])
             if fts_ids and vec_ids:
                 ordered = self._rrf(fts_ids, vec_ids)
             else:
@@ -1332,14 +1663,56 @@ class MemoryStore:
             finally:
                 self._conn.set_progress_handler(None, 0)
 
+    def _active_vector_ids(self, filters: str, params: list, query_vec) -> list[int]:
+        """Bounded SQL-ranked candidates; caller owns the lock and VM budget.
+        Only exact-sized compatible blobs enter Python. No source text is decoded
+        before the shared 64-row/256-KiB result preflight.
+        """
+        import numpy as np
+
+        compatible, provenance = self._vector_where(alias="m")
+        chunk_compatible, chunk_provenance = self._vector_where("memory_chunks", "c")
+        byte_size = query_vec.size * 4
+        if not 0 < byte_size <= 65536:
+            return []
+        query_norm = float(np.linalg.norm(query_vec))
+
+        def cosine(blob):
+            value = self._blob_vector(blob, query_vec.size)
+            if value is None:
+                return -1.0
+            return float(np.dot(value, query_vec) / (np.linalg.norm(value) * query_norm))
+
+        self._conn.create_function("dream_memory_cosine", 1, cosine)
+        try:
+            union = ("SELECT m.id, dream_memory_cosine(m.embedding) AS score FROM memories m "
+                     f"WHERE {filters} AND {compatible} AND length(m.embedding)=?")
+            values = [*params, *provenance, byte_size]
+            if self._index_columns["memory_chunks"]:
+                union += (" UNION ALL SELECT m.id, dream_memory_cosine(c.embedding) AS score "
+                          "FROM memory_chunks c JOIN memories m ON m.id=c.memory_id "
+                          f"WHERE {filters} AND {compatible} AND {chunk_compatible} "
+                          "AND length(c.embedding)=?")
+                values += [*params, *provenance, *chunk_provenance, byte_size]
+            return [r[0] for r in self._conn.execute(
+                "SELECT id FROM (" + union + ") WHERE score>=? GROUP BY id "
+                f"ORDER BY MAX(score) DESC, id LIMIT {_ACTIVE_CANDIDATES}", [*values, ACTIVE_MEMORY_MIN_COSINE],
+            )]
+        finally:
+            self._conn.create_function("dream_memory_cosine", 1, None)
+
     def search_active_memories(self, query: str, kind=None, limit=8, since=None,
                                until=None, scope=_DEFAULT, max_bytes=262144):
-        """Bounded keyword evidence only, without models, links or recency fallback.
+        """Bounded hybrid evidence with lifecycle checks and no recency fallback.
 
-        Reads at most 64 candidates / 256 KiB. Lifecycle exclusions are explicit;
-        conflicts remain visible. Oversized facts stay available through ordinary
-        memory APIs. SQLite work is capped at two million VM steps and raises on
-        exhaustion instead of reporting a fabricated empty result.
+        Rank at most 256 candidates and read them in order until ``limit`` are eligible;
+        return at most ``max_bytes`` and read at most 1 MiB of rows in all (DREAM-558:
+        64 ineligible records ranked first used to hide every eligible one, and records
+        that were not returned used up the byte allowance). Optional query inference occurs
+        outside the DB lock, only with compatible stored vectors. Semantic cosine
+        >=0.5 is a provisional admission threshold, not calibrated confidence.
+        No reranker, link expansion, access writes or automatic embedding backfill.
+        SQLite work is capped at two million VM steps; exhaustion raises.
         """
         from .curation import active_status, lifecycle_json, MAX_MEMORY_BYTES
         if not isinstance(query, str) or not query.strip() or len(query) > MAX_RECALL_QUERY_CHARS:
@@ -1349,51 +1722,86 @@ class MemoryStore:
         if type(max_bytes) is not int or not 1 <= max_bytes <= 262144:
             raise ValueError("invalid active byte budget")
         match = _fts_query(query)
-        if match is None:
-            return []
-        where, params = self._scope_sql("m.project", self._scope(scope))
-        sql = ("SELECT m.id FROM memories_fts JOIN memories m ON m.id=memories_fts.rowid "
-               "WHERE memories_fts MATCH ? AND " + self._memory_size_sql("m") + "<=?" + where)
-        params = [match, min(MAX_MEMORY_BYTES, max_bytes), *params]
+        where, scoped_params = self._scope_sql("m.project", self._scope(scope))
+        filters = self._memory_size_sql("m") + "<=?" + where
+        params = [min(MAX_MEMORY_BYTES, max_bytes), *scoped_params]
         for field, value, op in (("kind", kind, "="), ("created_at", since, ">="),
                                  ("created_at", self._normalize_until(until), "<=")):
             if value:
-                sql += f" AND m.{field}{op}?"
+                filters += f" AND m.{field}{op}?"
                 params.append(value)
-        sql += " ORDER BY bm25(memories_fts)*(0.5+m.salience), m.id LIMIT 64"
+        embedder = self.embedder
+        fingerprint = self._embedding_fingerprint()
+        query_vec = None
+        steps = 0
+        def budget():
+            nonlocal steps
+            steps += 1
+            return int(steps > 2000)
+        # An empty/unbuilt index must remain a keyword-only read; this also avoids
+        # loading an optional model just to discover there is nothing to compare.
+        if embedder is not None and "embedding" in self._index_columns["memories"]:
+            compatible, provenance = self._vector_where(alias="m")
+            with self._lock:
+                self._conn.set_progress_handler(budget, 1000)
+                try:
+                    indexed = self._conn.execute(
+                        f"SELECT 1 FROM memories m WHERE {filters} AND {compatible} "
+                        "AND m.embedding IS NOT NULL LIMIT 1", [*params, *provenance],
+                    ).fetchone()
+                finally:
+                    self._conn.set_progress_handler(None, 0)
+            if indexed:
+                try:
+                    if embedder.available():
+                        method = getattr(embedder, "embed_query", None) or embedder.embed
+                        query_vec = self._valid_vector(method(query), self._embedding_dimension())
+                except Exception:
+                    # Optional model failure leaves the established keyword path.
+                    query_vec = None
+        if match is None and query_vec is None:
+            return []
         with self._lock:
-            steps = 0
-            def budget():
-                nonlocal steps
-                steps += 1
-                return int(steps > 2000)
             self._conn.set_progress_handler(budget, 1000)
             try:
-                ids = [r[0] for r in self._conn.execute(sql, params)]
-                out, used = [], 0
+                ids = []
+                if match:
+                    sql = ("SELECT m.id FROM memories_fts JOIN memories m ON m.id=memories_fts.rowid "
+                           f"WHERE memories_fts MATCH ? AND {filters} "
+                           f"ORDER BY bm25(memories_fts)*(0.5+m.salience), m.id LIMIT {_ACTIVE_CANDIDATES}")
+                    ids = [r[0] for r in self._conn.execute(sql, [match, *params])]
+                if (query_vec is not None and self.embedder is embedder
+                        and self._embedding_fingerprint() == fingerprint):
+                    semantic_ids = self._active_vector_ids(filters, params, query_vec)
+                    ids = self._rrf(ids, semantic_ids)[:_ACTIVE_CANDIDATES]
+                out, used, read = [], 0, 0
                 for mid in ids:
                     selected = self._conn.execute(
-                        f"SELECT {self._mem_cols} FROM memories WHERE id=? AND "
-                        + self._memory_size_sql() + "<=?",
-                        (mid, min(MAX_MEMORY_BYTES, max_bytes - used)),
+                        f"SELECT {self._mem_cols} FROM memories m WHERE id=? AND {filters} AND "
+                        + self._memory_size_sql("m") + "<=?",
+                        (mid, *params, min(MAX_MEMORY_BYTES, max_bytes - used)),
                     ).fetchone()
                     if selected is None:
                         continue
                     row = dict(selected)
                     size = len(json.dumps(row, ensure_ascii=False).encode('utf-8'))
-                    if used + size > max_bytes:
-                        break
-                    used += size
+                    read += size
+                    if read > _ACTIVE_READ_BYTES:
+                        break                    # the bound on the work, returned or not
                     try:
                         target_slug = json.loads(lifecycle_json(row.get('lifecycle'))).get('superseded_by')
                     except ValueError:
                         target_slug = None
                     target = self.lifecycle_target(target_slug) if target_slug else None
                     status = active_status(row, target=target)
-                    if status in ('eligible', 'conflict'):
-                        if status == 'conflict':
-                            row['lifecycle_conflict'] = True
-                        out.append(row)
+                    if status not in ('eligible', 'conflict'):
+                        continue                 # DREAM-558: not returned, so not charged to the allowance
+                    if used + size > max_bytes:
+                        break
+                    used += size
+                    if status == 'conflict':
+                        row['lifecycle_conflict'] = True
+                    out.append(row)
                     if len(out) == limit:
                         break
                 return out
@@ -1422,7 +1830,7 @@ class MemoryStore:
             raise ValueError(f"limit must be an integer from 1 to {MAX_RECALL_RESULTS}")
         alternative_queries = _bounded_alternative_queries(query, alternative_queries)
         scope = self._scope(scope)
-        # Active recall is keyword-only and shares a fixed byte allowance across
+        # Active recall shares a fixed byte allowance across
         # primary/alternative searches. Legacy browsing keeps its existing API.
         def search(q):
             if active:
@@ -1579,28 +1987,61 @@ class MemoryStore:
             )
             self._conn.commit()
 
-    def merge_duplicates(self, threshold: float | None = None) -> "MergeResult":
+    def merge_duplicates(self, threshold: float | None = None, scope: Any = _DEFAULT, *,
+                         persist_markdown: bool = False) -> "MergeResult":
         """Merge near-duplicate memories of the same kind (cosine ≥ threshold).
         Duplicates are grouped into connected-component clusters; each cluster collapses ONCE into its highest-salience
         survivor, combining every member's unique body and unioning tags, and the rest are
         deleted. Cluster-then-collapse avoids the stale-snapshot corruption of pairwise
         merging. Returns which survivors changed and which slugs were dropped so the caller
         can keep the markdown mirror in sync. Only memories of ONE project merge with each
-        other (DREAM-108): a duplicate in another project is that project's."""
+        other (DREAM-108): a duplicate in another project is that project's.
+
+        DREAM-560: only memories in ``scope`` are considered (default: this store's project and
+        user-wide ones; another project's wait for its own session). A memory with any lifecycle
+        entry -- invalidated, expiring, superseded, unreadable -- or that another memory names as
+        its replacement never merges: merging one hid a valid fact or brought an invalidated one
+        back. And each cluster is applied only if none of its members changed since it was read
+        (``_apply_merge``); a changed cluster waits for the next pass.
+
+        DREAM-685: with ``persist_markdown`` each cluster's rows and Markdown files change together under the
+        memory edit lock, and the caller has nothing left to mirror. Without it this is database-only, as before."""
+        from .curation import lifecycle_json
         empty = MergeResult(0, [], [])
-        if not self._embed_available():
+        if self.readonly or not self._embed_available():
             return empty
         threshold = config.MERGE_THRESHOLD if threshold is None else threshold
         # Episodic memories are excluded: two sessions can read near-identically and
         # still be distinct events — time individuates them, similarity doesn't.
+        compatible, params = self._vector_where()
+        where, scoped = self._scope_sql("project", self._scope(scope))
         with self._lock:
             rows = [
                 dict(r)
                 for r in self._conn.execute(
-                    "SELECT id, slug, kind, title, body, tags, salience, embedding, project "
-                    "FROM memories WHERE embedding IS NOT NULL AND kind != 'episodic'"
+                    "SELECT id, slug, kind, title, body, tags, salience, embedding, project, lifecycle, "
+                    "lifecycle_error FROM memories WHERE embedding IS NOT NULL AND kind != 'episodic' AND "
+                    + compatible + where, [*params, *scoped]
                 ).fetchall()
             ]
+            replacements: set[str] = set()
+            for r in self._conn.execute("SELECT lifecycle FROM memories WHERE lifecycle LIKE '%superseded_by%'"):
+                try:
+                    target = json.loads(lifecycle_json(r[0])).get("superseded_by")
+                except ValueError:
+                    continue
+                if target:
+                    replacements.add(target)
+
+        def plain(r: dict[str, Any]) -> bool:
+            if r.get("lifecycle_error") or r["slug"] in replacements:
+                return False
+            try:
+                return set(json.loads(lifecycle_json(r.get("lifecycle")))) <= {"version", "reason"}
+            except ValueError:
+                return False
+
+        rows = [r for r in rows if self._blob_vector(r["embedding"]) is not None and plain(r)]
         if len(rows) < 2:
             return empty
         clusters = self._similarity_clusters(rows, threshold)
@@ -1609,6 +2050,8 @@ class MemoryStore:
 
         updated: list[str] = []
         deleted: list[str] = []
+        to_embed: list[tuple[str, str, str]] = []
+        skipped, error = 0, ""
         for members in clusters:
             group = [rows[i] for i in members]
             survivor = max(group, key=lambda m: m["salience"])
@@ -1627,17 +2070,157 @@ class MemoryStore:
                     t = t.strip()
                     if t and t not in tag_order:
                         tag_order.append(t)
-            self.upsert_memory(
-                kind=survivor["kind"], title=survivor["title"], body=body,
-                slug=survivor["slug"], tags=",".join(tag_order), salience=survivor["salience"],
-                project=survivor["project"] or "",
-            )
+            problems: list[str] = []
+            try:
+                removed = self._apply_merge(group, survivor, body, ",".join(tag_order), persist_markdown, problems)
+            except (sqlite3.Error, ValueError, OSError) as exc:
+                # What was applied so far is still returned: a database-only caller must mirror it to the Markdown
+                # files, or the next start would bring a dropped memory back.
+                error = f"{type(exc).__name__}: {exc}"[:300]
+                break
+            if removed is None:
+                skipped += 1
+                continue
             updated.append(survivor["slug"])
-            for m in group:
-                if m["id"] != survivor["id"]:
-                    self.delete_memory(m["slug"])
-                    deleted.append(m["slug"])
-        return MergeResult(len(deleted), updated, deleted)
+            deleted.extend(removed)
+            if body != survivor["body"]:
+                to_embed.append((survivor["slug"], survivor["title"], body))
+            if problems:                        # DREAM-685: applied, but a file's durability is unconfirmed
+                error = problems[0]
+                break
+        for slug, title, body in to_embed:      # inference, outside every lock
+            try:
+                self._store_embedding(slug, title, body, body_changed=False)
+            except Exception:
+                pass                            # keyword search still finds it; the next backfill embeds it
+        return MergeResult(len(deleted), updated, deleted, skipped, error)
+
+    def _apply_merge(self, group: list[dict[str, Any]], survivor: dict[str, Any], body: str,
+                     tags: str, persist_markdown: bool = False,
+                     problems: list[str] | None = None) -> list[str] | None:
+        """Write one cluster's merge, unless a member changed since ``group`` was read (DREAM-560, DREAM-563).
+
+        ONE transaction under SQLite's writer lock (BEGIN IMMEDIATE), which another Dream process cannot hold at
+        the same time: the members are checked against what was read, the survivor is written and the others are
+        removed, then it commits -- or none of it happens. A cluster in which a member changed, or which another
+        memory has meanwhile named as its replacement, is left alone (None). Returns the slugs removed.
+
+        DREAM-685, ``persist_markdown``: the whole of it runs under the memory edit lock (file lock, then store
+        lock, as every persisted write). Every member must have exactly one file that says what its row says
+        (``longterm.merge_member_files``, ``file_agrees``); otherwise the cluster is left alone. The merged file
+        is staged and synced before the transaction and put in the survivor's place inside it, before the
+        commit, only while that file is still the bytes that were read; the merged-away files are removed after
+        the commit, each only if it is still the bytes that were read. Stopping at any point leaves either the
+        old state or files the next start reads back: never a lost memory."""
+        from .curation import lifecycle_json
+        from . import longterm
+
+        def unchanged(m: dict[str, Any]) -> bool:
+            now = self._conn.execute(
+                "SELECT " + ", ".join(_MERGE_FIELDS) + " FROM memories WHERE id=? AND slug=?", (m["id"], m["slug"])
+            ).fetchone()
+            return now is not None and all((now[k] or "") == (m.get(k) or "") for k in _MERGE_FIELDS)
+
+        def named_as_replacement() -> bool:
+            slugs = {m["slug"] for m in group}
+            for row in self._conn.execute("SELECT lifecycle FROM memories WHERE lifecycle LIKE '%superseded_by%'"):
+                try:
+                    if json.loads(lifecycle_json(row[0])).get("superseded_by") in slugs:
+                        return True
+                except ValueError:
+                    continue
+            return False
+
+        def written(row_id: int) -> tuple[dict[str, Any] | None, Any]:
+            """A member's whole row, and what it would write to its file (with the two provenance fields the file
+            does not show): what must not have changed between the reads below and the transaction."""
+            row = self._conn.execute(f"SELECT {self._mem_cols} FROM memories WHERE id=?", (row_id,)).fetchone()
+            if row is None:
+                return None, None
+            row = dict(row)
+            try:
+                return row, (longterm._render(row), row.get("source_from_file"), row.get("source_session"))
+            except ValueError:
+                return None, None                    # a lifecycle error: not a row to merge
+
+        with (longterm.memory_edit_lock() if persist_markdown else nullcontext()), self._lock:
+            stamp, staged, unconfirmed = _now(), None, None
+            on_disk: dict[str, Any] = {}
+            before: dict[int, Any] = {}
+            if persist_markdown:
+                # DREAM-688: everything slow is done here, before the transaction: the directory scan, one read of
+                # each member's file, the comparison with its row, and the merged file staged and synced.
+                on_disk = longterm.merge_member_files([m["slug"] for m in group])
+                if on_disk is None:
+                    return None
+                for m in group:
+                    row, shown = written(m["id"])
+                    if row is None or not longterm.file_agrees(row, on_disk[m["slug"]][2]):
+                        return None                  # edited by hand since the last sync: the file wins
+                    before[m["id"]] = (row, shown)
+                merged = {**before[survivor["id"]][0], "body": body, "tags": tags, "updated_at": stamp}
+                if not merged.get("description"):
+                    # DREAM-693: a description line the file has of its own (it equals the derived one, or the
+                    # file would not agree with its row) is written back as it was.
+                    merged["description"] = on_disk[survivor["slug"]][2].get("description") or ""
+                staged = longterm.stage_markdown(on_disk[survivor["slug"]][0], longterm._render(merged))
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+            except BaseException:
+                longterm.discard_staged(staged)
+                raise
+            try:
+                if (not all(unchanged(m) for m in group) or named_as_replacement()
+                        or any(written(row_id)[1] != shown for row_id, (_, shown) in before.items())):
+                    self._conn.rollback()
+                    longterm.discard_staged(staged)
+                    return None
+                changed = body != survivor["body"]
+                self._conn.execute("UPDATE memories SET body=?, tags=?, updated_at=? WHERE id=?",
+                                   (body, tags, stamp, survivor["id"]))
+                if changed:
+                    # As upsert_memory does for a changed body: the old vector and past adjudications no longer
+                    # describe it.
+                    self._conn.execute("UPDATE memories SET embedding=NULL, embedding_fingerprint=NULL WHERE id=?",
+                                       (survivor["id"],))
+                    self._conn.execute("DELETE FROM memory_chunks WHERE memory_id=?", (survivor["id"],))
+                    self._conn.execute("DELETE FROM reconciled_pairs WHERE slug_a=? OR slug_b=?",
+                                       (survivor["slug"], survivor["slug"]))
+                self._store_links(survivor["slug"], body, clear_auto=changed, commit=False)
+                removed: list[str] = []
+                for m in group:
+                    if m["id"] != survivor["id"]:
+                        self._delete_row(m["id"], m["slug"])
+                        removed.append(m["slug"])
+                if persist_markdown:
+                    self._conn.execute("UPDATE memories SET source_from_file=1 WHERE id=?", (survivor["id"],))
+                    path, digest = on_disk[survivor["slug"]][:2]
+                    try:
+                        # In place (a hand-given name stays the memory's one file), and only while the file is
+                        # still the bytes that were merged: a save that landed meanwhile is never overwritten.
+                        longterm.publish_staged(staged, path, digest)
+                    except longterm.MemoryVersionError:
+                        self._conn.rollback()
+                        longterm.discard_staged(staged)
+                        return None
+                    except longterm.MemoryDurabilityError as exc:
+                        unconfirmed = exc            # the file holds the merge; keep the rows in step
+                    staged = None
+                self._conn.commit()
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                longterm.discard_staged(staged)
+                raise
+            if persist_markdown:
+                if unconfirmed is None:
+                    longterm.remove_merged_files([on_disk[slug][:2] for slug in removed if slug in on_disk])
+                elif problems is not None:
+                    # The merged-away files stay: if the merged file did not survive a power cut, the next
+                    # start still has every fact, and merges them again.
+                    problems.append(str(unconfirmed)[:300])
+        self._ann_dirty = True
+        return removed
 
     @staticmethod
     def _similarity_clusters(
@@ -1707,19 +2290,22 @@ class MemoryStore:
         if not self._embed_available():
             return []
         where, params = self._scope_sql("project", self._scope(scope))
+        compatible, provenance_params = self._vector_where()
         with self._lock:
             rows = [
                 dict(r)
                 for r in self._conn.execute(
                     "SELECT id, slug, kind, title, body, tags, salience, updated_at, "
                     "embedding, project FROM memories "
-                    "WHERE embedding IS NOT NULL AND kind != 'episodic'" + where, params
+                    "WHERE embedding IS NOT NULL AND kind != 'episodic'" + where + " AND " + compatible,
+                    [*params, *provenance_params]
                 ).fetchall()
             ]
             seen = {
                 (r[0], r[1])
                 for r in self._conn.execute("SELECT slug_a, slug_b FROM reconciled_pairs")
             }
+        rows = [r for r in rows if self._blob_vector(r["embedding"]) is not None]
         if len(rows) < 2:
             return []
         clusters = self._similarity_clusters(
@@ -1889,18 +2475,54 @@ class MemoryStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def split_note(self, note_id: int, size: int) -> int:
+        """Replace one unconsolidated working note longer than ``size`` by parts that fit, each a note of its
+        own in the same session (DREAM-566). Returns how many parts it became; 0 when there was nothing to do.
+        One transaction: the note is there whole, or its parts are."""
+        room = max(200, size - 40)        # the '[part k of n] ' label rides inside the size
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT session_id, note, ts, project, consolidated FROM working_notes WHERE id=?", (note_id,)
+                ).fetchone()
+                if row is None or row["consolidated"] or len(row["note"]) <= size:
+                    self._conn.rollback()
+                    return 0
+                text = row["note"]
+                parts = [text[i:i + room] for i in range(0, len(text), room)]
+                self._conn.execute("DELETE FROM working_notes WHERE id=?", (note_id,))
+                self._conn.executemany(
+                    "INSERT INTO working_notes(session_id, note, ts, project) VALUES (?,?,?,?)",
+                    [(row["session_id"], f"[part {k} of {len(parts)}] {part}", row["ts"], row["project"])
+                     for k, part in enumerate(parts, 1)])
+                self._conn.commit()
+                return len(parts)
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+
     def mark_notes_consolidated_ids(self, ids: list[int]) -> None:
         """Mark exactly these note rows consolidated — used to retire only the
         stray notes actually shown to (and folded by) a completed consolidation."""
         if not ids:
             return
         with self._lock:
-            placeholders = ",".join("?" * len(ids))
-            self._conn.execute(
-                f"UPDATE working_notes SET consolidated=1 WHERE id IN ({placeholders})",
-                list(ids),
-            )
-            self._conn.commit()
+            ids = list(ids)
+            try:
+                for start in range(0, len(ids), 500):      # a long session's compaction notes can be many
+                    chunk = ids[start:start + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    self._conn.execute(
+                        f"UPDATE working_notes SET consolidated=1 WHERE id IN ({placeholders})", chunk)
+                self._conn.commit()
+            except BaseException:
+                # DREAM-582: all of them or none. An earlier batch left pending here was committed later by
+                # whatever used the connection next.
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
 
     # --- self-built tool provenance -------------------------------------------
 

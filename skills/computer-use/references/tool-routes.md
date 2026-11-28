@@ -9,7 +9,7 @@ new controls. In another harness, map the capabilities to its listed tools.
 | Workspace HTML artifact, private inspection | `show_html`, then `eval_js` for DOM/state and `save_screenshot` for captures | Hidden preview has no network. It is not the user's open browser. |
 | Artifact the user currently sees in Studio | `eval_js_user_view`; `screenshot_user_view` when private preview cannot reproduce its state | Studio must be connected with an artifact open. This does not inspect native app chrome or other windows. |
 | Read a live URL | `browse` with optional `screenshot` and `wait_selector` | Returns readable text and possibly a screenshot path. Its schema supplies no click/type controls. It does not establish access to another browser's signed-in session. |
-| Inspect saved pixels | `see(path)` when listed and image input works | A saved path or image metadata is not visual inspection. Disabled or failing vision leaves visual checks unverified. |
+| Inspect saved pixels | `view_image(path)` when listed and image input works | A saved path or image metadata is not visual inspection. Disabled or failing vision leaves visual checks unverified. |
 | Control a live browser or native desktop | Listed `computer_open`, `computer_observe`, `computer_action`, or another connected controller | Discover the actual schema/capabilities. Studio DOM tools do not provide desktop control or browser login sessions. |
 | Deliver a workspace HTML preview | `show_to_user(path)` for a draft; `done(path)` for final HTML | `show_html` alone is private. Check the delivery response; a queued presentation does not prove the user saw it. |
 
@@ -24,7 +24,7 @@ keyboard accessibility or native-dialog behavior.
 `save_screenshot` requires `path` and a nonempty `steps` list, plus exactly one of
 `save_path` or `in_memory_png_key`. For one saved capture, use `steps:[{}]` and a
 workspace-relative `.png`, `.jpg` or `.jpeg` path. Inspect the returned path with
-`see`. An in-memory key is not a disk path for `see`. `multi_screenshot` requires
+`view_image`. An in-memory key is not a disk path for `view_image`. `multi_screenshot` requires
 JavaScript in every step. Capture only states useful for the task.
 
 `screenshot_user_view` serializes the visible artifact's live DOM and form values

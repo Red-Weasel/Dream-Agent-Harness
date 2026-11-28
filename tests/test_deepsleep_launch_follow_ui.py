@@ -6,22 +6,47 @@ from playwright.async_api import expect
 from test_deepsleep_ui import board_page, add, STATIC
 
 
+MODELS = {'anthropic': 'opus-fixture', 'codex': 'codex-fixture', 'antigravity': 'gemini-fixture'}
+
+
+async def new_terminal(page):
+    """The New terminal dialog, open, with its provider and experience choices showing. A terminal is named here
+    before it opens (the nickname was a field in the top bar)."""
+    await page.get_by_role('button', name='Add terminal', exact=True).click()
+    dialog = page.get_by_role('dialog', name='New terminal', exact=True)
+    if not await dialog.locator('.ds-terminal-advanced').evaluate('node => node.open'):
+        await dialog.locator('.ds-terminal-advanced > summary').click()
+    return dialog, dialog.get_by_label('Nickname (optional)', exact=True)
+
+
+async def add_named(page, title, provider='anthropic'):
+    dialog, name = await new_terminal(page)
+    await dialog.get_by_label('New terminal provider').select_option(provider)
+    await dialog.get_by_label('Terminal experience').select_option('dream')
+    await dialog.get_by_role('combobox', name='New terminal model', exact=True).select_option(MODELS[provider])
+    await name.fill(title)
+    await dialog.get_by_role('button', name='Create terminal', exact=True).click()
+    await expect(dialog).not_to_be_visible()
+
+
 async def test_two_claude_names_before_open_and_failed_create_keeps_draft(board_page):
     page, api, errors = board_page
-    name = page.get_by_label('New terminal name', exact=True)
     for title in ('Claude · Research', 'Claude · Review'):
-        await name.fill(title)
-        await add(page)
-        await expect(name).to_have_value('')
+        await add_named(page, title)
     assert [n['title'] for n in api.state['nodes']] == ['Claude · Research', 'Claude · Review']
     await expect(page.locator('.ds-node h2')).to_have_text(['Claude · Research', 'Claude · Review'])
     await page.get_by_role('button', name='Plan a group task').click()
-    assert await page.get_by_label('Synthesis terminal').locator('option').all_text_contents() == ['Claude · Research', 'Claude · Review']
+    assert await page.get_by_label('Synthesis terminal').locator('option').all_text_contents() == ['Choose collector…', 'Claude · Research', 'Claude · Review']   # nothing is chosen for the owner
     await page.get_by_role('button', name='Close group task').click()
     api.fail = 'create'
+    dialog, name = await new_terminal(page)
+    await expect(name).to_have_value('')                                 # the last name went with its terminal
+    await dialog.get_by_label('New terminal provider').select_option('anthropic')
+    await dialog.get_by_label('Terminal experience').select_option('dream')
+    await dialog.get_by_role('combobox', name='New terminal model', exact=True).select_option(MODELS['anthropic'])
     await name.fill('Claude · Kept after failure')
-    await page.get_by_role('button', name='Add terminal', exact=True).click()
-    await expect(page.locator('.ds-feedback')).to_contain_text('not sent')
+    await dialog.get_by_role('button', name='Create terminal', exact=True).click()
+    await expect(page.locator('.ds-feedback, .ds-dialog-status').filter(has_text='not sent').first).to_be_visible()
     await expect(name).to_have_value('Claude · Kept after failure')
     assert len(api.state['nodes']) == 2 and not errors
     await page.screenshot(path='/tmp/dream282-terminal-names.png')
@@ -30,17 +55,25 @@ async def test_two_claude_names_before_open_and_failed_create_keeps_draft(board_
 async def test_duplicate_titles_disambiguate_receivers_without_changing_pane_titles(board_page):
     page, api, errors = board_page
     for _ in range(2):
-        await page.get_by_label('New terminal name', exact=True).fill('Research')
-        await add(page)
+        await add_named(page, 'Research')
     await expect(page.locator('.ds-node h2')).to_have_text(['Research', 'Research'])
+    # a group task runs only over links that exist: Out on the participant to In on the collector, made first
+    await page.locator('[data-node="node-1"] [aria-label="Link from Research"]').click()
+    await page.locator('[data-node="node-2"] [aria-label="Link to Research"]').click()
+    await expect(page.locator('.ds-wire')).to_have_count(1)
     await page.get_by_role('button', name='Plan a group task').click()
     receiver = page.get_by_label('Synthesis terminal')
-    assert await receiver.locator('option').all_text_contents() == ['Research · node-1', 'Research · node-2']
-    await page.get_by_label('Research terminals').select_option('node-1')
+    assert await receiver.locator('option').all_text_contents() == ['Choose collector…', 'Research · node-1', 'Research · node-2']
+    # the participants are ticked in a list now (it was a multi-select); only the first one researches
+    for node, ticked in (('node-1', True), ('node-2', False)):
+        await page.locator(f'.ds-participant-list input[value="{node}"]').set_checked(ticked)
     await receiver.select_option('node-2')
     await page.get_by_label('Group task prompt').fill('Controlled routing fixture')
     await page.get_by_role('button', name='Run group task', exact=True).click()
-    await expect(page.get_by_role('button', name='Run group task', exact=True)).to_be_enabled()
+    for _ in range(150):                                                # the dialog closes on success; wait for the request itself
+        if any(call['action'] == 'group' for call in api.calls):
+            break
+        await page.wait_for_timeout(20)
     group = next(call for call in api.calls if call['action'] == 'group')
     assert group['targets'] == ['node-1'] and group['synthesis_target'] == 'node-2'
     assert not errors
@@ -123,18 +156,22 @@ async def test_owned_ptys_named_before_launch_and_dream_stream_follows(tmp_path,
                 await page.route('**/assets/vendor/xterm.js', lambda route: route.fulfill(
                     content_type='text/javascript', body=(STATIC / 'vendor/xterm.js').read_text() + capture))
                 await page.goto(url.replace('/#', '/?companion=1#'))
-                await page.get_by_role('button', name='Go to DeepSleep', exact=True).click()
+                await page.get_by_role('button', name='Go to Factory', exact=True).click()
                 for title in ('Claude · Research', 'Claude · Review'):
-                    await page.get_by_label('New terminal provider', exact=True).select_option('anthropic')
-                    await page.get_by_label('Terminal experience', exact=True).select_option('native')
-                    await page.get_by_label('New terminal name', exact=True).fill(title)
-                    await page.get_by_role('button', name='Add terminal', exact=True).click()
-                    await expect(page.get_by_label('New terminal name', exact=True)).to_have_value('')
+                    dialog, name = await new_terminal(page)
+                    await dialog.get_by_label('New terminal provider').select_option('anthropic')
+                    await dialog.get_by_label('Terminal experience').select_option('native')
+                    await name.fill(title)
+                    await dialog.get_by_role('button', name='Create terminal', exact=True).click()
+                    await expect(dialog).not_to_be_visible()
                 await eventually(lambda: len(server._board().nodes) == 2 and all(n.state == 'ready' for n in server._board().nodes.values()))
                 await expect(page.locator('.ds-node h2')).to_have_text(['Claude · Research', 'Claude · Review'])
-                await page.get_by_label('New terminal provider', exact=True).select_option('machx')
-                await page.get_by_label('New terminal name', exact=True).fill('Dream · Stream')
-                await page.get_by_role('button', name='Add terminal', exact=True).click()
+                dialog, name = await new_terminal(page)
+                await expect(name).to_have_value('')                     # the last name went with its terminal
+                await dialog.get_by_label('New terminal provider').select_option('machx')
+                await name.fill('Dream · Stream')
+                await dialog.get_by_role('button', name='Create terminal', exact=True).click()
+                await expect(dialog).not_to_be_visible()
                 await page.wait_for_function('fixtureTerminals.length===3 && bufferText(2).includes("you")')
                 board = server._board()
                 await eventually(lambda: len(board.nodes) == 3 and all(n.state == 'ready' for n in board.nodes.values()))

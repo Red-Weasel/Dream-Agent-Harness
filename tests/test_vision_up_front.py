@@ -45,7 +45,7 @@ def test_machx_follows_the_engine_report(reported, state):
                                 else 'MachX reported no vision capability for this model')
 
 
-def test_the_owners_profile_setting_wins_over_the_report(monkeypatch):
+def test_profile_on_cannot_enable_unsupported_local_model(monkeypatch):
     machx_provider = get_provider('machx')
     monkeypatch.setenv('DREAM_VISION', '0')
     with session_options({}, 'fixture', capabilities=caps(True)):
@@ -54,7 +54,7 @@ def test_the_owners_profile_setting_wins_over_the_report(monkeypatch):
     monkeypatch.setenv('DREAM_VISION', '1')
     with session_options({}, 'fixture', capabilities=caps(False)):
         vision = session_vision(machx_provider, resolve_profile(machx_provider, None, model='fixture'), 'fixture')
-    assert vision == {'state': 'on', 'enabled': True, 'source': 'Profile setting'}
+    assert vision == {'state': 'off', 'enabled': False, 'source': 'MachX capability report'}
 
 
 def test_other_providers_keep_their_declared_default_and_a_rejection_reads_off():

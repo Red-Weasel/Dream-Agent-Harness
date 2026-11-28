@@ -7,7 +7,7 @@ from dataclasses import fields
 
 from .cli_discovery import locate_command
 from .moe import MoeConfig
-from .model_catalog import model_choices, model_efforts
+from .model_catalog import model_choices, model_efforts, encoded_antigravity_effort
 from .profiles import shown
 from .providers import PROVIDERS
 
@@ -65,13 +65,13 @@ def parse_config(data: object) -> MoeConfig:
     if len(set(advisors)) != len(advisors):
         raise ConfigError('advisors', 'Advisors must be unique')
     concurrency = data.get('max_concurrency', 3)
-    timeout = data.get('timeout_seconds', 90.0)
+    timeout = data.get('timeout_seconds')
     legal = data.get('legal_review', False)
     models = data.get('advisor_models', {})
     if type(concurrency) is not int or not 1 <= concurrency <= 32:
         raise ConfigError('max_concurrency', 'Council concurrency must be an integer from 1 to 32')
-    if type(timeout) not in (int, float) or not 0 < timeout <= 3600 or not math.isfinite(timeout):
-        raise ConfigError('timeout_seconds', 'Council timeout must be a finite number above 0 and at most 3600 seconds')
+    if timeout is not None and (type(timeout) not in (int, float) or not 0 < timeout <= 3600 or not math.isfinite(timeout)):
+        raise ConfigError('timeout_seconds', 'Council timeout must be null (provider default) or a finite number above 0 and at most 3600 seconds')
     if type(legal) is not bool:
         raise ConfigError('legal_review', 'Legal review must be true or false')
     if not isinstance(models, dict) or any(key not in advisors for key in models):
@@ -86,7 +86,7 @@ def parse_config(data: object) -> MoeConfig:
         _at('orchestrator_effort', validate_effort, main, main_effort, structural_only=True)
     for key, value in efforts.items():
         _at(f'advisor_efforts.{key}', validate_effort, key, value, models.get(key), structural_only=True)
-    return MoeConfig(main, list(advisors), concurrency, float(timeout), legal, models,
+    return MoeConfig(main, list(advisors), concurrency, None if timeout is None else float(timeout), legal, models,
                      main_effort, dict(efforts))
 
 
@@ -116,7 +116,7 @@ def provider_choices(*, model=None, capabilities=None) -> list[dict]:
                            'Requires Linux CLI 0.52.0 and nonconflicting plain JSON settings.')
         if key == 'antigravity':
             note += ' Native CLI permissions apply; plan is guidance, not read-only containment. Shared tools require native permission approval.'
-            effort_note = 'Antigravity CLI1.3.0 effort; model support is validated by agy. Reduced effort does not disable Gemini thinking.'
+            effort_note = 'Gemini CLI variants select their thinking level through the model ID. No separate effort switch is sent for those variants.'
         choices.append(dict(key=key, label=provider.label, available=available, note=note,
                             efforts=levels, effort_note=effort_note, models=model_choices(key),
                             model_note=('Codex cache or bundled model suggestions; account access is not checked.'
@@ -149,9 +149,14 @@ def effort_choices(provider: str, model=None, capabilities=None) -> list[str]:
 
 
 def validate_effort(provider: str, value: object, model=None, *, structural_only=False,
-                    capabilities=None) -> str:
+                    capabilities=None) -> str | None:
     # Main model is a separate request field; exact local validation happens at
     # configure time. Persisted config validation never assumes model readiness.
+    encoded = encoded_antigravity_effort(model) if provider == 'antigravity' else None
+    if encoded and isinstance(value, str) and value == encoded:
+        # Preserve a legacy redundant selection without emitting a rejected flag.
+        # A conflicting level still fails below; never substitute another model.
+        return None
     levels = effort_choices(provider, model, capabilities)
     if structural_only and provider == 'machx':
         from ..local.settings import BY_NAME

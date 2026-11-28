@@ -1,34 +1,30 @@
-"""DREAM-120 (fix list #91 and #92), two gate rounds.
+"""Latest dialogue, project evidence and guidance survive explicit local recovery.
 
-#91: /resume showed a session's FIRST turns as its "recent exchange" (`session_turns` reads from the start), so on
-2026-09-24 the restored model began a 123-row session's work again from its opening exchange. The priming prompt now
-carries the session's LAST turns (and the owner's last request when tool records fill them), the workspace's real state
--- PLAN.md's status line and phases, the newest files the session's file tools wrote or edited, rebuilt from the
-transcript through DREAM-113's FileLedger -- naming the folder when the session ran in another project.
-#92: the task-guidance selector picked frontend-design for that restore prompt (a modelling plan uses its words:
-"distinctive", "aesthetic", "look and feel"). A RESUME priming prompt selects nothing. The gate's first round found that
-the live-Blender server is registered at every desktop session start (Engine.start), so a rule keyed on the blender__*
-tools being OFFERED narrowed frontend-design in every session; the rule keys on Blender being USED -- a blender__* call
-made this session (Engine.tools_used) or Blender / a .blend file named in the request -- and a session that merely
-offers the tools selects exactly as pristine. The task_guidance event says what matched.
+DREAM-352 restores bounded context without a provider turn. The source transcript
+stays intact, generated notes stay excluded, and foreign workspaces are refused.
 """
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from rich.console import Console
 
 from dream import config
-from dream.core import turn_origin
+from dream.core import turn_origin, session_recovery, profiles
+from dream.core.backends.openai_compat import OpenAICompatBackend
+from dream.core.providers import PROVIDERS
+from copy import deepcopy
 from dream.core.backends.base import Event
 from dream.memory import project as project_memory
 from dream.memory.store import MemoryStore
 from dream.skills import loader
 from dream.skills.selection import select_for_task
 from dream.tui import app as app_mod
-from test_task_guidance_integration import engine  # noqa: F401
+from test_task_guidance_integration import engine as _guidance_engine
+
+engine = _guidance_engine
 
 BLENDER_TOOLS = ("blender__get_scene_info", "blender__execute_blender_code", "read_file", "write_file")  # offered at every desktop session
 BLENDER_CALL = "blender__execute_blender_code"
@@ -73,8 +69,12 @@ def curated():
 
 
 @pytest.fixture
-def store(tmp_path):
+def store(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "SESSIONS_DIR", tmp_path / "sessions")
+    monkeypatch.setattr(config, "MEMORY_DIR", tmp_path / "memory")
+    monkeypatch.setattr(profiles, "settings_path", lambda: tmp_path / "settings.json")
     s = MemoryStore(tmp_path / "memory.db")
+    s.project = project_memory.project_key(tmp_path)
     yield s
     s.close()
 
@@ -86,19 +86,29 @@ def rows(store, session_id, n):
         store.add_turn(session_id, "user" if i % 2 else "assistant", f"row {i}")
 
 
-def resume_app(store, workspace):
-    """App._resume's App: the store, the workspace, a recording console, and `_ask` replaced by a recorder of the
-    prompt and the origin it was sent under."""
-    app = app_mod.App.__new__(app_mod.App)
-    app.engine = SimpleNamespace(store=store, session_id="current", workspace=workspace)
-    app.renderer = SimpleNamespace(console=Console(record=True))
-    sent = []
+def recovery_engine(store, workspace):
+    """Real stored dialogue and HTTP context; every provider request is forbidden."""
+    store.start_session("current", project=project_memory.project_key(workspace))
+    backend = OpenAICompatBackend(provider=PROVIDERS['openai'], model='fixture',
+        system_prompt='Keep owner instructions.', tools=[], permission_cb=None,
+        profile=profiles.PROFILES['balanced'])
+    def forbidden(*args, **kwargs):
+        pytest.fail('Local resume must not request a model turn')
+    backend.ask = forbidden
+    return SimpleNamespace(store=store, session_id="current", workspace=workspace, backend=backend)
 
-    async def _ask(prompt, **_):
-        sent.append((prompt, turn_origin.current.get()))
-        return True
-    app._ask = _ask
-    return app, sent
+
+def restored(engine, identifier):
+    before = deepcopy(engine.backend.messages)
+    source = engine.store.session_turns(identifier, limit=10000)
+    result = session_recovery.resume(engine, identifier)
+    assert result['source_session_id'] == identifier
+    assert engine.store.session_turns(identifier, limit=10000) == source
+    assert json.loads(Path(result['archive']).read_text())['messages'] == before
+    assert engine.backend.messages[-1]['name'] == 'dream_recovery_instruction'
+    marker = engine.store.session_turns(engine.session_id)[-1]
+    assert marker['tool_name'] == turn_origin.RESUME
+    return engine.backend.messages[-1]['content']
 
 
 class BlenderThenReplies:
@@ -132,77 +142,67 @@ def test_session_turns_latest_gives_the_last_n_rows_oldest_first(store):
     assert len(store.session_turns("s", latest=True)) == 50
 
 
-async def test_resume_shows_the_sessions_last_ten_rows_in_order_under_its_marker(store, tmp_path):
+def test_resume_shows_the_whole_saved_conversation_in_order_under_its_marker(store, tmp_path):
+    # It was the last ten rows (#91). The owner's rule since 2026-11-14: a model brought into a conversation is
+    # given all of it that fits, oldest first, ending with the newest, and told how many of how many it holds.
     rows(store, "old", 50)
-    app, sent = resume_app(store, tmp_path)
-    await app._resume("old")
-    ((prompt, origin),) = sent
-    shown = [line for line in prompt.splitlines() if line.startswith(("- user: row", "- assistant: row"))]
-    assert [line.split("row ")[1] for line in shown] == [str(i) for i in range(41, 51)]
-    assert "- user: row 1\n" not in prompt and "row 40" not in prompt
-    assert f"Latest exchange (the session's last {app_mod.RESUME_TURNS} turns, oldest first):" in prompt
-    assert app_mod.RESUME_TURNS == 10
-    assert prompt.startswith("[context restored from a previous session") and origin == turn_origin.RESUME
+    prompt = restored(recovery_engine(store, tmp_path), "old")
+    shown = [line for line in prompt.splitlines() if line.startswith(("user: row", "assistant: row"))]
+    assert [line.split("row ")[1] for line in shown] == [str(i) for i in range(1, 51)]
+    assert "50 of 50 saved messages" in prompt
+    assert prompt.startswith("[Saved conversation for reference.")
+    assert "Await the owner's next message" in prompt
 
 
-async def test_resume_states_the_plan_and_the_newest_files(store, tmp_path):
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    (ws / "PLAN.md").write_text(PLAN, encoding="utf-8")
+def test_resume_keeps_bounded_plan_and_newest_file_receipts(store, tmp_path):
+    (tmp_path / "PLAN.md").write_text(PLAN, encoding="utf-8")
     store.start_session("old", "Earlier work")
     store.add_turn("old", "user", "Model the shell")
-    for i in range(1, 16):                       # 15 writes: only the newest RESUME_FILES are listed
+    # Each call is followed by its recorded result, as the Engine logs them (DREAM-569 pairs them).
+    for i in range(1, 16):
         store.add_turn("old", "tool_use", json.dumps({"path": f"parts/part{i:02d}.py", "content": "x"}), "write_file")
-    store.add_turn("old", "tool_use", json.dumps({"path": "parts/part15.py", "old_string": "x", "new_string": "y"}),
-                   "str_replace_edit")
-    # a long write_file: the Engine logs json.dumps(input)[:2000], so the row is not JSON any more
+        store.add_turn("old", "tool_result", f"Wrote 1 chars to parts/part{i:02d}.py", "write_file")
+    store.add_turn("old", "tool_use", json.dumps({"path": "parts/part15.py", "old_string": "x", "new_string": "y"}), "str_replace_edit")
+    store.add_turn("old", "tool_result", "Edited parts/part15.py: 1 replacement(s).", "str_replace_edit")
     store.add_turn("old", "tool_use", json.dumps({"path": "build/assemble.py", "content": "#" * 5000})[:2000], "write_file")
+    store.add_turn("old", "tool_result", "Wrote 5000 chars to build/assemble.py", "write_file")
     store.add_turn("old", "tool_use", json.dumps({"command": "ls"}), "run_bash")
     store.add_turn("old", "tool_result", "ok", "run_bash")
     store.add_turn("old", "assistant", "Assembled.")
-    app, sent = resume_app(store, ws)
-    await app._resume("old")
-    ((prompt, _),) = sent
-    assert "PLAN.md in the workspace (" in prompt
-    assert "Status: ● done · ◐ in progress · ○ not started — updated 2026-09-24 23:10 by Dream" in prompt
-    assert "## ● 1. Reference analysis" in prompt and "## ◐ 2. Body blockout" in prompt and "## ○ 3. Materials" in prompt
-    assert "measure the references" not in prompt and "Summary" not in prompt      # steps and summaries stay in the file
-    assert "wrote or edited in the workspace," in prompt
+    prompt = restored(recovery_engine(store, tmp_path), "old")
+    assert "Current workspace PLAN.md" in prompt
+    assert "Status: ● done · ◐ in progress · ○ not started" in prompt
+    for phase in ("## ● 1. Reference analysis", "## ◐ 2. Body blockout", "## ○ 3. Materials"):
+        assert phase in prompt
+    assert "Saved file-operation receipts" in prompt
     files = [line for line in prompt.splitlines() if line.startswith("- ") and " — " in line]
     assert files[:3] == ["- build/assemble.py — wrote", "- parts/part15.py — wrote, edited", "- parts/part14.py — wrote"]
-    assert len(files) == app_mod.RESUME_FILES == 12
+    assert len(files) == 12
     assert "part03.py" not in prompt and "part01.py" not in prompt
-    assert prompt.index("PLAN.md") < prompt.index("- build/assemble.py") < prompt.index("Assembled.")
+    assert "Assembled." in prompt
 
 
-async def test_resume_without_a_plan_or_writes_says_nothing_of_them(store, tmp_path):
+def test_resume_without_a_plan_or_writes_says_nothing_of_them(store, tmp_path):
     rows(store, "old", 4)
-    app, sent = resume_app(store, tmp_path)
-    await app._resume("old")
-    ((prompt, _),) = sent
-    assert "PLAN.md" not in prompt and "wrote or edited" not in prompt and "last 4 turns" in prompt
+    prompt = restored(recovery_engine(store, tmp_path), "old")
+    assert "PLAN.md" not in prompt and "file-operation receipts" not in prompt
+    assert all(f"row {i}" in prompt for i in range(1,5))
 
 
-async def test_resume_of_another_projects_session_names_that_projects_folder(store, tmp_path):
-    """`/resume <id>` may name a session of another project (DREAM-108 keys): its PLAN.md is the one Dream recorded a
-    workspace for, and the prompt names that folder -- the model's tools resolve against THIS workspace, so a bare
-    relative path would point at the wrong files (the gate's note)."""
+def test_resume_refuses_another_projects_session_without_changing_live_context(store, tmp_path):
     here, there = tmp_path / "here", tmp_path / "there"
     here.mkdir()
     there.mkdir()
-    (there / "PLAN.md").write_text("Status: ● done · ◐ in progress · ○ not started — updated 2026-09-24 by Dream\n"
-                                   "## ◐ 1. Over there\n", encoding="utf-8")
-    (here / "PLAN.md").write_text("Status: here\n## ○ 1. Over here\n", encoding="utf-8")
-    key = project_memory.register(there)
-    store.start_session("far", "Earlier work", project=key)
+    (there / "PLAN.md").write_text("Status: over there\n## ◐ 1. Other project\n", encoding="utf-8")
+    store.start_session("far", "Earlier work", project=project_memory.project_key(there))
     store.add_turn("far", "user", "Carry on")
     store.add_turn("far", "tool_use", json.dumps({"path": "parts/wing.py", "content": "x"}), "write_file")
-    app, sent = resume_app(store, here)
-    await app._resume("far")
-    ((prompt, _),) = sent
-    folder = there.resolve()
-    assert f"PLAN.md in {folder} (" in prompt and "## ◐ 1. Over there" in prompt and "Over here" not in prompt
-    assert f"wrote or edited in {folder}," in prompt and f"- {folder}/parts/wing.py — wrote" in prompt
+    instance = recovery_engine(store, here)
+    original = deepcopy(instance.backend.messages)
+    with pytest.raises(ValueError, match="another or unknown workspace"):
+        session_recovery.resume(instance, "far")
+    assert instance.backend.messages == original
+    assert store.session_turns(instance.session_id) == []
 
 
 def test_the_plan_excerpt_counts_phases_not_file_lines(tmp_path):
@@ -215,34 +215,25 @@ def test_the_plan_excerpt_counts_phases_not_file_lines(tmp_path):
     assert app_mod._plan_excerpt(tmp_path / "missing.md") == []
 
 
-async def test_resume_keeps_the_owners_last_request_when_tool_rows_fill_the_latest_turns(store, tmp_path):
-    """The gate's note: the latest turns are the last ten rows of any role, so in a tool-heavy session the owner's last
-    request falls outside them; it is put first. A prompt Dream wrote (a marked progress-guard note) is not it."""
+def test_resume_keeps_owner_request_when_tool_rows_fill_the_latest_turns(store, tmp_path):
     store.start_session("busy", "Earlier work")
     store.add_turn("busy", "user", "Model the shell")
     store.add_turn("busy", "user", "[Dream progress guard] act now", "dream:progress_guard")
     for i in range(12):
         store.add_turn("busy", "tool_use", json.dumps({"code": f"step {i}"}), BLENDER_CALL)
         store.add_turn("busy", "tool_result", "ok", BLENDER_CALL)
-    app, sent = resume_app(store, tmp_path)
-    await app._resume("busy")
-    ((prompt, _),) = sent
-    exchange = prompt.split("Latest exchange (", 1)[1]
-    assert exchange.startswith("the owner's last request, then the session's last 10 turns, oldest first):\n"
-                               "- user: Model the shell\n- tool_use: ")
-    assert "progress guard" not in prompt and exchange.count("\n- ") == 11
+    prompt = restored(recovery_engine(store, tmp_path), "busy")
+    assert "user: Model the shell" in prompt
+    assert "progress guard" not in prompt and "tool_use:" not in prompt and "tool_result:" not in prompt
 
 
-async def test_the_owners_request_is_found_only_within_the_scanned_rows(store, tmp_path):
-    """RESUME_SCAN rows are read back: a request older than that is absent and the header does not claim it."""
+def test_owner_request_is_kept_even_when_older_than_the_former_tool_scan_limit(store, tmp_path):
     store.start_session("deep", "Earlier work")
     store.add_turn("deep", "user", "Model the shell")
     for i in range(app_mod.RESUME_SCAN + 5):
         store.add_turn("deep", "tool_use", json.dumps({"code": f"step {i}"}), BLENDER_CALL)
-    app, sent = resume_app(store, tmp_path)
-    await app._resume("deep")
-    ((prompt, _),) = sent
-    assert "Model the shell" not in prompt and "Latest exchange (the session's last 10 turns, oldest first):" in prompt
+    prompt = restored(recovery_engine(store, tmp_path), "deep")
+    assert "user: Model the shell" in prompt and "tool_use:" not in prompt
 
 
 # --- #92: the selector on a restore prompt, and in Blender work ---------------------------------------------------
@@ -263,7 +254,8 @@ async def test_the_restore_prompt_selects_no_guidance(engine):
     engine.tool_names = list(BLENDER_TOOLS)
     with turn_origin.generated(turn_origin.RESUME):
         events = await _drain(engine.ask(MODELLING_RESTORE))
-    assert engine.backend.prompts == [MODELLING_RESTORE] and engine.backend.prepared == [()]
+    assert engine.backend.prompts == [MODELLING_RESTORE + '\n\n' + engine._runtime_context_note()]
+    assert engine.backend.prepared == [()]
     assert not any(e.kind == "system" and "workflow" in str(e.data).lower() for e in events)
     assert _guidance_events(engine) == []
     # the control: the same words as the owner's own message do select (nothing of Blender used or named yet)
@@ -331,3 +323,125 @@ async def test_the_task_guidance_event_says_what_matched(engine):
     matched = [e["matched"] for e in _guidance_events(engine)]
     assert matched[0] == {"frontend-design": "distinctive"}
     assert matched[1]["coding"] == "explicit"
+
+
+# --- DREAM-569 (second Codex audit): the receipts say what really happened ---
+
+def test_a_refused_write_and_an_unconfirmed_one_are_not_listed_as_done(store, tmp_path):
+    from dream.core.transcript import TOOL_ERROR_MARK
+    store.start_session("old", "Earlier work")
+    store.add_turn("old", "user", "Save the results")
+    store.add_turn("old", "tool_use", json.dumps({"path": "ok.txt", "content": "fine"}), "write_file")
+    store.add_turn("old", "tool_result", "Wrote 4 chars to ok.txt", "write_file")
+    store.add_turn("old", "tool_use", json.dumps({"path": "result.txt", "content": "x"}), "write_file")
+    store.add_turn("old", "tool_result", TOOL_ERROR_MARK + "Dream checkpoint authority and saved originals cannot "
+                   "be written by file tools.", "write_file")
+    store.add_turn("old", "tool_use", json.dumps({"path": "notes.md", "old_string": "a", "new_string": "b"}), "str_replace_edit")
+    store.add_turn("old", "tool_result", TOOL_ERROR_MARK + "old_string matches 0 time(s)", "str_replace_edit")
+    store.add_turn("old", "tool_use", json.dumps({"path": "cut.txt", "content": "y"}), "write_file")   # the session died here
+    store.add_turn("old", "assistant", "Saved.")
+    prompt = restored(recovery_engine(store, tmp_path), "old")
+    files = [line for line in prompt.splitlines() if line.startswith("- ") and " — " in line]
+    assert files == ["- cut.txt — wrote (outcome not recorded)", "- notes.md — edit failed",
+                     "- result.txt — write failed", "- ok.txt — wrote"]
+    assert 'a call the tool refused says "failed"' in prompt
+
+
+def test_results_of_calls_made_together_pair_with_their_calls_in_order(store, tmp_path):
+    from dream.core.transcript import TOOL_ERROR_MARK
+    store.start_session("old", "Earlier work")
+    store.add_turn("old", "user", "Write both")
+    store.add_turn("old", "tool_use", json.dumps({"path": "first.txt", "content": "1"}), "write_file")
+    store.add_turn("old", "tool_use", json.dumps({"path": "second.txt", "content": "2"}), "write_file")
+    store.add_turn("old", "tool_result", "Wrote 1 chars to first.txt", "write_file")
+    store.add_turn("old", "tool_result", TOOL_ERROR_MARK + "ENOSPC", "write_file")
+    store.add_turn("old", "assistant", "Done.")
+    prompt = restored(recovery_engine(store, tmp_path), "old")
+    files = [line for line in prompt.splitlines() if line.startswith("- ") and " — " in line]
+    assert files == ["- second.txt — write failed", "- first.txt — wrote"]
+
+
+def test_the_transcript_marks_a_failed_tool_result():
+    from dream.core.transcript import TOOL_ERROR_MARK, result_excerpt
+    assert result_excerpt("Wrote 3 chars", False) == "Wrote 3 chars"
+    assert result_excerpt("No file at x", True) == TOOL_ERROR_MARK + "No file at x"
+    assert result_excerpt("x" * 10_000, True).startswith(TOOL_ERROR_MARK)          # the mark survives the bound
+
+
+def test_one_result_for_two_writes_made_together_belongs_to_the_first(store, tmp_path):
+    """DREAM-582: the session stopped after the first result. The second write's outcome is not known."""
+    store.start_session("old", "Earlier work")
+    store.add_turn("old", "user", "Write both")
+    store.add_turn("old", "tool_use", json.dumps({"path": "first.txt", "content": "1"}), "write_file")
+    store.add_turn("old", "tool_use", json.dumps({"path": "second.txt", "content": "2"}), "write_file")
+    store.add_turn("old", "tool_result", "Wrote 1 chars to first.txt", "write_file")
+    prompt = restored(recovery_engine(store, tmp_path), "old")
+    files = [line for line in prompt.splitlines() if line.startswith("- ") and " — " in line]
+    assert files == ["- second.txt — wrote (outcome not recorded)", "- first.txt — wrote"]
+
+
+def test_a_write_interrupted_in_one_turn_is_not_credited_with_a_later_turns_result(store, tmp_path):
+    """DREAM-585: the abandoned write stays unconfirmed; the later one is the one that was written."""
+    store.start_session("old", "Earlier work")
+    store.add_turn("old", "user", "Write the draft")
+    store.add_turn("old", "tool_use", json.dumps({"path": "abandoned.txt", "content": "1"}), "write_file")   # cut off here
+    store.add_turn("old", "user", "Try again, to another file")
+    store.add_turn("old", "tool_use", json.dumps({"path": "finished.txt", "content": "2"}), "write_file")
+    store.add_turn("old", "tool_result", "Wrote 1 chars to finished.txt", "write_file")
+    store.add_turn("old", "assistant", "Done.")
+    prompt = restored(recovery_engine(store, tmp_path), "old")
+    files = [line for line in prompt.splitlines() if line.startswith("- ") and " — " in line]
+    assert files == ["- finished.txt — wrote", "- abandoned.txt — wrote (outcome not recorded)"]
+
+
+def test_many_later_messages_do_not_push_the_file_receipts_out(store, tmp_path, monkeypatch):
+    """DREAM-588: the owner's messages were read with the file rows and counted against their limit."""
+    from dream.core import handoff
+    monkeypatch.setattr(handoff, "_LEDGER_ROWS", 6)
+    store.start_session("old", "Earlier work")
+    store.add_turn("old", "user", "Write the draft")
+    store.add_turn("old", "tool_use", json.dumps({"path": "draft.txt", "content": "1"}), "write_file")
+    store.add_turn("old", "tool_result", "Wrote 1 chars to draft.txt", "write_file")
+    for i in range(20):
+        store.add_turn("old", "user", f"follow-up question {i}")
+        store.add_turn("old", "assistant", f"answer {i}")
+    prompt = restored(recovery_engine(store, tmp_path), "old")
+    files = [line for line in prompt.splitlines() if line.startswith("- ") and " — " in line]
+    assert files == ["- draft.txt — wrote"]
+
+
+def test_a_row_limit_that_falls_inside_a_turn_does_not_credit_an_unanswered_call(store, tmp_path, monkeypatch):
+    """DREAM-590: the limit kept the second call and the FIRST call's result; the unanswered second write was
+    listed as done. The oldest turn is read to its start."""
+    from dream.core import handoff
+    monkeypatch.setattr(handoff, "_LEDGER_ROWS", 2)
+    store.start_session("old", "Earlier work")
+    store.add_turn("old", "user", "Write both files")
+    store.add_turn("old", "tool_use", json.dumps({"path": "a.txt", "content": "1"}), "write_file")
+    store.add_turn("old", "tool_use", json.dumps({"path": "b.txt", "content": "2"}), "write_file")
+    store.add_turn("old", "tool_result", "Wrote 1 chars to a.txt", "write_file")
+    prompt = restored(recovery_engine(store, tmp_path), "old")
+    files = [line for line in prompt.splitlines() if line.startswith("- ") and " — " in line]
+    assert files == ["- b.txt — wrote (outcome not recorded)", "- a.txt — wrote"]
+
+
+def test_an_over_long_turn_is_left_out_rather_than_paired_by_guess(store, tmp_path, monkeypatch):
+    """DREAM-590/591: a turn too long to read to its start. As the LAST turn its kept rows credited a result to
+    the wrong call; with a later message only that later turn is listed."""
+    from dream.core import handoff
+    monkeypatch.setattr(handoff, "_LEDGER_ROWS", 2)
+    store.start_session("old", "Earlier work")
+    store.add_turn("old", "user", "Write four files")
+    for name in "abcd":
+        store.add_turn("old", "tool_use", json.dumps({"path": f"{name}.txt", "content": "1"}), "write_file")
+    store.add_turn("old", "tool_result", "Wrote 1 chars to a.txt", "write_file")
+
+    def files():
+        prompt = restored(recovery_engine(store, tmp_path), "old")
+        return [line for line in prompt.splitlines() if line.startswith("- ") and " — " in line]
+
+    assert files() == []                                        # d.txt was listed as written
+    store.add_turn("old", "user", "And one more")
+    store.add_turn("old", "tool_use", json.dumps({"path": "e.txt", "content": "1"}), "write_file")
+    assert files() == ["- e.txt — wrote (outcome not recorded)"]
+

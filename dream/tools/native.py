@@ -16,6 +16,7 @@ from . import mirror
 from .context import ctx, err, ok
 
 _MAX_READ = 200_000
+_TAIL_READ = 48_000    # DREAM-536: bytes of a flooding command's ENDING kept beside its first _MAX_READ
 _BASH_TIMEOUT = 1800   # seconds; the owner, 2026-10-11 (was 120)
 
 
@@ -75,16 +76,46 @@ async def read_file(args: dict[str, Any]) -> dict[str, Any]:
         return err(f"Could not read {raw}: {type(e).__name__}: {e}")
 
 
+# What ends a line for str.splitlines once CR and CRLF have been read as LF (DREAM-585).
+_LINE_END = re.compile('[\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]')
+
+
 def _read_lines(p, start_line: int, line_count: int) -> str:
     """Lines [start_line, start_line + line_count) of a text file, 1-based, with a hint that
     says where the block sits and where the next one starts."""
-    lines = p.read_text(encoding='utf-8', errors='replace').splitlines(keepends=True)
-    total = len(lines)
+    # DREAM-571: read the lines that are shown, not the whole file into a list of all its lines (twenty lines of
+    # a 1 GiB log decoded and split the whole log). The rest is only counted, a megabyte at a time.
+    # DREAM-582: the same lines as before -- CRLF and a bare CR read as a line end (and come back as LF), and
+    # the Unicode separators end a line too -- but taken a line at a time, never as one list of the whole file.
     start = max(1, start_line)
-    end = min(total, start + max(1, line_count) - 1)
+    wanted = start + max(1, line_count) - 1
+    # DREAM-585: a megabyte of text at a time. A line outside the range is only counted, never held: one huge
+    # line further down the file used to be loaded whole to return a few lines above it.
+    kept: list[str] = []
+    piece: list[str] = []          # the parts so far of a wanted line that spans chunks
+    total = 0                      # lines that have ended
+    open_line = False
+    with open(p, 'r', encoding='utf-8', errors='replace') as fh:       # universal newlines, as read_text
+        while chunk := fh.read(1 << 20):
+            at = 0
+            for found in _LINE_END.finditer(chunk):
+                if start <= total + 1 <= wanted:
+                    piece.append(chunk[at:found.end()])
+                    kept.append(''.join(piece))
+                    piece = []
+                total += 1
+                at = found.end()
+            open_line = at < len(chunk)
+            if open_line and start <= total + 1 <= wanted:
+                piece.append(chunk[at:])
+    if open_line:                  # the last line has no line end
+        total += 1
+        if start <= total <= wanted:
+            kept.append(''.join(piece))
+    end = min(total, wanted)
     if start > total:
         return f"[lines {start}-{start} of {total}: past the end of file]"
-    body = ''.join(lines[start - 1:end])
+    body = ''.join(kept)
     if not body.endswith('\n'):
         body += '\n'
     tail = 'end of file' if end >= total else f'next: start_line={end + 1}'
@@ -95,8 +126,7 @@ def _read_lines(p, start_line: int, line_count: int) -> str:
     "write_file",
     "Write (create or overwrite) a text file; `append` adds to its end (write big "
     "files in ~300-line parts). An .html, .svg or .md you write opens in the user's preview panel. "
-    "For a design deliverable, `asset` registers it as a "
-    "version of that named asset (see register_assets); omit for support files.",
+    "`asset` registers a design deliverable as a version of that asset (see register_assets); omit for support files.",
     {
         "type": "object",
         "properties": {
@@ -121,11 +151,20 @@ async def write_file(args: dict[str, Any]) -> dict[str, Any]:
     p = _resolve(raw)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        if append:
-            with p.open("a", encoding="utf-8") as f:
-                f.write(content)
-        else:
-            p.write_text(content, encoding="utf-8")
+        # DREAM-590: the write's locks are taken here, with the event loop running while it waits for another
+        # Dream process. Waiting inside the write stopped the window and every other conversation for up to
+        # ten seconds. A free lock is taken at once, so nothing changes in the ordinary case.
+        from .safe_write import append_text, replace_text, write_turn
+        async with write_turn(p):
+            if append:
+                append_text(p, content)           # under the same locks as any other write
+            else:
+                # DREAM-567: write_text opened (and so emptied) the file before encoding the content; content
+                # that could not be encoded left an existing file empty.
+                replace_text(p, str(content), translate_newlines=True)
+    except UnicodeEncodeError as e:
+        return err(f"content contains a character that cannot be written as UTF-8 (position {e.start}: "
+                   f"{e.object[e.start:e.start + 1]!r}), usually a broken \\u escape. Nothing was written.")
     except Exception as e:
         return err(f"{type(e).__name__}: {e}")
     mirror.file_written(p)   # the shown page reloads in the owner's pane (DREAM-104)
@@ -236,8 +275,7 @@ def _describe_run(command: str, rc: int, text: str) -> str:
     "edits, runs without asking in Auto; read with read_file/list_dir/grep instead). There is no "
     "sandbox: the command runs on this computer, in the workspace, with the user's normal access, "
     "network and local services included. Installed skills' script folders are at $UA_SKILLS. "
-    "Avoid '2>/dev/null': suppressing errors hides the reason a "
-    "command did nothing, which is the single most common way to get stuck.",
+    "Avoid '2>/dev/null': it hides why a command did nothing.",
     {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
 )
 async def run_bash(args: dict[str, Any]) -> dict[str, Any]:
@@ -249,7 +287,8 @@ async def run_bash(args: dict[str, Any]) -> dict[str, Any]:
     try:
         from ..core.execution import current_execution, execute_bash
         result, _ = await execute_bash(
-            command, current_execution(ctx().workspace), timeout=_BASH_TIMEOUT, max_output=_MAX_READ)
+            command, current_execution(ctx().workspace), timeout=_BASH_TIMEOUT, max_output=_MAX_READ,
+            keep_tail=_TAIL_READ)
     except ExecutionUnavailable as e:
         return err(f"{type(e).__name__}: {e}\n"
                    "Execution prerequisite unavailable. Rewriting the command will not resolve "
@@ -260,8 +299,8 @@ async def run_bash(args: dict[str, Any]) -> dict[str, Any]:
     # stat); the newest image the call wrote shows in the owner's pane (DREAM-111).
     await mirror.after_shell(mark)
     text = result.output.decode("utf-8", "replace")
-    if result.truncated:
-        text += "\n[...truncated]"
+    if result.truncated and b"bytes of output omitted here; the start and the end are kept" not in result.output:
+        text += "\n[...truncated]"      # cut at its end; with the ending kept, the line in the gap says so
     if result.timed_out:
         return err(f"Command timed out (limit {_BASH_TIMEOUT}s or scope expiry); "
                    f"owned processes terminated and reaped.\n{text}")

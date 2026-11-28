@@ -17,7 +17,7 @@ from dream.core.capabilities import capability_report
 from dream.core.profiles import PROFILES, guidance, resolve_profile, session_vision
 from dream.core.providers import get_provider
 from dream.local.settings import session_options
-from dream.tools.vision import see
+from dream.tools.vision import view_image
 
 REASON = 'vision tower disabled (IE_MIMO26_VISION=0)'
 READY = 'The model server reports image input is ready'
@@ -122,11 +122,12 @@ def test_an_older_engine_without_the_field_reads_exactly_as_dream_093():
                                               'source': 'MachX reported no vision capability for this model'}
 
 
-def test_the_owners_profile_setting_still_wins(monkeypatch):
+def test_profile_off_disables_but_on_cannot_override_server_readiness(monkeypatch):
     monkeypatch.setenv('DREAM_VISION', '0')
     assert decide(True, props(True)) == {'state': 'off', 'enabled': False, 'source': 'Profile setting'}
     monkeypatch.setenv('DREAM_VISION', '1')
-    assert decide(False, props(False, REASON)) == {'state': 'on', 'enabled': True, 'source': 'Profile setting'}
+    assert decide(False, props(False, REASON))['state'] == 'off'
+    assert REASON in decide(False, props(False, REASON))['source']
 
 
 def test_a_rejected_image_still_reads_off_even_when_the_server_said_ready():
@@ -170,7 +171,7 @@ async def connected(monkeypatch, arch, payload, *, profile_vision=None, status=2
     with session_options({}, 'fixture', capabilities=caps(arch)):
         backend = OpenAICompatBackend(
             provider=replace(get_provider('machx'), base_url='http://fixture.invalid/v1'), model='fixture',
-            system_prompt='Synthetic fixture', tools=[see], permission_cb=None,
+            system_prompt='Synthetic fixture', tools=[view_image], permission_cb=None,
             profile=replace(PROFILES['balanced'], vision=profile_vision, auto_filer=False))
     await backend.connect()
     return backend
@@ -192,7 +193,7 @@ async def test_the_image_switch_and_the_header_share_one_answer(monkeypatch, arc
     try:
         status = b.vision_status()   # what Engine.vision_status hands the header
         assert status['state'] == state and status['enabled'] is enabled and words in status['source']
-        assert b.provider.multimodal is enabled and ('see' in b.tools_by_name) is enabled
+        assert b.provider.multimodal is enabled and ('view_image' in b.tools_by_name) is enabled
         report = b.capability_status()
         readiness = payload.get('vision')
         assert report['vision_ready']['known'] is (isinstance(readiness, dict) and type(readiness.get('ready')) is bool)
@@ -214,11 +215,13 @@ async def test_a_readiness_that_explains_the_configuration_is_not_a_contradictio
 
 
 @pytest.mark.parametrize('override,payload', [(True, props(False, REASON)), (False, props(True))])
-async def test_the_profile_setting_wins_at_the_backend_too(monkeypatch, override, payload):
+async def test_profile_and_server_readiness_agree_at_the_backend(monkeypatch, override, payload):
     b = await connected(monkeypatch, True, payload, profile_vision=override)
     try:
-        assert b.provider.multimodal is override and ('see' in b.tools_by_name) is override
-        assert b.vision_status() == {'state': 'on' if override else 'off', 'enabled': override, 'source': 'Profile setting'}
+        assert b.provider.multimodal is False and 'view_image' not in b.tools_by_name
+        assert b.vision_status()['state'] == 'off'
+        assert b.vision_status()['enabled'] is False
+        assert ('not ready' in b.vision_status()['source']) if override else b.vision_status()['source'] == 'Profile setting'
     finally:
         await b.disconnect()
 
@@ -311,3 +314,99 @@ async def test_attaching_with_a_report_dream_cannot_validate_still_opens_the_ses
     assert seen['caps'] == {}   # attached with nothing reported, exactly as an unknown model does
     assert any(state == 'starting' and 'capabilities were not read' in message for state, message in statuses)
     assert statuses[-1][0] == 'ended'
+
+
+@pytest.mark.parametrize('ready',[True,False])
+async def test_model_switch_probe_updates_indicator_tool_and_send_gate_together(monkeypatch,ready):
+    b=await connected(monkeypatch,True,props(ready),profile_vision=True)
+    try:
+        await b.set_model('second-loaded-model')
+        assert b.vision_status()['enabled'] is False
+        assert not b.provider.multimodal and 'view_image' not in b.tools_by_name
+        # This is the App's follow-loaded-model sequence. The probe is a
+        # lifecycle refresh, not a status read, and belongs to the new model.
+        await b._probe_n_ctx()
+        assert b._server_props_model=='second-loaded-model'
+        assert b.vision_status()['enabled'] is ready
+        assert b.provider.multimodal is ready
+        assert ('view_image' in b.tools_by_name) is ready
+    finally:
+        await b.disconnect()
+
+
+@pytest.mark.parametrize('payload',[props(False),{'vision':{}},{}])
+async def test_profile_on_never_turns_unknown_or_unready_model_green(monkeypatch,payload):
+    b=await connected(monkeypatch,None,payload,profile_vision=True)
+    try:
+        assert b.vision_status()['enabled'] is False
+        assert b.provider.multimodal is False
+        assert 'view_image' not in b.tools_by_name
+    finally:
+        await b.disconnect()
+
+
+async def test_actual_app_follow_model_refreshes_tool_context_after_ready_probe(monkeypatch):
+    from dream.tui.app import App
+    from dream.gui.bus import EventBus
+    from dream.local import machx
+    b=await connected(monkeypatch,True,props(True),profile_vision=True)
+    app=App.__new__(App)
+    app.engine=SimpleNamespace(model=b.model,backend=b,_tool_context=SimpleNamespace(multimodal=True))
+    app.renderer=SimpleNamespace(system=lambda *a:None,error=lambda *a:None)
+    async def set_model(model):
+        await b.set_model(model)
+        app.engine.model=model
+        app.engine._tool_context.multimodal=b.provider.multimodal
+    async def served_models(): return ['second-loaded-model']
+    b._served_models=served_models
+    app.engine.set_model=set_model
+    app.bus=EventBus()
+    app._studio_session_info=lambda: {'vision':b.vision_status()}
+    monkeypatch.setattr(machx,'served_model_id',lambda:'second-loaded-model')
+    try:
+        assert await app._follow_local_model()
+        assert b.vision_status()['enabled'] is True
+        assert b.provider.multimodal is True
+        assert app.engine._tool_context.multimodal is True
+        assert 'view_image' in b.tools_by_name
+    finally:
+        await b.disconnect()
+
+
+async def test_actual_failed_turn_refreshes_hello_after_observed_rejection():
+    from dream.tui.app import App
+    from dream.gui.bus import EventBus
+    owner=App.__new__(App)
+    noop=lambda *a,**kw:None
+    async def async_noop(*a,**kw): pass
+    async def follow(): return True
+    async def prepare(prompt): return prompt
+    observed={'state':'on','enabled':True}
+    async def stream(prompt):
+        observed.update(state='off',enabled=False)
+        raise RuntimeError('synthetic image rejection')
+    async def run_turn(coroutine): return await coroutine
+    owner.engine=SimpleNamespace(session_id='session-a',interrupt=async_noop)
+    owner.bus=EventBus()
+    owner.renderer=SimpleNamespace(live_begin=noop,working=noop,system=noop,live_end=noop,end_line=noop)
+    owner.meter=SimpleNamespace(turn_start=noop,turn_end=noop)
+    owner.friction=SimpleNamespace(turn_boundary=noop)
+    owner.mindmap=SimpleNamespace(age_turn=noop)
+    owner.interrupted=False
+    owner._pending_activity={}
+    owner._pending_changed_files={}
+    owner._follow_local_model=follow
+    owner._project_prompt=prepare
+    owner._stream=stream
+    owner._run_turn=run_turn
+    owner._seal_checkpoint=async_noop
+    owner._studio_session_info=lambda: {'session_id':'session-a','vision':dict(observed)}
+    with owner.bus.subscribe() as events:
+        with pytest.raises(RuntimeError,match='synthetic'):
+            await owner._ask_turn('Inspect an image')
+        published=[]
+        while events.qsize():
+            published.append(await events.get())
+    hello=[e for e in published if e.kind=='hello']
+    assert len(hello)==1 and hello[0].data['vision']=={'state':'off','enabled':False}
+    assert not getattr(owner,'_pending_lead_completed',None)

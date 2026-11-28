@@ -41,8 +41,8 @@ CONTROLS = (
             refusal="maximum output per generation; bounded by context"),
     Control("stop", [], 'JSON string array, e.g. ["END", "\\nUser:"]; [] = none', "--stop", "stop"),
     Control("context_overflow", "compact", "when the context fills: compact old history, handoff (one Handoff, "
-            "then keep going) or stop (end the turn with a summary)", kind="overflow",
-            choices=("compact", "handoff", "stop")),
+            "then keep going). Both preserve progress and continue", kind="overflow",
+            choices=("compact", "handoff")),
     Control("threads", None, "CPU expert-work threads; default = engine auto; 1–1024", "--threads", "int", 1, 1024),
     Control("prefill_chunk", None, "prompt processing chunk; default = engine; >=1", "--prefill-chunk", "int", 1, 2**31 - 1),
     # DREAM-201: `ie serve --parallel N` takes 1..16 for every model (engine v0.2.0, kMaxParallel); 4 was the first lanes
@@ -60,13 +60,17 @@ CONTROLS = (
     Control("prompt_cache", True, "reuse eligible prompt state; on/off", "--no-prompt-cache", "bool"),
     Control("thinking", None, "on/off; controls model thinking template", "--thinking", "bool"),
     Control("reasoning_effort", None, "model reasoning effort", "--reasoning-effort", "enum",
-            choices=("low", "medium", "high", "max", "xhigh")),
+            choices=("none", "minimal", "low", "medium", "high", "max", "xhigh")),
     Control("int8_kv", False, "INT8 KV cache; requires one GPU and one slot", "--int8-kv", "bool"),
     Control("speculative", False, "MTP speculation. Qwen3.8-27B Q8 on two cards, one request at a time: works with any sampling (engine v0.2.13+). Other models: only at temperature 0", "--spec", "bool"),
     Control("spec_k", 2, "speculative draft length; 1–64", "--spec-k", "int", 1, 64),
 )
 BY_NAME = {c.name: c for c in CONTROLS}
 SESSION_ENV = "DREAM_MACHX_SESSION_OPTIONS"
+# DREAM-768 (the owner, 2026-11-25: [feedback]): Inkling 2 Mini on 156 held-out coding runs scored
+# 74.4% at medium and 63.5% at high (the engine session's measurement). The load screen's default, and the effort a
+# conversation sends when none was chosen; /effort and a saved or picked level win.
+DREAM_EFFORT_DEFAULTS = {"inkling2_loop": "medium"}
 
 
 def parse_value(control: Control, raw: str):
@@ -88,9 +92,9 @@ def parse_value(control: Control, raw: str):
         return value
     if control.kind == "overflow":
         value = raw.strip().lower()
-        value = "stop" if value == "error" else value     # the pre-DREAM-175 name of stop: old saved launches load
+        value = "compact" if value in ("error", "stop") else value     # Legacy stopping policies now compact and continue.
         if value not in control.choices:
-            raise ValueError("Choose compact, handoff or stop")
+            raise ValueError("Choose compact or handoff")
         return value
     if control.kind == "bool":
         value = raw.strip().lower()
@@ -142,6 +146,14 @@ def available_controls(capabilities: dict) -> list[Control]:
                                                 "agents really run at once, with a realistic sub-agent context); "
                                                 + ("2 or more need two cards" if architecture == "deepseek_v41"
                                                    else "images need 1"))
+            elif architecture == "inkling2_loop":
+                # DREAM-778: Inkling's main lane keeps the full context; the sub-agent lanes get --slot-ctx. It takes
+                # images on every lane (LANE_IMAGE_ARCHITECTURES), so, unlike the GGUF models, it does not say "images
+                # need 1", and its card layout varies (main lane, or the old 6-per-card), so it claims no card count.
+                control = replace(control, hint="requests served at once, in lanes; 1–16 (every extra lane reserves "
+                                                "VRAM at load, and a count that does not fit is refused with the engine's "
+                                                "numbers); the main model keeps the full context and the sub-agent lanes "
+                                                "get the sub-agent context; images work on every lane")
             else:
                 # DREAM-207: the GGUF lanes models (engine v0.2.0): their lanes run on two cards, and an extra lane is
                 # taken out of VRAM at load (the engine's README: about 0.55 GiB per card at 32K on Qwen3.8-Flash, 0.34
@@ -154,9 +166,16 @@ def available_controls(capabilities: dict) -> list[Control]:
             control = replace(control, maximum=1, hint="This model serves one request at a time; parallel = 1",
                               refusal=None)   # its hint is its refusal, not the lanes models' 1-16 sentence
         if control.name == "slot_ctx" and capabilities.get("architecture") in LANE_ARCHITECTURES:
-            own = 65536 if capabilities.get("architecture") == "qwen35" else 32768
-            control = replace(control, hint=f"sub-agent context: tokens each lane after the first holds, used with "
-                                            f"parallel 2 or more; 0 = the engine's own ({own:,}); at most the context")
+            if capabilities.get("architecture") == "inkling2_loop":
+                # DREAM-778: Inkling's automatic per-lane size depends on the layout, so no fixed number is named; the
+                # main lane keeps the full context.
+                control = replace(control, hint="sub-agent context: tokens each lane after the first holds, used with "
+                                                "parallel 2 or more; 0 = the engine's automatic size; at most the "
+                                                "context. The main lane keeps the full context.")
+            else:
+                own = 65536 if capabilities.get("architecture") == "qwen35" else 32768
+                control = replace(control, hint=f"sub-agent context: tokens each lane after the first holds, used with "
+                                                f"parallel 2 or more; 0 = the engine's own ({own:,}); at most the context")
         if control.name in defaults:
             value = defaults[control.name]
             # MachX uses zero for automatic thread selection; the UI uses None.
@@ -186,6 +205,10 @@ def available_controls(capabilities: dict) -> list[Control]:
                 raise ValueError("Invalid model reasoning effort capabilities; rebuild MachX")
             control = replace(control, default=default, choices=levels,
                               hint="Choose " + ", ".join(levels), source="Model reasoning template")
+            preferred = DREAM_EFFORT_DEFAULTS.get(capabilities.get("architecture"))
+            if preferred in levels:
+                control = replace(control, default=preferred,
+                                  source="Dream's default for this model (DREAM-768)")
         elif control.name == "thinking":
             default = defaults.get("thinking")
             if not isinstance(default, bool):
@@ -261,7 +284,12 @@ def engine_lanes(options: dict, architecture: str | None, *, ctx: int | None,
     extra = launched.get("slot_ctx") or 0
     # The engine's --slot-ctx 0: 32,768 tokens on MiMo-V2.6, DeepSeek-V4.1, Qwen3.8-Flash and the 35B-A3B class
     # (q4e_lane_ctx), 65,536 on the 27B (q27_lane_ctx, its joint-step banks' default).
-    size = f"{extra:,} tokens" if extra else f"the engine's own {65536 if architecture == 'qwen35' else 32768:,} tokens"
+    if extra:
+        size = f"{extra:,} tokens"
+    elif architecture == "inkling2_loop":
+        size = "the engine's automatic size"      # DREAM-778: layout-dependent, no fixed number
+    else:
+        size = f"the engine's own {65536 if architecture == 'qwen35' else 32768:,} tokens"
     others = f"lane 2 holds {size}" if lanes == 2 else f"lanes 2-{lanes} hold {size} each"
     images = ("images still work (an image prompt prefills while the other lanes wait); no routing profile is "
               "recorded (the engine records one at 1 lane only)." if architecture in LANE_IMAGE_ARCHITECTURES

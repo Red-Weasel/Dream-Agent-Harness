@@ -19,7 +19,7 @@ LONG = " ".join(f"Step {i}: map the module, cite its functions and note what cou
 
 async def _send_is_fully_usable(page) -> dict:
     return await page.evaluate("""() => {
-        const b = document.getElementById('nd-send'), r = b.getBoundingClientRect();
+        const b = document.getElementById('send'), r = b.getBoundingClientRect();
         const col = b.closest('.nd-orch').getBoundingClientRect();
         const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
         return {inColumn: r.left >= col.left - 1 && r.right <= col.right + 1, inViewport: r.right <= innerWidth + 1,
@@ -34,7 +34,7 @@ async def test_send_stays_visible_and_clickable_with_the_understand_panel_open(s
         await s.page.locator('#dream-nav-understand').click()
         await expect(s.page.locator('#dream-nav-understand')).to_have_attribute('aria-pressed', 'true')
         view = await open_nested(s)
-        await view.locator('#nd-compose').fill(LONG)
+        await view.locator('#input').fill(LONG)
         found = await _send_is_fully_usable(s.page)
         panel = await s.page.locator('#dream-understand').bounding_box()
         orch = await view.locator('.nd-orch').bounding_box()
@@ -88,15 +88,15 @@ async def test_a_running_turn_has_a_stop_button_in_the_nested_composer(studio): 
     Chat view's interrupt, and leaves when the turn ends."""
     async with studio() as s:
         page = await open_nested(s)
-        stop = page.locator('#nd-stop')
+        stop = page.locator('#stop')
         await expect(stop).to_be_hidden()                                     # idle: only Send
         s.srv.bus.publish(Event('turn_start', {}))
         s.srv.bus.publish(Event('text_delta', 'Planning the work.'))
         await expect(stop).to_be_visible()
         await expect(stop).to_have_text('Stop')
-        await expect(page.locator('#nd-send')).to_have_text('Steer')
-        box = await page.evaluate("""() => { const b = document.getElementById('nd-stop'), r = b.getBoundingClientRect();
-            const col = b.closest('.nd-orch').getBoundingClientRect(), send = document.getElementById('nd-send').getBoundingClientRect();
+        await expect(page.locator('#send')).to_have_text('Steer')
+        box = await page.evaluate("""() => { const b = document.getElementById('stop'), r = b.getBoundingClientRect();
+            const col = b.closest('.nd-orch').getBoundingClientRect(), send = document.getElementById('send').getBoundingClientRect();
             const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
             return {inColumn: r.left >= col.left - 1 && r.right <= col.right + 1, onTop: hit === b || b.contains(hit),
                     clear: r.right <= send.left + 1 || r.left >= send.right - 1}; }""")
@@ -106,7 +106,7 @@ async def test_a_running_turn_has_a_stop_button_in_the_nested_composer(studio): 
         assert (await got.value).post_data_json == {'action': 'interrupt'}
         s.srv.bus.publish(Event('turn_end', {}))
         await expect(stop).to_be_hidden()
-        await expect(page.locator('#nd-send')).to_have_text('Send')
+        await expect(page.locator('#send')).to_have_text('Send')
 
 
 # --- DREAM-255: what Stop says back -------------------------------------------------------------------------------
@@ -148,7 +148,7 @@ async def test_stop_is_pending_while_asked_and_its_receipt_does_not_say_the_turn
             await _held(release)                                              # the answer waits: the pending state
             return {'interrupted': True}
         s.srv._on_control = on_control
-        stop, status = page.locator('#nd-stop'), page.locator('#nd-status')
+        stop, status = page.locator('#stop'), page.locator('#nd-status')
         s.srv.bus.publish(Event('turn_start', {}))
         s.srv.bus.publish(Event('text_delta', 'Planning the work.'))
         await expect(stop).to_be_visible()
@@ -173,11 +173,11 @@ async def test_stop_is_pending_while_asked_and_its_receipt_does_not_say_the_turn
         # the server has sent no turn_end: the view still shows a running turn, and the receipt outlives its renders
         await _keep_writing(s, page, 'after')
         await expect(stop).to_be_visible()
-        await expect(page.locator('#nd-send')).to_have_text('Steer')
+        await expect(page.locator('#send')).to_have_text('Steer')
         await expect(status).to_have_text(STOP_ASKED)
         s.srv.bus.publish(Event('turn_end', {'interrupted': True}))            # only the event ends the turn here
         await expect(stop).to_be_hidden()
-        await expect(page.locator('#nd-send')).to_have_text('Send')
+        await expect(page.locator('#send')).to_have_text('Send')
         await expect(status).to_have_text('')                                 # "still running" left with the turn
         assert calls == [{'action': 'interrupt'}] and s.errors == []
 
@@ -195,7 +195,7 @@ async def test_a_stop_that_fails_says_so_in_view_and_keeps_saying_it_while_the_t
         else:
             await s.page.route('**/api/control', lambda route: route.abort())
             said = 'Could not reach Dream. Reconnect and try again.'
-        stop, status = page.locator('#nd-stop'), page.locator('#nd-status')
+        stop, status = page.locator('#stop'), page.locator('#nd-status')
         s.srv.bus.publish(Event('turn_start', {}))
         s.srv.bus.publish(Event('text_delta', 'Planning the work.'))
         await expect(stop).to_be_visible()
@@ -212,48 +212,67 @@ async def test_a_stop_that_fails_says_so_in_view_and_keeps_saying_it_while_the_t
         assert await status.evaluate(IN_VIEW), size
         await shot(s.page, f'stop-{how}-{size[0]}x{size[1]}.png')             # only with NESTED_SHOTS set
         await expect(stop).to_be_visible()                                    # nothing stopped, and nothing says it did
-        await expect(page.locator('#nd-send')).to_have_text('Steer')
+        await expect(page.locator('#send')).to_have_text('Steer')
         assert s.errors == []
 
 
 @pytest.mark.parametrize('size', [(1280, 700), (1600, 1200)])                 # short (the hint is hidden) and tall
 async def test_a_stop_that_found_nothing_to_interrupt_says_so_and_is_not_a_receipt(studio, size):  # noqa: F811
-    """The route's own answer when it has no cancellable target: HTTP 200, {"ok": true, "result": {"interrupted":
-    false}} (CONTROL_REFERENCE.txt). That is an outcome, not an acceptance: no "Stop requested" for it."""
     async with studio(width=size[0], height=size[1]) as s:
         page = await open_nested(s)
         calls = []
 
         def on_control(payload):
             calls.append(payload)
-            return {'interrupted': False}
+            if payload['action'] == 'interrupt':
+                return {'interrupted': False}
+            return {}
+
+        def stop_response(response):
+            return (
+                response.url.endswith('/api/control')
+                and response.request.method == 'POST'
+                and response.request.post_data_json.get('action') == 'interrupt'
+            )
+
         s.srv._on_control = on_control
-        stop, status = page.locator('#nd-stop'), page.locator('#nd-status')
+        stop, status = page.locator('#stop'), page.locator('#nd-status')
         s.srv.bus.publish(Event('turn_start', {}))
         s.srv.bus.publish(Event('text_delta', 'Planning the work.'))
         await expect(stop).to_be_visible()
-        async with s.page.expect_response(lambda r: r.url.endswith('/api/control'), timeout=5000) as got:
+        async with s.page.expect_response(stop_response, timeout=5000) as got:
             await stop.click()
         answer = await got.value
-        assert answer.status == 200 and await answer.json() == {'ok': True, 'result': {'interrupted': False}}
+        assert answer.status == 200
+        assert await answer.json() == {
+            'ok': True, 'result': {'interrupted': False},
+            'identity': {'workspace': '', 'session_id': 'nested-test'},
+        }
         await expect(status).to_have_text(STOP_NONE)
-        await expect(status).to_have_attribute('data-error', 'true')          # the stop did not happen: said as one
+        await expect(status).to_have_attribute('data-error', 'true')
         await expect(status).not_to_contain_text('Stop requested')
         await expect(status).to_be_visible()
         assert await status.evaluate(IN_VIEW), size
-        await expect(stop).to_be_enabled()                                    # it can be asked again
+        await expect(stop).to_be_enabled()
         await expect(stop).to_have_text('Stop')
-        await _keep_writing(s, page, 'more')                                  # the turn goes on writing
+        await _keep_writing(s, page, 'more')
         await expect(status).to_have_text(STOP_NONE)
         assert await status.evaluate(IN_VIEW), size
-        await shot(s.page, f'stop-nothing-{size[0]}x{size[1]}.png')           # only with NESTED_SHOTS set
-        await expect(stop).to_be_visible()                                    # the view still shows a running turn
-        await expect(page.locator('#nd-send')).to_have_text('Steer')
+        await shot(s.page, f'stop-nothing-{size[0]}x{size[1]}.png')
+        await expect(stop).to_be_visible()
+        await expect(page.locator('#send')).to_have_text('Steer')
         s.srv.bus.publish(Event('turn_end', {}))
         await expect(stop).to_be_hidden()
-        await expect(status).to_have_text('')                                 # it was about that turn
+        await expect(status).to_have_text('')
         assert await status.get_attribute('data-error') is None
-        assert calls == [{'action': 'interrupt'}] and s.errors == []
+
+        reads = [
+            {'action': 'settings_get'},
+            {'action': 'permission_mode_status'},
+            {'action': 'context_management', 'op': 'status', 'session_id': 'nested-test'},
+        ]
+        assert [call for call in calls if call not in reads] == [{'action': 'interrupt'}]
+        assert s.errors == []
 
 
 @pytest.mark.parametrize('size', [(1280, 700), (1600, 1200)])
@@ -261,7 +280,7 @@ async def test_the_stop_receipt_is_in_view_at_short_and_tall_heights(studio, siz
     async with studio(width=size[0], height=size[1]) as s:
         page = await open_nested(s)
         s.srv._on_control = lambda payload: {'interrupted': True}
-        stop, status = page.locator('#nd-stop'), page.locator('#nd-status')
+        stop, status = page.locator('#stop'), page.locator('#nd-status')
         s.srv.bus.publish(Event('turn_start', {}))
         s.srv.bus.publish(Event('text_delta', 'Planning the work.'))
         await expect(stop).to_be_visible()
@@ -295,7 +314,7 @@ async def test_a_stop_answered_after_its_turn_ended_says_nothing_about_the_next_
                 raise ValueError('Scripted: refused late')
             return LATE[late]
         s.srv._on_control = on_control
-        stop, status, convo = page.locator('#nd-stop'), page.locator('#nd-status'), page.locator('#nd-convo')
+        stop, status, convo = page.locator('#stop'), page.locator('#nd-status'), page.locator('#nd-convo')
         s.srv.bus.publish(Event('turn_start', {}))
         s.srv.bus.publish(Event('text_delta', 'Turn A writes.'))
         await expect(stop).to_be_visible()
@@ -357,7 +376,7 @@ async def test_what_stop_said_leaves_with_its_turn_even_when_the_next_starts_in_
                 raise ValueError('Scripted: refused')
             return result
         s.srv._on_control = on_control
-        stop, status = page.locator('#nd-stop'), page.locator('#nd-status')
+        stop, status = page.locator('#stop'), page.locator('#nd-status')
         s.srv.bus.publish(Event('turn_start', {}))
         s.srv.bus.publish(Event('text_delta', 'Turn A writes.'))
         await expect(stop).to_be_visible()
@@ -369,7 +388,7 @@ async def test_what_stop_said_leaves_with_its_turn_even_when_the_next_starts_in_
         assert seen == {'afterEnd': gone, 'afterStart': gone}, seen           # gone with the event, before any render
         await s.page.wait_for_timeout(200)                                    # the render of both
         await expect(stop).to_be_visible()                                    # the view shows the next turn running
-        await expect(page.locator('#nd-send')).to_have_text('Steer')
+        await expect(page.locator('#send')).to_have_text('Steer')
         await expect(status).to_have_text('')
         assert await status.get_attribute('data-error') is None
         assert s.errors == []

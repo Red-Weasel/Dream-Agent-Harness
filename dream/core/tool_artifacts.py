@@ -41,9 +41,13 @@ except ImportError:  # fail closed on platforms without descriptor locks
     fcntl = None
 
 MAX_RESULT_BYTES = 8 * 1024 * 1024
-MAX_DISK_BYTES = 128 * 1024 * 1024
+# DREAM-728 (the owner, 2026-11-21: [feedback]): a project's store has NO limit on
+# how much it holds or how many results it keeps. It had one (128 MiB, 4,096 files, never cleaned) that nobody asked
+# for: a project that reached it had every sub-agent ended at its first large result, for two days. The checks
+# below remain for a caller that passes a limit of its own; nothing in Dream does. Do not put a default back.
+MAX_DISK_BYTES = 1 << 62
 MAX_READ_BYTES = 32 * 1024
-MAX_FILES = 4096
+MAX_FILES = 1 << 40
 _HANDLE = re.compile(r'dream-artifact:v1:([0-9a-f]{64}):([0-9a-f]{64}):([0-9a-f]{64}):([0-9a-f]{64}):([0-9a-f]{64}):(0|[1-9][0-9]{0,9})\Z')
 _PARTS = ('.dream', 'tool-artifacts', 'v1')
 _FINAL = re.compile(r'[0-9a-f]{64}\.utf8\Z')
@@ -170,6 +174,10 @@ class ArtifactStore:
         self.max_disk_bytes = _integer(max_disk_bytes, 1, MAX_DISK_BYTES)
         self.max_read_bytes = _integer(max_read_bytes, 4, MAX_READ_BYTES)
         self.session_key, self.run_key = _identity(session_id), _identity(run_id)
+        # DREAM-578: the last artifact a page was read from: handle -> (file identity, bytes, text). A page is
+        # served from it while the file on disk is still that very file, instead of re-reading and re-hashing
+        # the whole artifact for every page.
+        self._page_cache: dict[str, tuple[tuple, bytes, str]] = {}
         if fcntl is None or not all(hasattr(os, x) for x in ('O_NOFOLLOW', 'O_DIRECTORY', 'geteuid', 'getxattr')):
             raise ArtifactError('unsupported_platform')
         try:
@@ -278,6 +286,9 @@ class ArtifactStore:
                     or _signature(before) != _signature(after) or _signature(named) != _signature(after)):
                 raise ArtifactError('integrity')
             _private(after, nlinks=2 if repair_temp else 1)
+            # DREAM-582: the identity of the very file these bytes were verified through (the page cache keys on
+            # it; a second look at the path afterwards could describe a different file).
+            self._verified_signature = _signature(after)
             if repair_temp:
                 temporary = os.stat(repair_temp, dir_fd=folder, follow_symlinks=False)
                 if _signature(temporary) != _signature(after):
@@ -456,14 +467,26 @@ class ArtifactStore:
         with self._folder() as folder:
             fcntl.flock(folder, fcntl.LOCK_EX)
             try:
-                self._recover(folder, receipt, only_target=True)
-                data = self._verified(folder, receipt)
+                cached = self._page_cache.get(handle)
+                try:
+                    named = os.stat(self._name(receipt), dir_fd=folder, follow_symlinks=False)
+                except OSError:
+                    named = None
+                if cached is not None and named is not None and cached[0] == _signature(named):
+                    data, whole = cached[1], cached[2]          # DREAM-578: the very file already verified
+                else:
+                    self._recover(folder, receipt, only_target=True)
+                    self._verified_signature = None
+                    data = self._verified(folder, receipt)
+                    try:
+                        whole = data.decode('utf-8')
+                    except UnicodeError:
+                        raise ArtifactError('integrity') from None
+                    verified_as = self._verified_signature
+                    self._page_cache = ({handle: (verified_as, data, whole)}      # one artifact at a time
+                                        if verified_as is not None else {})
             finally:
                 fcntl.flock(folder, fcntl.LOCK_UN)
-        try:
-            whole = data.decode('utf-8')
-        except UnicodeError:
-            raise ArtifactError('integrity') from None
         content = whole if unit == 'characters' else data
         if offset > len(content):
             raise ArtifactError('invalid_range')

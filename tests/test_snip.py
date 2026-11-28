@@ -36,7 +36,7 @@ async def test_every_user_message_carries_an_id_the_model_can_name():
 
 
 async def test_snip_is_offered_once_there_is_history_to_snip():
-    """On a REMOTE backend it appears once there is history worth snipping."""
+    """On a REMOTE backend with a SMALL window it appears once there is history worth snipping."""
     b = _backend(NATIVE_TOOLS)
     b._stable_tool_list = lambda: False
     names = lambda: [s["function"]["name"] for s in b._client.payloads[0]["tools"]]  # noqa: E731
@@ -118,3 +118,76 @@ async def test_overlapping_and_stale_ranges_are_handled():
     # ids that no longer exist are skipped, not fatal
     b._snips.append(("m0001", "m0002", ""))
     assert b._execute_snips() == 0
+
+
+async def test_a_hosted_backend_with_a_large_window_offers_snip_from_the_first_request():
+    """DREAM-573: adding it at the third message changed the start of every request and made the engine process
+    the whole conversation again. With room to spare it is there from the start and the list never changes."""
+    b = _backend(NATIVE_TOOLS, n_ctx=131072)
+    b._stable_tool_list = lambda: False
+    seen = []
+    for _ in range(4):
+        await _turns(b, 1)
+        seen.append([s["function"]["name"] for s in b._client.payloads[0]["tools"]])
+    assert all(names[-1] == "snip" for names in seen), "from the first request on, and always last"
+    assert all(names == seen[0] for names in seen), "and the list never changes"
+
+
+async def test_a_bot_is_never_offered_snip_and_a_call_to_it_is_refused():
+    """DREAM-587/588: a Bot's tools are the set its policy names -- at its first message and at its fourth."""
+    b = _backend(NATIVE_TOOLS, n_ctx=131072)
+    b._stable_tool_list = lambda: False
+    b.context_self_edit_scope = "bot"
+    for _ in range(4):
+        await _turns(b, 1)
+        assert "snip" not in [s["function"]["name"] for s in b._client.payloads[0]["tools"]]
+    msg, bad = await b._exec_tool("snip", {"from_id": "m0001", "to_id": "m0002", "reason": "done"})
+    assert bad and "unknown tool" in msg and b._snips == []
+
+
+async def test_a_request_with_no_tools_is_not_given_snip_from_the_start():
+    """DREAM-589: an advisor's one question carries no tools at all, and must go on carrying none."""
+    b = _backend([], n_ctx=131072)
+    b._stable_tool_list = lambda: False
+    b._client = _FakeClient([_text_round()])
+    [ev async for ev in b.ask("one question")]
+    assert not b._client.payloads[0].get("tools")
+
+
+async def test_a_request_limited_to_a_few_tools_is_not_given_snip_from_the_start():
+    """DREAM-589: a scoped ask offers the scope's tools and nothing else."""
+    b = _backend(NATIVE_TOOLS, n_ctx=131072)
+    b._stable_tool_list = lambda: False
+    b.tool_scope = frozenset({"read_file"})
+    b._client = _FakeClient([_text_round()])
+    [ev async for ev in b.ask("look at one file")]
+    assert [s["function"]["name"] for s in b._client.payloads[0]["tools"]] == ["read_file"]
+
+
+async def test_requests_without_tools_or_limited_to_a_few_never_get_snip_at_any_message():
+    """DREAM-590: the third-message rule gave it to them too, and a conversation with no tools could run it."""
+    bare = _backend([])
+    bare._stable_tool_list = lambda: False
+    scoped = _backend(NATIVE_TOOLS)
+    scoped._stable_tool_list = lambda: False
+    scoped.tool_scope = frozenset({"read_file"})
+    for i in range(4):
+        bare._client = _FakeClient([_text_round()])
+        [ev async for ev in bare.ask(f"question {i}")]
+        assert not bare._client.payloads[0].get("tools")
+        scoped._client = _FakeClient([_text_round()])
+        [ev async for ev in scoped.ask(f"look {i}")]
+        assert [s["function"]["name"] for s in scoped._client.payloads[0]["tools"]] == ["read_file"]
+    msg, bad = await bare._exec_tool("snip", {"from_id": "m0001", "to_id": "m0002", "reason": "done"})
+    assert bad and "unknown tool" in msg and bare._snips == []
+
+
+async def test_snip_is_not_run_once_every_tool_is_switched_off(monkeypatch):
+    """DREAM-591: offering looked at the tools that are switched on, running at the tools that are registered."""
+    from dream import extensions
+    b = _backend(NATIVE_TOOLS)
+    monkeypatch.setattr(extensions, "filter_tools", lambda tools: [])
+    assert b.tool_schemas and b._active_schemas() == []
+    msg, bad = await b._exec_tool("snip", {"from_id": "m0001", "to_id": "m0002", "reason": "done"})
+    assert bad and "unknown tool" in msg and b._snips == []
+

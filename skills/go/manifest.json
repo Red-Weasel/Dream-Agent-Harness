@@ -1,0 +1,10 @@
+{
+  "format": "dream-skill/v1",
+  "name": "go",
+  "version": "1.0.0",
+  "portable": true,
+  "capabilities": [
+    "read_file",
+    "run_bash"
+  ]
+}

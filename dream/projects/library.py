@@ -1,7 +1,7 @@
 """Private saved projects and explicit conversation associations; no inference."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -27,6 +27,12 @@ def _text(value, label, maximum, *, empty=False):
             or (not empty and not value.strip())):
         raise ProjectError(f'{label} must contain {0 if empty else 1}–{maximum} characters.')
     return value if empty else value.strip()
+
+
+def _boolean(value, label):
+    if type(value) is not bool:
+        raise ProjectError(f'{label} must be true or false.')
+    return value
 
 
 def _workspace(value):
@@ -68,9 +74,28 @@ class ProjectLibrary:
                     raise ProjectError('Invalid project workspace or revision.')
                 for key in ('created_at', 'updated_at'):
                     _text(row.get(key), key, 100)
+                row.setdefault('description', '')
+                row.setdefault('favorite', False)
+                row.setdefault('archived', False)
+                row.setdefault('managed_workspace', False)
+                row.setdefault('session_metadata', {})
+                _text(row['description'], 'Description', 2000, empty=True)
+                for field in ('favorite', 'archived', 'managed_workspace'):
+                    _boolean(row[field], field)
                 associated = row.get('sessions')
                 if not isinstance(associated, list) or len(associated) > MAX_SESSIONS:
                     raise ProjectError('Invalid project session associations.')
+                metadata = row['session_metadata']
+                if not isinstance(metadata, dict) or set(metadata) - set(associated):
+                    raise ProjectError('Invalid conversation metadata membership.')
+                for entry in metadata.values():
+                    if not isinstance(entry, dict) or set(entry) - {'title', 'pinned', 'archived'}:
+                        raise ProjectError('Invalid conversation metadata.')
+                    if 'title' in entry:
+                        _text(entry['title'], 'Conversation title', 500, empty=True)
+                    for field in ('pinned', 'archived'):
+                        if field in entry:
+                            _boolean(entry[field], field)
                 for sid in associated:
                     _text(sid, 'Session ID', 200)
                     if sid in sessions:
@@ -134,7 +159,7 @@ class ProjectLibrary:
 
     @staticmethod
     def _public(row):
-        return {**{key: value for key, value in row.items() if key != 'sessions'},
+        return {**{key: value for key, value in row.items() if key not in {'sessions', 'session_metadata'}},
                 'session_count': len(row['sessions'])}
 
     @staticmethod
@@ -154,27 +179,58 @@ class ProjectLibrary:
         path = str(Path(workspace).resolve())
         return next((self._public(row) for row in self._rows() if row['workspace'] == path), None)
 
-    def create(self, name, workspace, instructions='', *, session_id=None):
+    def create(self, name, workspace=None, instructions='', *, session_id=None,
+               managed_workspace=False, description='', favorite=False, archived=False):
         name = _text(name, 'Project name', 200)
-        path = _workspace(workspace)
         instructions = _text(instructions, 'Instructions', 16000, empty=True)
+        description = _text(description, 'Description', 2000, empty=True)
+        for label, value in (('managed_workspace', managed_workspace), ('favorite', favorite), ('archived', archived)):
+            _boolean(value, label)
+        if managed_workspace and (workspace is not None or session_id is not None):
+            raise ProjectError('A managed project starts with its own empty folder and no conversation association.')
         if session_id is not None:
             _text(session_id, 'Session ID', 200)
+        identifier = uuid.uuid4().hex
+        managed_root = config.DATA_DIR / 'project-workspaces'
+        path = str(managed_root / identifier) if managed_workspace else _workspace(workspace)
+        created_identity = None
         now = datetime.now(timezone.utc).isoformat()
-        row = {'id': uuid.uuid4().hex, 'name': name, 'workspace': path, 'instructions': instructions,
+        row = {'id': identifier, 'name': name, 'workspace': path, 'instructions': instructions,
+               'description': description, 'favorite': favorite, 'archived': archived,
+               'managed_workspace': managed_workspace, 'session_metadata': {},
                'revision': 1, 'created_at': now, 'updated_at': now, 'sessions': [session_id] if session_id else []}
-        with self._transaction() as data:
-            if len(data['projects']) >= MAX_PROJECTS:
-                raise ProjectError('The project library is full.')
-            if any(p['workspace'] == path for p in data['projects']):
-                raise ProjectError('This workspace is already a saved project.')
-            if session_id and any(session_id in p['sessions'] for p in data['projects']):
-                raise ProjectError('This session already belongs to another project.')
-            data['projects'].append(row)
+        try:
+            with self._transaction() as data:
+                if len(data['projects']) >= MAX_PROJECTS:
+                    raise ProjectError('The project library is full.')
+                if any(p['workspace'] == path for p in data['projects']):
+                    raise ProjectError('This workspace is already a saved project.')
+                if session_id and any(session_id in p['sessions'] for p in data['projects']):
+                    raise ProjectError('This session already belongs to another project.')
+                if managed_workspace:
+                    with _directory(managed_root, create=True) as directory:
+                        os.mkdir(identifier, mode=0o700, dir_fd=directory)
+                        info = os.stat(identifier, dir_fd=directory, follow_symlinks=False)
+                        created_identity = (info.st_dev, info.st_ino)
+                        os.fsync(directory)
+                data['projects'].append(row)
+        except Exception:
+            # A failed directory fsync may follow a committed catalog rename. Preserve
+            # the directory unless a fresh bounded catalog read proves it unreferenced.
+            if created_identity is not None:
+                try:
+                    if not any(p['id'] == identifier for p in self._rows()):
+                        with _directory(managed_root) as directory:
+                            info = os.stat(identifier, dir_fd=directory, follow_symlinks=False)
+                            if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == created_identity:
+                                os.rmdir(identifier, dir_fd=directory)  # empty newly-created directory only
+                except (OSError, ProjectError):
+                    pass
+            raise
         return self._public(row)
 
     def update(self, project_id, *, expected_revision, **changes):
-        if set(changes) - {'name', 'instructions', 'workspace'}:
+        if set(changes) - {'name', 'instructions', 'workspace', 'description', 'favorite', 'archived'}:
             raise ProjectError('Unknown project field.')
         with self._transaction() as data:
             row = self._find(data['projects'], project_id)
@@ -186,6 +242,11 @@ class ProjectLibrary:
                 row['name'] = _text(changes['name'], 'Project name', 200)
             if 'instructions' in changes:
                 row['instructions'] = _text(changes['instructions'], 'Instructions', 16000, empty=True)
+            if 'description' in changes:
+                row['description'] = _text(changes['description'], 'Description', 2000, empty=True)
+            for field in ('favorite', 'archived'):
+                if field in changes:
+                    row[field] = _boolean(changes[field], field)
             row['revision'] += 1
             row['updated_at'] = datetime.now(timezone.utc).isoformat()
         return self._public(row)
@@ -200,6 +261,7 @@ class ProjectLibrary:
                 if any(session_id in p['sessions'] for p in data['projects']) or len(row['sessions']) >= MAX_SESSIONS:
                     raise ProjectError('Session cannot be associated with this project.')
                 row['sessions'].append(session_id)
+                row['revision'] += 1
                 row['updated_at'] = datetime.now(timezone.utc).isoformat()
 
     @contextmanager
@@ -215,16 +277,123 @@ class ProjectLibrary:
         finally:
             connection.close()
 
-    def sessions(self, project_id):
-        row = self._find(self._rows(), project_id)
+    @staticmethod
+    def _session_public(row, session):
+        metadata = row['session_metadata'].get(session['id'], {})
+        return {**dict(session), 'title': metadata.get('title') or session['title'],
+                'title_override': metadata.get('title', ''),
+                'pinned': metadata.get('pinned', False), 'archived': metadata.get('archived', False)}
+
+    def _sessions(self, row):
         if not row['sessions']:
             return []
         with self._database() as db:
             placeholders = ','.join('?' for _ in row['sessions'])
-            return [dict(s) for s in db.execute(
-                f'SELECT id, substr(title,1,500) AS title, substr(summary,1,16000) AS summary, '
-                f'started_at AS created_at, ended_at, turn_count FROM sessions WHERE id IN ({placeholders}) '
-                'ORDER BY started_at DESC LIMIT 200', row['sessions'])]
+            sessions = [self._session_public(row, s) for s in db.execute(
+                f'SELECT id, substr(title,1,500) AS title, substr(summary,1,500) AS summary, '
+                f'started_at AS created_at, ended_at, turn_count FROM sessions WHERE id IN ({placeholders})',
+                row['sessions'])]
+        return sorted(sessions, key=lambda s: (s['pinned'], s['created_at'] or '', s['id']), reverse=True)
+
+    def sessions(self, project_id):
+        return self._sessions(self._find(self._rows(), project_id))[:200]
+
+    def update_session(self, project_id, session_id, *, expected_revision, **changes):
+        if not changes or set(changes) - {'title', 'pinned', 'archived'}:
+            raise ProjectError('Choose conversation title, pinned or archived.')
+        if 'title' in changes:
+            _text(changes['title'], 'Conversation title', 500, empty=True)
+        for field in ('pinned', 'archived'):
+            if field in changes:
+                _boolean(changes[field], field)
+        with self._transaction() as data:
+            row = self._find(data['projects'], project_id)
+            self._check_revision(row, expected_revision)
+            if session_id not in row['sessions']:
+                raise ProjectError('Conversation does not belong to this saved project.')
+            with self._database() as db:
+                record = db.execute('SELECT id,title,started_at AS created_at,ended_at,turn_count FROM sessions WHERE id=?',
+                                    (session_id,)).fetchone()
+                if record is None:
+                    raise ProjectError('Conversation record is unavailable.')
+            metadata = row['session_metadata'].setdefault(session_id, {})
+            metadata.update(changes)
+            row['revision'] += 1
+            row['updated_at'] = datetime.now(timezone.utc).isoformat()
+            result = {'project': self._public(row), 'session': self._session_public(row, record)}
+        return result
+
+    @staticmethod
+    def _check_revision(row, revision):
+        if type(revision) is not int or row['revision'] != revision:
+            raise StaleRevision('Project changed. Reload before saving; your changes have not been applied.')
+
+    def move_session(self, project_id, session_id, *, target_project_id, expected_revision,
+                     target_expected_revision, confirmed):
+        if confirmed is not True or project_id == target_project_id:
+            raise ProjectError('Confirm a different destination project for this conversation.')
+        with self._transaction() as data:
+            source = self._find(data['projects'], project_id)
+            target = self._find(data['projects'], target_project_id)
+            self._check_revision(source, expected_revision)
+            self._check_revision(target, target_expected_revision)
+            if session_id not in source['sessions'] or len(target['sessions']) >= MAX_SESSIONS:
+                raise ProjectError('Conversation membership or destination capacity changed.')
+            with self._database() as db:
+                if db.execute('SELECT 1 FROM sessions WHERE id=?', (session_id,)).fetchone() is None:
+                    raise ProjectError('Conversation record is unavailable.')
+            source['sessions'].remove(session_id)
+            target['sessions'].append(session_id)
+            metadata = source['session_metadata'].pop(session_id, None)
+            if metadata is not None:
+                target['session_metadata'][session_id] = metadata
+            for row in (source, target):
+                row['revision'] += 1
+                row['updated_at'] = datetime.now(timezone.utc).isoformat()
+            result = {'project': self._public(source), 'target_project': self._public(target),
+                      'notice': 'Conversation association and its source-linked history views moved. '
+                                'Workspace files, project notes and underlying memory records were not moved.'}
+        return result
+
+    def search_sessions(self, project_id, query='', *, archived='exclude'):
+        query = _text(query, 'Search', 200, empty=True).strip().casefold()
+        if archived not in {'exclude', 'include', 'only'}:
+            raise ProjectError('Choose archived exclude, include or only.')
+        row = self._find(self._rows(), project_id)
+        sessions = [s for s in self._sessions(row) if archived == 'include'
+                    or s['archived'] == (archived == 'only')]
+        matches, partial = [], False
+        # At most 2,000 associated conversations, 2,000 recent turns each, and
+        # 2 MiB of returned content total. Time is also bounded by _database.
+        remaining = 2 * 1024 * 1024
+        with self._database() if sessions else nullcontext() as db:
+            for session in sessions:
+                found = not query or query in (session['title'] or '').casefold()
+                if not found and remaining > 0:
+                    rows = db.execute('SELECT substr(content,1,8000) AS content,length(content)>8000 AS clipped '
+                                      'FROM turns WHERE session_id=? ORDER BY id DESC LIMIT 2001', (session['id'],))
+                    for index, turn in enumerate(rows):
+                        if index == 2000 or remaining <= 0:
+                            partial = True
+                            break
+                        raw = (turn['content'] or '').encode('utf-8')
+                        partial = partial or len(raw) > remaining
+                        content = raw[:remaining].decode('utf-8', errors='ignore')
+                        remaining -= min(len(raw), remaining)
+                        partial = partial or bool(turn['clipped'])
+                        if query in content.casefold():
+                            found = True
+                            break
+                elif not found:
+                    partial = True
+                if found:
+                    matches.append({**session, 'summary': (session.get('summary') or '')[:500]})
+                    if len(matches) >= 200:
+                        partial = len(sessions) > len(matches) or partial
+                        break
+        return {'sessions': matches, 'partial': partial,
+                'scope': 'This project only; titles and up to 2,000 recent turns per conversation, '
+                         '8,000 characters per turn, 2 MiB scanned text and 200 results (500-character summaries). Archived filter: ' + archived + '.'}
 
     def unassigned_sessions(self):
         assigned = {sid for project in self._rows() for sid in project['sessions']}
@@ -265,7 +434,7 @@ class ProjectLibrary:
                 'SELECT id,role,substr(content,1,8000) AS content, length(content)>8000 AS truncated, tool_name,ts '
                 'FROM turns WHERE session_id=? ORDER BY id DESC LIMIT ? OFFSET ?', (session_id, limit, offset))][::-1]
             recovery = self._chat_recovery(db, session_id)
-        return {'session': dict(session), 'summary': session['summary'], 'turns': turns,
+        return {'session': self._session_public(row, session), 'summary': session['summary'], 'turns': turns,
                 'recovery': recovery,
                 'offset': offset, 'total': total, 'partial': total > offset + len(turns) or any(t['truncated'] for t in turns)}
 

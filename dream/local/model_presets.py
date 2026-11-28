@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import tempfile
 from .. import config
+from ..settings_paths import configured_path, require_resolved_path
 
 
 def model_key(path: Path) -> str:
@@ -25,9 +26,11 @@ def model_key(path: Path) -> str:
 
 class Presets:
     def __init__(self, path=None):
-        self.path = Path(path or os.environ.get('DREAM_MODEL_PRESETS', str(config.DATA_DIR/'config/model-presets.json')))
+        self.path = Path(path) if path else configured_path(
+            'DREAM_MODEL_PRESETS', config.DATA_DIR/'config/model-presets.json')
 
     def _read(self):
+        self.path = require_resolved_path(self.path, 'DREAM_MODEL_PRESETS')
         if not self.path.exists(): return {'version':1,'models':{}}
         try:
             if self.path.stat().st_size > 4_000_000: raise ValueError('file too large')
@@ -58,6 +61,7 @@ class Presets:
     @contextmanager
     def _locked(self):
         import fcntl
+        self.path = require_resolved_path(self.path, 'DREAM_MODEL_PRESETS')
         self.path.parent.mkdir(parents=True,exist_ok=True)
         with self.path.with_suffix('.lock').open('a') as lock:
             os.chmod(lock.name,0o600)

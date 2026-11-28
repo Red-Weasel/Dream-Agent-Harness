@@ -119,7 +119,8 @@
   const editor=el('dialog',null,{id:'sw-editor',class:'sw-dialog','aria-label':'Automation editor'});document.body.append(editor);
   function edit(a){
     const draft=a?structuredClone(a):{icon:'spark',title:'',instructions:'',triggers:[{every:'day',at:'08:00'}]};
-    draft.runner=draft.runner||state.default_runner||{provider:state.runners[0]?.key||'codex',model:null,effort:null};
+    // A new automation may suggest a runner, but only the owner chooses its model and effort.
+    draft.runner=draft.runner||{provider:state.default_runner?.provider||state.runners[0]?.key||'codex',model:null,effort:null};
     const heading=el('h2',draft.title||'New automation'),top=el('div',null,{class:'sw-dialog-head'});
     top.append(heading,btn('×',()=>editor.close(),{'aria-label':'Close editor'}));
     const body=el('div',null,{class:'sw-dialog-body'}),identity=el('div',null,{class:'sw-identity'});
@@ -140,8 +141,8 @@
     const files=el('div',null,{class:'sw-files'}),pop=el('div',null,{class:'sw-popover'});pop.hidden=true;
     const picker=el('input',null,{type:'file',multiple:'',hidden:''});picker.onchange=()=>upload(a,[...picker.files],files);
     const conn=btn('Connectors '+draft.connectors.length,()=>{pop.hidden=!pop.hidden;conn.setAttribute('aria-expanded',String(!pop.hidden));if(!pop.hidden)drawConnectors(draft,pop,conn,()=>{const next=notifyPicker(draft);notifyBox.replaceWith(next);notifyBox=next;});},{class:'sw-pill','aria-expanded':'false'});
-    const tools=el('div',null,{class:'sw-tools'});
-    tools.append(btn('+ Attach',()=>picker.click(),{class:'sw-pill',...(a?.id?{}:{disabled:'',title:'Save the automation first'})}),conn,picker,runnerPicker(draft.runner));
+    const tools=el('div',null,{class:'sw-tools'}),runner=runnerPicker(draft.runner);
+    tools.append(btn('+ Attach',()=>picker.click(),{class:'sw-pill',...(a?.id?{}:{disabled:'',title:'Save the automation first'})}),conn,picker,runner.element);
     compose.append(text,tools,pop);drawFiles(a,a?.attachments||[],files);
     body.append(identity,grid,el('h3','Triggers',{class:'sw-label'}),el('p','In your local time, while Dream is open or Background runs are on.',{class:'sw-hint'}),triggers,add,
       el('h3','Instructions',{class:'sw-label'}),compose,el('h3','Attachments',{class:'sw-label'}),files,el('h3','Notification',{class:'sw-label'}),notifyBox,
@@ -149,10 +150,11 @@
     const foot=el('div',null,{class:'sw-dialog-foot'}),error=el('p','',{class:'library-status',role:'alert'});
     if(a?.id)foot.append(btn('Delete',async()=>{if(!confirm('Delete "'+a.title+'"? Its past runs stay in Runs.'))return;try{await api('/api/sleepwalk/delete',{id:a.id});editor.close();refresh();}catch(e){error.textContent=e.message;}},{class:'sw-danger'}));
     foot.append(error,btn('Cancel',()=>editor.close()),btn('Save',async()=>{
+      if(!runner.valid()){error.textContent='Choose a model and effort supported by this runner, or explicitly use its available defaults.';return;}
       const automation={...draft,title:name.value,instructions:text.value};delete automation.summary;
       try{await api('/api/sleepwalk/save',{automation});editor.close();refresh();}catch(e){error.textContent=e.message;error.dataset.error='true';}
     },{class:'primary'}));
-    editor.replaceChildren(top,body,foot);editor.showModal();name.focus();
+    editor.replaceChildren(top,body,foot);editor.showModal();runner.load();name.focus();
   }
   function triggerRow(t,remove){
     const row=el('div',null,{class:'sw-trigger'}),every=el('select',null,{'aria-label':'Repeat'});
@@ -225,16 +227,28 @@
     return box;
   }
   function runnerPicker(r){
-    const box=el('div',null,{class:'sw-runner'}),provider=el('select',null,{'aria-label':'Runner'}),model=el('select',null,{'aria-label':'Model'}),effort=el('select',null,{'aria-label':'Effort'});
+    const box=el('div',null,{class:'sw-runner'}),provider=el('select',null,{'aria-label':'Runner'}),model=el('input',null,{'aria-label':'Model'}),effort=el('select',null,{'aria-label':'Effort'});
     for(const c of state.runners)provider.append(el('option',(SHORT[c.key]||c.label)+(c.available?'':' (not found)')+(c.isolated?'':' (cannot run isolated)'),{value:c.key}));
-    const row=()=>state.runners.find(c=>c.key===r.provider)||{models:[],efforts:[]};
-    function fill(select,items,value,blank){select.replaceChildren(el('option',blank,{value:''}),...items.map(([v,l])=>el('option',l,{value:v})));if(value&&!items.some(([v])=>v===value))select.append(el('option',value,{value}));select.value=value||'';}
-    function efforts(){const m=(row().models||[]).find(m=>m.id===r.model);const list=m?m.efforts:row().efforts||[];if(r.effort&&!list.includes(r.effort))r.effort=list.includes('high')?'high':null;fill(effort,list.map(e=>[e,e]),r.effort,'Default effort');}
-    function models(){fill(model,(row().models||[]).map(m=>[m.id,m.id]),r.model,'Default model');efforts();}
-    provider.value=r.provider;models();
-    provider.onchange=()=>{r.provider=provider.value;const m=row().models?.[0];r.model=m?.id||null;r.effort=(m?.efforts||row().efforts||[]).includes('high')?'high':null;models();};
-    model.onchange=()=>{r.model=model.value||null;efforts();};effort.onchange=()=>{r.effort=effort.value||null;};
-    box.append(provider,model,effort);return box;
+    if(r.provider&&!state.runners.some(c=>c.key===r.provider))provider.append(el('option',r.provider+' · saved runner unavailable',{value:r.provider,disabled:''}));
+    provider.value=r.provider;model.value=r.model||'';effort.append(el('option',r.effort||'Provider default',{value:r.effort||''}));
+    box.append(provider,model,effort);
+    // Sleepwalk calls consult_advisor: coding CLIs / Claude SDK are native;
+    // HTTP API runners use their own API catalog, independently of Chat sign-in.
+    const transport=()=>['machx','openai','xai','copilot'].includes(provider.value)?'shared':'native';
+    const catalog=window.DreamModelCatalog.bind({model,effort,provider:()=>provider.value,transport,host:box,
+      fetcher:async(path,payload)=>{
+        // Legacy Gemini CLI is a distinct runner, not the Antigravity alias used
+        // by other views. Never advertise another executable's models for it.
+        if(provider.value==='gemini')return {provider:'antigravity',transport:'native',state:'unavailable',models:[],error:'The legacy Gemini CLI runner has no model list; it runs on its default model. Choose another runner to pick a model.'};
+        return api(path,payload);
+      },
+      onChange:()=>{r.model=catalog.model()||null;r.effort=effort.value||null;}});
+    catalog.status.classList.add('sw-hint');
+    // Keep the shared status full-width within Sleepwalk's wrapping control strip.
+    catalog.status.parentElement.style.flexBasis='100%';
+    provider.onchange=()=>{r.provider=provider.value;catalog.load();};
+    effort.addEventListener('change',()=>{r.effort=effort.value||null;});
+    return {element:box,valid:()=>catalog.valid(),load:()=>catalog.load()};
   }
 
   new MutationObserver(()=>{const on=root.dataset.dreamView==='sleepwalk';if(on===!page.hidden)return;page.hidden=!on;if(on)refresh();}).observe(root,{attributes:true,attributeFilter:['data-dream-view']});

@@ -36,7 +36,10 @@ def estimate_parts(value: Any) -> tuple[int, int]:
             if item.get("type") == "image_url":
                 images += 1
                 return {"type": "image_url", "image_url": "[visual input]"}
-            return {k: visible(v) for k, v in item.items()}
+            # DREAM-696: `_provider` is what a provider's API handed back to replay with a turn (Codex's encrypted
+            # reasoning: megabytes on a long conversation). It is not prompt text. Counted as text it made a
+            # 153,000-token conversation look like 5 million, and no compaction could ever make it fit.
+            return {k: visible(v) for k, v in item.items() if k != "_provider"}
         if isinstance(item, list):
             return [visible(v) for v in item]
         return item

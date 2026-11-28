@@ -6,7 +6,7 @@
   "capabilities": [
     "browse",
     "read_file",
-    "see",
+    "view_image",
     "write_file"
   ]
 }

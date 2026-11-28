@@ -1,35 +1,25 @@
-"""The Settings tab of Studio's Controls dialog (DREAM-143, settings design P3 phase S2).
+"""Editable Settings projection and shared validated setting writers.
 
-`view()` is the `settings_get` action: every row of core/settings.effective() once, grouped in the design's sections
-(3.2), each with a plain label, a one-line explanation, its value, where the value came from, when a change applies,
-and -- only for what `set_value`/`unset_value` can change -- the control that edits it. Everything else is shown
-read-only with its source; a row the environment sets says which variable to change. `save()` is `settings_save`:
-one key through the same writer as `dream settings set/unset`, so validation, the lock and the atomic write are
-core/settings' and core/profiles'. Secrets never leave this module: API keys are reported as present or absent,
-URLs are shown as scheme, host and path only (no credentials, query or fragment), and any value stored under a
-secret-looking name (api_key, token, *_secret, password, ...) reads "hidden". Errors are plain sentences that name
-the key; an unusable file's error names the entry, never the value in it.
-
-S4 (DREAM-145): the critic, evaluator and /review roles are rows like the others; the Council section reads the
-saved Council (var/moe.json) and edits each advisor's model and effort through moe.save_config, the file's own
-writer; the Local engine layout section shows dream.core.engine_layout.layout_view() read-only when that module
-exists (phase S3, built separately), through the one adapter `engine_layout()`.
-
-S5 (DREAM-146): `save()` takes a `scope` -- "global" (the default, as before) or "project", the workspace's
-`.dream/settings.json` (core/settings.project_path), where a role is saved with its model only; the view names the
-project file (`project_file`) and a project-set row has origin "project". Council rows are always global.
+DREAM-340 keeps Settings to controls the owner can change here. Role assignment,
+provider access, runtime profile controls and Lucid response style have their own
+views. Hidden values remain in core/settings and existing save APIs; this module
+never deletes a setting merely because its row moved. ``relocated`` carries the
+Nested agent-limit row for its existing editor, including an environment lock.
+Engine inspection helpers remain for callers, but Settings does not read that
+service. Secrets remain masked before values leave this module.
 """
 from __future__ import annotations
 
 import importlib
 import json
+import math
 import os
 import re
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from ..core import profiles, settings
-from ..core.profiles import (MAX_OVERRIDE_NUMBER, PROFILE_ENVS, _FLOAT_OVERRIDES, read_settings, settings_path,
+from ..core.profiles import (MAX_OVERRIDE_NUMBER, PROFILE_ENVS, _FLOAT_OVERRIDES, settings_path,
                              shown_path)
 from ..core.providers import PROVIDERS
 from ..environment import NUMERIC_SETTINGS
@@ -44,26 +34,9 @@ _HIDDEN = "hidden"
 
 # (id, title, intro). Rows land in the first section whose rule claims them; the rest go to "Other numbers".
 SECTIONS = (
-    ("models", "Models & providers",
-     "Which provider and model this session runs on, and the providers Dream knows. Choose them when you start "
-     "Dream (--provider/--model or the picker); API keys stay in your environment and are never shown here."),
-    ("roles", "Roles",
-     "Which model does which job. \"Same as main\" means the job runs on the session's own model; a role takes "
-     "effect at the next run of that job. Council members are set in the Council panel."),
-    ("council", "Council",
-     "The saved Council: who leads it and which advisors it consults are set in the Council panel; each advisor's "
-     "model and reasoning effort can be changed here."),                  # the intro is rewritten per state in view()
-    ("agents", "Agents", "How many sub-agents run at the same time. The rest wait their turn."),
-    ("engine", "Local engine layout",
-     "Which model runs on which card arrives with the multi-model engine layout (phase S3). Nothing here to set "
-     "yet; Dream never restarts the engine from this tab."),               # rewritten by engine_layout() in view()
-    ("permissions", "Permissions & sandbox",
-     "How much Dream may do without asking. Not saved between sessions yet."),
-    ("media", "Media", "Programs Dream drives for media work."),
     ("output", "Output & reasoning", "How long one answer may be and how many steps a turn may take."),
     ("profile", "Profile & limits",
-     "The runtime profile and the limits it sets. The limits are saved here; the profile and image input in "
-     "Runtime → Next session. They apply to new sessions."),
+     "Limits for tools, request duration and background work. New chat defaults are below."),
     ("context", "Context management",
      "What the main agent and its sub-agents do when their context window fills, and when. The warning comes a few "
      "points before the trigger so the agent can finish its step and save what it learned."),
@@ -87,7 +60,8 @@ _CATALOG: dict[str, tuple[str, ...]] = {
                      "Codex, Gemini or Grok, with an optional model. Unset, the first one installed is asked."),
     "roles.evaluator": ("Loop evaluator", "The provider and model that grade an autonomous run's result and draft "
                         "optimized prompts. For the run's grade, DREAM_EVALUATOR_PROVIDER and DREAM_EVALUATOR_MODEL "
-                        "come first; the prompt optimizer reads this row only."),
+                        "come first; the prompt optimizer reads this row only. Goal grading requires an enforced "
+                        "tool-free HTTP or Anthropic adapter; native subscription CLI adapters are not supported."),
     "roles.reviewer": ("Code reviewer (/review)", "The provider and model /review hands a diff to. Unset, the "
                        "session's own model reviews it."),
     "behaviour.single_slot_verifier": ("Verifier on a one-conversation engine", "On an engine that caches one "
@@ -107,8 +81,10 @@ _CATALOG: dict[str, tuple[str, ...]] = {
                             "provider except the Claude SDK. /toolcalls changes it for a session.", "Unlimited"),
     "numeric.subagent_rounds": ("Sub-agent steps", "How many tool rounds a delegated sub-agent may run before it "
                                 "must wrap up."),
-    "numeric.max_tool_rounds": ("Steps per turn", "How many model generations one turn may take before Dream "
-                                "stops it with an error."),
+    "numeric.max_tool_rounds": ("Model rounds per turn", "Optional round limit, separate from tool calls. "
+                                "One model request may call several tools; local read-only rounds count half. "
+                                "Unlimited by default; "
+                                "0 or an empty field removes the limit.", "Unlimited"),
     "numeric.frequency_penalty": ("Frequency penalty", "Sent with requests to API providers (OpenAI, xAI) to "
                                   "discourage the model from repeating the same tokens. 0 turns it off. Local models "
                                   "(MachX) use the value on their load screen instead."),
@@ -121,8 +97,26 @@ _CATALOG: dict[str, tuple[str, ...]] = {
     "behaviour.response_style": ("Response style", "How Dream words its replies. Default is Dream's own voice; "
                                  "the others add one short style block to the start of each session."),
     "behaviour.context_overflow": ("Main agent: when the context fills", "compact = cut old history into working "
-                                   "notes; handoff = rewrite the conversation as one Handoff and keep going; stop = "
-                                   "end the turn with a summary of what was done."),
+                                   "notes; handoff = rewrite as one Handoff and keep going. Old Stop settings now "
+                                   "compact and continue."),
+    "behaviour.context_self_edit": ("Ctx Rewrite: enabled by default", "Rewrite working context with local or "
+                                    "shared-sign-in agents. Explicit launch and live Chat choices override this "
+                                    "saved default. Use Ctx Rewrite beside Chat’s context count to change the "
+                                    "running session. Bots have a separate preference. Reviews use model requests."),
+    "behaviour.context_manager": ("Ctx Rewrite: manager", "Main model reviews its own context; Companion uses "
+                                  "a separate request without changing your chat agent or authentication."),
+    "behaviour.context_schedule": ("Ctx Rewrite: schedule", "Manual waits for Review now. Every turn reviews "
+                                   "after a completed user turn; Every model step reviews between model requests. At threshold uses the token count below. Auto uses "
+                                   "context growth and window pressure. Off is controlled by the enable switch."),
+    "behaviour.context_rewrite_tokens": ("Ctx Rewrite: token threshold", "Estimated tokens that trigger an "
+                                         "At threshold review; 64,000 by default. This is not the model window."),
+    "behaviour.context_rewrite_at": ("Ctx Rewrite: Auto pressure point (%)", "Auto considers window pressure at this percentage, "
+                                     "and can review earlier after enough context growth. Overflow handling is separate."),
+    "behaviour.context_target": ("Ctx Rewrite: target (%)", "Desired window percentage after a rewrite; "
+                                 "protected instructions remain. Must be below the Auto review percentage."),
+    "behaviour.context_companion_model": ("Ctx Rewrite: companion model", "Optional model from this same "
+                                          "provider and account. Same as conversation model uses the chat model. "
+                                          "No model is loaded or provider changed by this setting."),
     "behaviour.subagent_overflow": ("Sub-agents: when the context fills", "compact = cut old history; handoff = "
                                     "continue in a fresh context from a progress report; return = stop and report what "
                                     "it has to the main agent."),
@@ -167,16 +161,17 @@ _CATALOG: dict[str, tuple[str, ...]] = {
                                 "cannot see them. When set, images leave this machine.", "Off"),
     "numeric.gui_port": ("Studio port", "The port Studio listens on (0 picks a free one). Studio always listens "
                          "on this machine only (loopback); that is not configurable.", "Any free port"),
-    "profile": ("Runtime profile", "lean, balanced or frontier sizes context and output; auto picks one for the "
+    "profile": ("Runtime profile", "Lean, Balanced or Frontier chooses instruction detail and output allowance. Automatic picks one for the "
                 "provider."),
     "overrides.context_limit": ("Context limit", "The most tokens of conversation Dream keeps in view.",
                                 "Model's own window"),
     "overrides.output_tokens": ("Output reserve", "Tokens kept free for the answer inside the context window."),
     "overrides.idle_timeout_s": ("Idle timeout (seconds)", "How long a request may go without any output before "
-                                 "it is abandoned."),
-    "overrides.subagent_timeout_s": ("Sub-agent timeout (seconds)", "How long one delegated sub-agent may run."),
+                                 "it is abandoned. Frontier defaults to no generation deadline; clear an override to restore that default.", "No frontier generation deadline"),
+    "overrides.subagent_timeout_s": ("Sub-agent timeout (seconds)", "An explicit wall limit for one delegated sub-agent. Frontier defaults to unlimited.", "No frontier worker deadline"),
     "overrides.max_run_tokens": ("Tokens per turn", "The most tokens one user turn may spend.", "Unlimited"),
-    "overrides.max_run_tools": ("Tools per turn", "The most tool calls one user turn may make.", "Unlimited"),
+    "overrides.max_run_tools": ("Total tool calls per run", "Budget checked before Dream tools execute during a run. A lower "
+                                 "per-prompt tool limit can stop the lead agent earlier.", "Unlimited"),
     "overrides.max_run_seconds": ("Active time per turn (seconds)", "An optional limit on working time, "
                                   "approval waits excluded.", "Unlimited"),
     "overrides.max_wall_seconds": ("Total time per turn (seconds)", "An optional limit on elapsed time, "
@@ -204,12 +199,11 @@ _CATALOG: dict[str, tuple[str, ...]] = {
 _PLACEMENT = {
     "models": ("roles.main",),
     "roles": ("roles.", "behaviour.single_slot_verifier"),
-    "council": ("council.",),
     "agents": ("nested.",),
     "engine": ("engine.",),
     "permissions": ("permissions.",),
     "media": ("blender.",),
-    "output": ("output.", "behaviour.response_style", "numeric.tool_budget", "numeric.subagent_rounds", "numeric.max_tool_rounds",
+    "output": ("output.", "behaviour.response_style", "overrides.max_run_tools", "overrides.max_run_tokens", "numeric.tool_budget", "numeric.subagent_rounds", "numeric.max_tool_rounds",
                "numeric.frequency_penalty", "numeric.presence_penalty", "numeric.repetition_penalty"),
     "context": ("behaviour.context_", "behaviour.subagent_overflow"),
     "vitals": ("behaviour.vitals",),
@@ -345,6 +339,11 @@ def _applies(key: str) -> tuple[str, bool]:
                 "/maxtokens changes it now."), True
     if key == settings.STYLE_SETTING:
         return "New sessions (/new starts one).", True
+    if key in {'behaviour.context_self_edit', 'behaviour.context_manager', 'behaviour.context_schedule',
+               'behaviour.context_rewrite_at', 'behaviour.context_rewrite_tokens',
+               'behaviour.context_target', 'behaviour.context_companion_model'}:
+        return ('When using saved defaults. Launch and live Chat choices take precedence; '
+                'change this session beside ctx in Chat. Bots are separate.'), False
     if key == "behaviour.vitals" or key in settings.CONTEXT_SETTINGS:
         return "Now, and in new sessions.", False
     if key == settings.NESTED_SETTING:
@@ -417,6 +416,12 @@ def _file_error(exc: Exception) -> str:
         where = text.removesuffix("; nothing was written") + "; nothing was written"
     elif "symbolic link" in text:
         where = "its folder .dream is a symbolic link or not a real directory of the workspace"
+    elif "workspace" in text and "not a directory" in text:
+        return "The workspace folder cannot be opened. Choose an existing, accessible workspace, then retry the save."
+    elif "regular file" in text:
+        where = "the path must name a regular file"
+    elif isinstance(exc.__cause__, (json.JSONDecodeError, UnicodeError)) or "Expecting " in text:
+        where = "the file does not contain valid JSON"
     else:
         entry = _FILE_ENTRY.search(text)
         where = f"the {entry.group(0)} entry is not valid" if entry else "an entry in it is not valid"
@@ -425,7 +430,23 @@ def _file_error(exc: Exception) -> str:
     return f"The settings file {named} cannot be used: {where}. Dream never rewrites it; repair it by hand, then refresh. {tail}"
 
 
-def _row(key: str, value: Any, source: str, saved: dict) -> dict:
+def _operation_error(exc: Exception) -> str | None:
+    """Safe operational guidance; never repeat a setting's supplied value."""
+    text = str(exc)
+    if text.startswith("Runtime settings are busy:"):
+        return "Settings are busy with another save; retry the save when it finishes. Nothing was saved."
+    if text == "runtime settings lock must be a regular file":
+        return "The settings lock path must be a regular file. Repair the lock path, then retry; nothing was saved."
+    if text.startswith("DREAM_"):
+        name = text.split()[0].rstrip(":")
+        if re.fullmatch(r"DREAM_[A-Z0-9_]+", name):
+            return f"The environment variable {name} is invalid. Change or unset it where Dream starts, then restart."
+    if text.startswith("Unknown provider "):
+        return "The selected provider is not supported. Choose a configured provider; the settings file was not changed."
+    return None
+
+
+def _row(key: str, value: Any, source: str, saved: dict, provider: str | None = None) -> dict:
     label, help_text, empty = _label(key)
     applies, restart = _applies(key)
     value = _mask(value, key)
@@ -437,13 +458,24 @@ def _row(key: str, value: Any, source: str, saved: dict) -> dict:
            if restart else None, "edit": None, "locked": None}
     env, governing = _env_name(key), _governing_env(key)
     # a profile limit that an exact model setting or this model's launch decides is not the saved override's to change
+    # (a limit the saved frontier section decides stays editable: save() writes it back there, DREAM-779)
     decided_elsewhere = key.startswith("overrides.") and origin not in ("default", "global") or "models[" in source
     if _editable(key) and not governing and not decided_elsewhere:
         if key == "output.max_tokens":
             row["edit"] = {"kind": "number", "min": settings.MIN_MAX_TOKENS, "max": MAX_OVERRIDE_NUMBER,
                            "value": value if isinstance(value, int) else None}
-        elif key == "behaviour.vitals":
+        elif key in {"behaviour.vitals", "behaviour.context_self_edit"}:
             row["edit"] = {"kind": "switch"}
+        elif key in {'behaviour.context_manager', 'behaviour.context_schedule'}:
+            choices = ({'self': 'Main model', 'companion': 'Companion'} if key.endswith('context_manager') else
+                       {'auto': 'Auto', 'manual': 'Manual', 'turn': 'Every turn', 'step': 'Every model step', 'threshold': 'At threshold'})
+            row['edit'] = {'kind': 'choice', 'value': value, 'choices': list(choices), 'labels': choices}
+        elif key == 'behaviour.context_companion_model':
+            row['edit'] = _companion_model_editor(value, provider)
+        elif key in {'behaviour.context_rewrite_at', 'behaviour.context_target', 'behaviour.context_rewrite_tokens'}:
+            low, high = {'behaviour.context_rewrite_at': (10, 90), 'behaviour.context_target': (5, 80),
+                         'behaviour.context_rewrite_tokens': (4096, 2000000)}[key]
+            row['edit'] = {'kind': 'number', 'min': low, 'max': high, 'value': value}
         elif key == settings.STYLE_SETTING:
             from ..core import response_styles
             row["edit"] = {"kind": "choice", "value": value, "choices": list(response_styles.STYLES),
@@ -465,7 +497,9 @@ def _row(key: str, value: Any, source: str, saved: dict) -> dict:
         elif key in settings.NUMERIC_KEYS:
             spec = NUMERIC_SETTINGS[settings.NUMERIC_KEYS[key]]
             row["edit"] = {"kind": "number", "step": 1 if spec.kind is int else "any",
-                           "min": 0 if spec.kind is int else None,
+                           "min": 0 if "0" in spec.unlimited else spec.minimum if spec.minimum is not None
+                           else 0 if spec.kind is int else None,
+                           "max": spec.maximum,
                            "value": value if type(value) in (int, float) else None,
                            "placeholder": "0 = no limit" if spec.unlimited else None}
         elif key == "overrides.auto_filer":
@@ -514,6 +548,19 @@ def _row(key: str, value: Any, source: str, saved: dict) -> dict:
     return row
 
 
+def _companion_model_editor(value: Any, provider: str | None) -> dict:
+    """DREAM-439 (owner, 2026-11-14: [feedback]): the Ctx Rewrite companion is chosen from Dream's known models for the session's provider, read from
+    local catalogs only (no provider is contacted). Blank keeps the conversation model; a saved ID missing from the
+    list stays selectable instead of being dropped."""
+    from ..core.model_picker import known_models
+    known = known_models(provider, 'shared') if isinstance(provider, str) and provider else []
+    labels = {'': 'Same as conversation model', **{row['id']: row['label'] for row in known}}
+    if isinstance(value, str) and value and value not in labels:
+        labels[value] = value + " · saved, not in this provider's list"
+    return {'kind': 'choice', 'value': value if isinstance(value, str) else '', 'choices': list(labels),
+            'labels': labels}
+
+
 def _role_editor(name: str, key: str) -> dict:
     """What a role's editor offers, by the role's rule (core/settings): its providers, the words for an unset
     provider (for the critic that is the default itself, so an untouched Save writes nothing), the model field's
@@ -527,13 +574,15 @@ def _role_editor(name: str, key: str) -> dict:
         unset, placeholder = "Not set · local MachX only", "Same as main"
         reset = ("Use sub-agents default" if key.startswith("roles.subagents.") and key != "roles.subagents.default"
                  else "Use main model")
-    return {"providers": list(providers), "provider_unset": unset, "model_placeholder": placeholder, "reset": reset,
+    return {"providers": [p for p in providers if p != "gemini"], "provider_unset": unset, "model_placeholder": placeholder, "reset": reset,
             "model_required": model_required, "provider_required": provider_required}
 
 
 def _providers() -> list[dict]:
     rows = []
     for key, spec in PROVIDERS.items():
+        if key == 'gemini':
+            continue  # Legacy enterprise/API CLI is not offered in setup or Settings.
         if spec.kind == "cli":
             credential = f"signs in through its own program ({spec.cli_cmd})"
         elif spec.kind == "anthropic":
@@ -561,7 +610,7 @@ def _blender_row(saved: dict) -> tuple[Any, str]:
     return "/usr/bin/blender", "default"
 
 
-# --- the Council (var/moe.json, through core/moe) ----------------------------------------------------------
+# --- rows for values that do not come from core/settings ---------------------------------------------------
 
 def _plain_row(key: str, label: str, help_text: str, value: Any, display: str, *, source: str, source_text: str,
                applies: str, restart: bool = False, restart_label: str | None = None, edit: dict | None = None,
@@ -570,106 +619,6 @@ def _plain_row(key: str, label: str, help_text: str, value: Any, display: str, *
     return {"key": key, "label": label, "help": help_text, "value": value, "display": display, "source": source,
             "source_text": source_text, "origin": _origin(source), "applies": applies, "restart": restart,
             "restart_label": restart_label, "edit": edit, "locked": locked}
-
-
-def _council_note() -> str | None:
-    """An unusable Council file as the tab says it (DREAM-148): its path and the entry at fault, never a value in
-    it, as a sentence without its final period; None when the file is usable or absent."""
-    from ..core import moe
-    note = moe.config_note(entry_only=True)
-    return f"{note[0].upper()}{note[1:]}" if note else None
-
-
-def _council_section(choices: dict[str, dict]) -> tuple[str, list[dict]]:
-    """(intro, rows) for the Council section: the saved Council in moe.json (moe.load_config), its main agent
-    read-only and one editable row per advisor (model and effort, with the Council panel's own suggestions)."""
-    from ..core import moe
-    name = moe.CONFIG_PATH.name
-    cfg = moe.load_config()
-    if cfg is None:
-        note = _council_note()          # an unusable file (DREAM-148); never an offer to overwrite it
-        if note:
-            return f"{note}, then refresh.", []
-        state = f"{name} cannot be read" if moe.CONFIG_PATH.exists() else f"no Council is saved yet ({name})"
-        return (f"The Council's members and their models live in {name}: {state}. Set the Council up in the Council "
-                "panel; each advisor's model and effort can then be changed here.", [])
-    label_of = lambda key: PROVIDERS[key].label if key in PROVIDERS else key  # noqa: E731
-    source_text = f"Saved in {name}, the Council's own file"
-    main = {"provider": cfg.orchestrator, "effort": cfg.orchestrator_effort}
-    rows = [_plain_row("council.main", "Council main agent", "The provider that leads a Council session, and its "
-                       "reasoning effort. Members: " + (", ".join(label_of(k) for k in cfg.advisors) or "none") + ".",
-                       main, f"{label_of(cfg.orchestrator)} ({cfg.orchestrator})"
-                       + (f" · effort {cfg.orchestrator_effort}" if cfg.orchestrator_effort else ""),
-                       source="global", source_text=source_text, applies="When a Council session starts.",
-                       locked="Change the main agent and the members in the Council panel.")]
-    for key in cfg.advisors:
-        model, effort = cfg.advisor_models.get(key), cfg.advisor_efforts.get(key)
-        choice = choices.get(key, {})
-        rows.append(_plain_row(
-            f"council.advisor.{key}", f"Council advisor: {label_of(key)}",
-            f"The model and reasoning effort {label_of(key)} is consulted with. Empty means the provider's own "
-            "default.", {"model": model, "effort": effort},
-            f"{model or 'its default model'} · effort {effort or 'default'}",
-            source="global" if (model or effort) else "default", source_text=source_text,
-            applies="The next Council consult.",
-            edit={"kind": "council", "model": model or "", "effort": effort or "", "removable": bool(model or effort),
-                  "models": [{"id": m["id"], "label": m["label"]} for m in choice.get("models", [])
-                             if isinstance(m, dict) and "id" in m],
-                  "efforts": list(choice.get("efforts", []))}))
-    intro = (f"The saved Council ({name}): its main agent and members are set in the Council panel; each advisor's "
-             "model and reasoning effort can be changed here. The running session takes a change when its Council "
-             "is this saved one.")
-    return intro, rows
-
-
-def _save_council(key: str, value: Any) -> dict:
-    """`settings_save` for a council.advisor.<key> row: the advisor's model and effort in moe.json, checked with
-    the Council's own rules (council_config) and written only through moe.save_config; null clears both."""
-    from dataclasses import asdict, replace
-    from ..core import council_config, moe
-    advisor = key.removeprefix("council.advisor.")
-    if not key.startswith("council.advisor.") or not advisor:
-        raise ValueError(f"{key} cannot be changed here; the Council main agent and members are set in the Council "
-                         "panel.")
-    cfg = moe.load_config()
-    if cfg is None:
-        note = moe.config_note(entry_only=True)        # DREAM-148: an unusable file is named, and stays as it is
-        if note:
-            raise ValueError(f"{key}: {note}; nothing was saved.")
-        raise ValueError(f"{key}: no Council is saved yet. Set one up in the Council panel first.")
-    if advisor not in cfg.advisors:
-        raise ValueError(f"{key}: {advisor} is not a member of the saved Council. Add it in the Council panel first.")
-    models = {k: v for k, v in cfg.advisor_models.items() if k != advisor}
-    efforts = {k: v for k, v in cfg.advisor_efforts.items() if k != advisor}
-    if value is not None:
-        if not isinstance(value, dict) or set(value) - {"model", "effort"}:
-            raise ValueError(f"{key}: enter a model and an effort only.")
-        try:
-            model = council_config.validate_model(value.get("model") or "", allow_empty=True)
-        except ValueError:
-            raise ValueError(f"{key}.model: enter a model name of up to 256 characters without control "
-                             "characters.") from None
-        effort = value.get("effort") or ""
-        if effort:
-            try:
-                council_config.validate_effort(advisor, effort, model or None, structural_only=True)
-            except ValueError:
-                raise ValueError(f"{key}.effort: choose one of the efforts listed for {advisor}.") from None
-        if model:
-            models[advisor] = model
-        if effort:
-            efforts[advisor] = effort
-    new = replace(cfg, advisor_models=models, advisor_efforts=efforts)
-    try:
-        council_config.parse_config(asdict(new))         # the file's own rules, before anything is written
-    except ValueError:
-        raise ValueError(f"{key}: Dream refused this value; nothing was saved.") from None
-    try:
-        moe.save_config(new)
-    except OSError as exc:
-        raise ValueError(f"{key}: {moe.CONFIG_PATH.name} could not be written ({exc.strerror or 'unknown error'}); "
-                         "nothing was saved.") from None
-    return {"key": key, "applies": ("Removed from" if value is None else "Saved to") + f" {moe.CONFIG_PATH.name}."}
 
 
 # --- the engine layout (phase S3's module, read here) -----------------------------------------------------
@@ -732,63 +681,71 @@ def _warnings(rows: list[dict], saved: dict, choices: dict[str, dict]) -> list[s
     return notes
 
 
+# These editors have one owner. Filtering affects only this page, never storage.
+_RELOCATED_SECTIONS = frozenset({"models", "roles", "agents", "engine", "permissions", "media"})
+_RELOCATED_KEYS = frozenset({settings.STYLE_SETTING, "overrides.context_limit", "overrides.output_tokens",
+                             "overrides.idle_timeout_s"})
+
+
 def view(*, provider: str, model: str | None, session: dict | None = None, mode: str | None = None,
-         running_max_tokens: int | None = None) -> dict:
-    """The `settings_get` payload. An unusable settings file is reported (ok false) and never rewritten.
-    `running_max_tokens` is the output ceiling this Dream process uses (config.MAX_OUTPUT_TOKENS): a saved
-    output.max_tokens applies only when Dream starts, so "Output a turn may use now" is worked out from it."""
-    from ..core import council_config
-    from ..core.subagents import builtin_names
+         running_max_tokens: int | None = None, include_engine_layout: bool = True) -> dict:
+    """Return editable page rows without probing providers or the local engine.
+
+    Existing keyword arguments remain accepted for callers. Effective values and
+    save validation still come from core/settings. Read-only rows are omitted,
+    including rows whose environment or model launch prevents editing here.
+    """
     project = settings.project_path()
     result: dict[str, Any] = {"ok": True, "error": None, "provider": provider, "model": model,
                               "file": str(settings_path()),
-                              "project_file": str(project) if project is not None else None,   # DREAM-146
-                              "sections": [], "warnings": [], "providers": _providers(),
-                              "agents": sorted(builtin_names() - {"verifier", "filer"}),
-                              "role_providers": list(settings.role_providers("subagents"))}   # the add-a-type form
-    # The Council panel's own choices (availability, model suggestions, efforts): local prerequisites, no probe.
-    choices = {row["key"]: row for row in council_config.provider_choices()}
+                              "project_file": str(project) if project is not None else None,
+                              "sections": [], "warnings": [], "relocated": {}}
     try:
-        # As the runtime reads them (DREAM-146, gate round 2): an unusable project file is ignored as a whole and
-        # reported below; the tab keeps working on the global values, and global saves still go through.
         saved = settings.read_runtime()
+        # What this provider's next conversation uses: the saved frontier section over "overrides" for a cloud
+        # provider (DREAM-779), so the Runtime form and the context control show the number that is in effect.
+        limits = {**saved.get("overrides", {}), **(saved.get("frontier", {}) if _cloud(provider) else {})}
+        result["profile_default"] = {
+            "profile": saved.get("profile", "auto"),
+            "overrides": {key: limits.get(key) for key in ("output_tokens", "idle_timeout_s", "vision")
+                          if key in limits},
+        }
+        result["context_default"] = {"configured_limit": limits.get("context_limit")}
         rows = settings.effective(provider=provider, model=model, session=session, strict=False)
-        session = dict(session or {})
-        # Not with a launch max_tokens: a request then asks for that, never for Dream's own ceiling, which this
-        # second pass would show in its place (131,072 beside a 16,384 launch, the owner's run of 2026-10-02).
-        if (running_max_tokens is not None and session.get("output.max_tokens") is None
-                and session.get("output.preset_max_tokens") is None):
-            running = settings.effective(provider=provider, model=model, strict=False,
-                                         session={**session, "output.max_tokens": running_max_tokens})["output.ceiling"]
-            rows["output.ceiling"] = (running if running.source != "session"
-                                      else settings.Effective(running.value, "session (in effect since Dream started)"))
+        context_row = rows.get('overrides.context_limit')
+        if context_row is not None and (context_row.source.startswith('env ') or 'models[' in context_row.source):
+            value = 'Automatic' if context_row.value is None else f'{context_row.value:,} tokens'
+            result['context_default']['notice'] = (
+                f'The effective default for this model is {value}, from {context_row.source}. '
+                'It takes precedence over the saved computer default. Apply to current chat changes this chat only.')
     except ValueError as exc:
-        # The page shows only the error then, so an unusable Council file is said there too (DREAM-148).
-        council = _council_note()
-        result.update(ok=False, error=_file_error(exc) + (f" {council}." if council else ""))
+        result.update(ok=False, error=_operation_error(exc) or _file_error(exc))
         return result
     problem = settings.project_problem()
     result["project_error"] = (
         f"The project file {project} cannot be used and is ignored: {problem}. Dream never rewrites it; repair it "
         "by hand, then refresh. Saves to this computer still work; saves to this workspace are refused until then."
         if problem else None)
-    extra = {"blender.binary": _blender_row(saved)}
-    if mode:
-        extra["permissions.mode"] = (mode, "session")
     grouped: dict[str, list[dict]] = {section: [] for section, *_ in SECTIONS}
-    for key, (value, source) in [*rows.items(), *extra.items()]:
-        grouped[_section_of(key)].append(_row(key, value, source, saved))
-    intros = {}
-    intros["council"], grouped["council"] = _council_section(choices)
-    grouped["engine"], intros["engine"] = engine_layout()
-    result["sections"] = [{"id": section, "title": title, "intro": intros.get(section, intro), "rows": grouped[section]}
-                          for section, title, intro in SECTIONS if grouped[section] or section in ("engine", "council")]
-    result["warnings"] = _warnings([row for rows_ in grouped.values() for row in rows_], saved, choices)
+    for key, (value, source) in rows.items():
+        if key == settings.NESTED_SETTING:
+            result["relocated"][key] = _row(key, value, source, saved)
+        section = _section_of(key)
+        if section in _RELOCATED_SECTIONS or key in _RELOCATED_KEYS:
+            continue
+        row = _row(key, value, source, saved, provider=provider)
+        if row["edit"] is not None:
+            # A global-only preference must not offer a workspace save that the
+            # validated writer will inevitably refuse.
+            row["scopes"] = (["global", "project"] if key == "output.max_tokens" or key.startswith("behaviour.")
+                             else ["global"])
+            grouped[section].append(row)
+    result["sections"] = [{"id": section, "title": title, "intro": intro, "rows": grouped[section]}
+                          for section, title, intro in SECTIONS if grouped[section]]
     if result["project_error"]:
-        result["warnings"].insert(0, result["project_error"])
-    council = _council_note() if not grouped["council"] else None
-    if council:                         # DREAM-148: an unusable Council file is a setting to check
-        result["warnings"].append(f"{council}.")
+        result["warnings"].append(result["project_error"])
+    if warning := settings.evaluator_adapter_warning(rows["roles.evaluator"].value, provider):
+        result["warnings"].append(warning)
     return result
 
 
@@ -839,7 +796,8 @@ def _role_value(key: str, value: Any, scope: str = "global") -> dict:
 def _max_tokens(value: Any) -> int:
     text = str(value) if type(value) is int else value if isinstance(value, str) else ""
     text = text.strip()
-    number = int(text.replace("_", "").replace(",", "")) if _ASCII_NUMBER.match(text) else None
+    digits = text.replace("_", "").replace(",", "").lstrip("0") or "0"
+    number = int(digits) if _ASCII_NUMBER.match(text) and len(digits) <= len(str(MAX_OVERRIDE_NUMBER)) else None
     if number is None or not settings.MIN_MAX_TOKENS <= number <= MAX_OVERRIDE_NUMBER:
         raise ValueError(f"output.max_tokens: enter a whole number from {settings.MIN_MAX_TOKENS:,} to "
                          f"{MAX_OVERRIDE_NUMBER:,}, in digits 0-9.")
@@ -855,23 +813,26 @@ def _max_agents(value: Any) -> str | None:
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     text = str(value) if type(value) is int else value.strip() if isinstance(value, str) else ""
-    if not (text.isascii() and text.isdigit()) or int(text) < 1:
+    digits = text.lstrip("0") or "0"
+    if not (text.isascii() and text.isdigit()) or len(digits) > 1024 or int(digits) < 1:
         raise ValueError(f"{settings.NESTED_SETTING}: {_MAX_AGENTS_REFUSAL}")
     return text
 
 
-def save(key: Any, value: Any, scope: Any = "global") -> dict:
+def _cloud(provider: str | None) -> bool:
+    """Whether `provider` names a cloud provider, the ones the saved frontier section applies to (DREAM-779)."""
+    return provider in PROVIDERS and not profiles.is_local(PROVIDERS[provider])
+
+
+def save(key: Any, value: Any, scope: Any = "global", provider: str | None = None) -> dict:
     """The `settings_save` action: set (or, with value null, remove) one editable setting, in the global file or
     (`scope` "project", DREAM-146) the workspace's project file. A refused value raises ValueError with a plain
-    sentence naming the key, and nothing is written."""
+    sentence naming the key, and nothing is written. `provider` is the conversation's: a profile limit the saved
+    frontier section holds is saved there from a cloud conversation (DREAM-779), in `overrides` otherwise."""
     if not isinstance(key, str) or not key:
         raise ValueError("Choose a setting to save: the request named no key.")
     if scope not in settings.SCOPES:
         raise ValueError("scope: choose global (this computer) or project (this workspace).")
-    if key.startswith("council."):
-        if scope != "global":
-            raise ValueError(f"{key}: the Council is one file for every workspace; save it with the global scope.")
-        return {**_save_council(key, value), "scope": scope}   # the Council's own file and writer, not runtime-settings.json
     if not _editable(key):
         raise ValueError(f"{key} cannot be changed here" + (
             "; change it in Runtime \u2192 Next session." if key == "profile" or key.startswith("overrides.")
@@ -889,7 +850,7 @@ def save(key: Any, value: Any, scope: Any = "global") -> dict:
         raise ValueError(f"{key}: this setting is saved on this computer only (the global scope); a project file may "
                          "not set it.")
     if key.startswith("overrides."):
-        return _save_override(key, value)
+        return _save_override(key, value, cloud=_cloud(provider))
     try:
         # An unusable file is refused before any write: for the project scope either file, for the global scope
         # the global file alone -- a bad project file does not block saves to this computer (gate round 2).
@@ -901,9 +862,9 @@ def save(key: Any, value: Any, scope: Any = "global") -> dict:
             settings.unset_value(key, scope=scope)
         elif key == "output.max_tokens":
             settings.set_value(key, str(_max_tokens(value)), scope=scope)
-        elif key == "behaviour.vitals":
+        elif key in {"behaviour.vitals", "behaviour.context_self_edit"}:
             if type(value) is not bool:
-                raise ValueError("behaviour.vitals: choose on or off.")
+                raise ValueError(f"{key}: choose on or off.")
             settings.set_value(key, "on" if value else "off", scope=scope)
         elif key == settings.NESTED_SETTING:
             settings.set_value(key, value, scope=scope)
@@ -917,7 +878,10 @@ def save(key: Any, value: Any, scope: Any = "global") -> dict:
             settings.set_role(key, _role_value(key, value, scope), scope=scope)    # the whole role in one validated write
     except ValueError as exc:
         message = str(exc)
-        if message.startswith(("Cannot use project settings", "Cannot read runtime settings",
+        operational = _operation_error(exc)
+        if operational:
+            message = f"{key}: {operational}"
+        elif message.startswith(("Cannot use project settings", "Cannot read runtime settings",
                                "Cannot use runtime settings")):
             message = f"{key} was not saved. " + _file_error(exc)     # the file's problem, with its entry named
         elif not message.startswith(key) or "'" in message:           # the writer's own wording: keep only the key
@@ -933,10 +897,32 @@ def save(key: Any, value: Any, scope: Any = "global") -> dict:
 
 
 
-def _save_override(key: str, value: Any) -> dict:
+def save_profile(payload: dict, provider: str | None = None) -> dict:
+    """Save one profile form through the same writer before or during a chat. `provider` is the conversation's: from
+    a cloud conversation a limit the saved frontier section holds is saved there (DREAM-779)."""
+    if not isinstance(payload, dict) or payload.get("action") != "profile":
+        raise ValueError("Expected a profile settings action")
+    if set(payload) - {"action", "profile", "overrides", "replace"} or "profile" not in payload:
+        raise ValueError("A profile save requires a profile and only profile fields")
+    if not isinstance(payload["profile"], str):
+        raise ValueError("Choose a supported profile")
+    overrides = payload.get("overrides")
+    if overrides is not None and not isinstance(overrides, dict):
+        raise ValueError("Profile overrides must be an object")
+    if "replace" in payload:
+        profiles.update_profile_fields(payload["profile"], overrides or {}, payload["replace"],
+                                       cloud=_cloud(provider))
+    else:
+        profiles.save_settings(payload["profile"], overrides)
+    return {"applies": "new sessions", "profile": payload["profile"]}
+
+
+def _save_override(key: str, value: Any, *, cloud: bool = False) -> dict:
     """overrides.<field> from this tab: the global file's "overrides" section, the one Runtime -> Next session saves
     (core/profiles validates it); `value` None removes the field (the profile's own value again). A number field posts
-    text; an empty one removes the override too."""
+    text; an empty one removes the override too. From a cloud conversation (`cloud`), a field the saved "frontier"
+    section holds is changed there instead (DREAM-779): that is the value the conversation showed and uses, and the
+    local engine's number in "overrides" is left alone."""
     field = key.removeprefix("overrides.")
     if field == "auto_filer":
         if value is not None and type(value) is not bool:
@@ -952,21 +938,25 @@ def _save_override(key: str, value: Any) -> dict:
                 number = float(text)
             except ValueError:
                 raise ValueError(f"{key} must be a number, not {text!r}.") from None
+            if not math.isfinite(number):
+                raise ValueError(f"{key} must be a finite number; nothing was saved.")
             value = number if field in _FLOAT_OVERRIDES else int(number) if number.is_integer() else number
 
     def change(saved):
-        overrides = dict(saved.get("overrides", {})) if isinstance(saved.get("overrides", {}), dict) else {}
+        frontier = saved.get("frontier", {})
+        section = "frontier" if cloud and isinstance(frontier, dict) and field in frontier else "overrides"
+        overrides = dict(saved.get(section, {})) if isinstance(saved.get(section, {}), dict) else {}
         if value is None:
             overrides.pop(field, None)
         else:
             overrides[field] = value
-        return {**saved, "version": 1, "overrides": overrides}
+        return {**saved, "version": 1, section: overrides}
     try:
         profiles.update_settings(change)
     except ValueError as exc:
-        message = str(exc)
-        raise ValueError(message if message.startswith(("overrides.", "Unknown")) else
-                         f"{key} was not saved. " + _file_error(exc)) from None
+        message = str(exc).replace("frontier." + field, key)
+        raise ValueError(_operation_error(exc) or (message if message.startswith(("overrides.", "Unknown")) else
+                         f"{key} was not saved. " + _file_error(exc))) from None
     except OSError as exc:
         raise ValueError(f"{key}: the settings file could not be written ({exc.strerror or 'unknown error'}); "
                          "nothing was saved.") from None

@@ -1,9 +1,9 @@
 """DREAM-175..177: context management -- what the main agent and its sub-agents do when their context fills.
 
-The owner's design (2026-09-27): the main agent chooses compact, handoff or stop; a sub-agent compact, handoff or
+The current design (2026-11-04): the main agent compacts or hands off and continues; a sub-agent compact, handoff or
 return; one trigger for all of them (80 % of the window by default) and a warning a few points before it (5 by
 default). All four are behaviour settings (the file, `/settings`, the Settings tab) and apply to the running
-session. Fresh start is now called Handoff. `error`, the old name of `stop`, keeps loading.
+session. Fresh start is now called Handoff. Legacy `error` and `stop` settings load as compact-and-continue.
 
 No engine, no GPU.
 """
@@ -49,13 +49,15 @@ def _backend(**local_options):
 
 def test_defaults_are_the_owners_design():
     assert settings.context_policy() == {"context_overflow": "compact", "subagent_overflow": "return",
-                                         "context_trigger": 80, "context_warning": 5}
+        "context_trigger": 80, "context_warning": 5, "context_self_edit": False,
+        "context_manager": "self", "context_schedule": "auto", "context_rewrite_at": 50,
+        "context_target": 25, "context_rewrite_tokens": 64000, "context_companion_model": ""}
 
 
 @pytest.mark.parametrize("key,text,stored", [
     ("behaviour.context_overflow", "handoff", "handoff"),
-    ("behaviour.context_overflow", "Stop", "stop"),
-    ("behaviour.context_overflow", "error", "stop"),          # the old name is stored as the new one
+    ("behaviour.context_overflow", "Stop", "compact"),
+    ("behaviour.context_overflow", "error", "compact"),          # the old name is stored as the new one
     ("behaviour.subagent_overflow", "compact", "compact"),
     ("behaviour.subagent_overflow", "handoff", "handoff"),
     ("behaviour.context_trigger", "85", 85),
@@ -71,7 +73,7 @@ def test_each_value_is_set_and_read_back(key, text, stored):
 
 
 @pytest.mark.parametrize("key,text,named", [
-    ("behaviour.context_overflow", "return", "compact, handoff, stop"),
+    ("behaviour.context_overflow", "return", "compact, handoff"),
     ("behaviour.subagent_overflow", "stop", "compact, handoff, return"),
     ("behaviour.subagent_overflow", "error", "compact, handoff, return"),   # the alias is the lead's only
     ("behaviour.context_trigger", "9", "10 to 95"),
@@ -96,10 +98,11 @@ def test_a_warning_at_or_past_the_saved_trigger_is_refused_and_the_file_keeps_it
     assert read_settings()["behaviour"] == {"context_trigger": 30}
 
 
-def test_an_old_file_with_error_still_loads_as_stop():
-    _write({"version": 1, "behaviour": {"context_overflow": "error"}})
-    assert settings.context_policy()["context_overflow"] == "stop"
-    assert settings.effective()["behaviour.context_overflow"].value == "stop"
+@pytest.mark.parametrize("legacy", ["error", "stop"])
+def test_an_old_file_with_error_loads_as_compact(legacy):
+    _write({"version": 1, "behaviour": {"context_overflow": legacy}})
+    assert settings.context_policy()["context_overflow"] == "compact"
+    assert settings.effective()["behaviour.context_overflow"].value == "compact"
     settings.validate(read_settings())                         # the file is valid as it stands
 
 
@@ -153,7 +156,7 @@ def test_the_backend_takes_the_policy_and_a_launch_choice_wins_for_its_launch():
     assert b._context_overflow == "handoff" and b._context_policy["subagent_overflow"] == "return"
     launched = _backend(context_overflow="error")               # an old saved launch
     launched.apply_context_policy()
-    assert launched._context_overflow == "stop"
+    assert launched._context_overflow == "compact"
 
 
 def _app(live, workspace):
@@ -171,7 +174,7 @@ def test_slash_settings_applies_to_the_running_session(tmp_path):
     live.apply_context_policy()
     app = _app(live, tmp_path)
     asyncio.run(app._command("/settings set behaviour.context_overflow stop"))
-    assert live._context_overflow == "stop"
+    assert live._context_overflow == "compact"
     asyncio.run(app._command("/settings set behaviour.context_trigger 70"))
     assert live._context_policy["context_trigger"] == 70
     asyncio.run(app._command("/settings unset behaviour.context_overflow"))
@@ -180,25 +183,26 @@ def test_slash_settings_applies_to_the_running_session(tmp_path):
 
 # --- P1: the local launch control -------------------------------------------------------------------------
 
-@pytest.mark.parametrize("raw,value", [("compact", "compact"), ("handoff", "handoff"), ("stop", "stop"),
-                                       ("error", "stop")])
-def test_the_launch_control_takes_the_new_words_and_reads_error_as_stop(raw, value):
+@pytest.mark.parametrize("raw,value", [("compact", "compact"), ("handoff", "handoff"), ("stop", "compact"),
+                                       ("error", "compact")])
+def test_the_launch_control_migrates_legacy_stopping_policies(raw, value):
     assert parse_value(BY_NAME["context_overflow"], raw) == value
     assert validate_options({"context_overflow": raw})["context_overflow"] == value
 
 
-def test_the_desktop_picker_offers_the_three_words_and_an_old_saved_error_loads_as_stop():
+@pytest.mark.parametrize("legacy", ["error", "stop"])
+def test_the_desktop_picker_offers_continuation_and_migrates_old_saved_error(legacy):
     from dream.desktop.startup import validate_selection
     from dream.local.settings import available_controls
     control = next(c for c in available_controls({}) if c.name == "context_overflow")
-    assert control.choices == ("compact", "handoff", "stop")        # the desktop picker lists the Control's choices
+    assert control.choices == ("compact", "handoff")        # the desktop picker lists the Control's choices
     picker = {"controls": [{"name": "context_overflow", "kind": "overflow", "choices": list(control.choices)}]}
-    picked = validate_selection({"ctx": 4096, "gpus": None, "options": {"context_overflow": "error"}}, picker)
-    assert picked["options"]["context_overflow"] == "stop"
+    picked = validate_selection({"ctx": 4096, "gpus": None, "options": {"context_overflow": legacy}}, picker)
+    assert picked["options"]["context_overflow"] == "compact"
 
 
 def test_the_launch_control_refuses_other_words():
-    with pytest.raises(ValueError, match="compact, handoff or stop"):
+    with pytest.raises(ValueError, match="compact or handoff"):
         parse_value(BY_NAME["context_overflow"], "return")
 
 
@@ -211,7 +215,7 @@ def test_the_settings_tab_shows_and_saves_them():
     rows = {row["key"]: row for row in section["rows"]}
     assert set(rows) == set(settings.CONTEXT_SETTINGS)
     assert rows["behaviour.context_overflow"]["edit"] == {"kind": "choice", "value": "compact",
-                                                          "choices": ["compact", "handoff", "stop"]}
+                                                          "choices": ["compact", "handoff"]}
     assert rows["behaviour.subagent_overflow"]["edit"]["choices"] == ["compact", "handoff", "return"]
     assert rows["behaviour.context_trigger"]["edit"]["kind"] == "number"
     assert rows["behaviour.context_trigger"]["applies"].startswith("Now")
@@ -239,10 +243,10 @@ def test_nothing_the_owner_sees_says_fresh_start():
     assert "Fresh start" not in HELP and "/handoff" in HELP
 
 
-def test_the_backend_never_treats_the_old_word_as_compact():
+def test_the_backend_migrates_the_old_word_to_compact():
     b = _backend()
-    b._context_overflow = "error"                               # whatever still says it gets stop
-    assert b._context_overflow == "stop" and b._maybe_compact() == []
+    b._context_overflow = "error"                               # Old saved launches must not dead-end the turn.
+    assert b._context_overflow == "compact" and b._maybe_compact() == []
 
 
 # --- P2: the main agent at the warning and the trigger (DREAM-176) --------------------------------------------
@@ -327,33 +331,29 @@ async def test_handoff_rewrites_the_conversation_mid_turn_and_the_turn_carries_o
 
 
 @pytest.mark.usefixtures("long_turns")
-async def test_stop_ends_the_turn_at_the_trigger_with_what_it_found_and_elides_nothing():
-    engine, b = _session({"context_overflow": "stop"}, side=[{"text": "Read 20 files; 20 are left."}])
+async def test_legacy_stop_compacts_and_finishes_the_long_tool_turn():
+    engine, b = _session({"context_overflow": "stop"})
     events = await turn(b, "read them all")
     result = next(e.data for e in events if e.kind == "result")
-    assert result["is_error"] and result["subtype"] == "context_stop"
-    said = " ".join(str(e.data) for e in events if e.kind == "system")
-    assert "Context stop" in said and "behaviour.context_overflow = stop" in said and "/handoff" in said
-    assert "error" not in said.lower()
-    assert b.messages[-1] == {"role": "assistant", "content": "Read 20 files; 20 are left."}   # the salvage
-    assert not any("[elided" in str(m.get("content")) for m in b.messages)
+    assert not result["is_error"]
+    assert [e for e, _ in b.runtime_meter.records if e == "compaction"]
+    assert not [e for e, _ in b.runtime_meter.records if e == "context_stop"]
     assert max(r["prompt_tokens"] for r in _lead(engine)) <= 0.80 * WINDOW
-    assert [e for e, _ in b.runtime_meter.records if e == "context_stop"]
+    assert len(_lead(engine)) == 41  # All forty file reads and the final answer ran.
 
 
 @pytest.mark.usefixtures("long_turns")
-async def test_stop_at_the_first_round_asks_for_no_summary_and_an_old_error_setting_stops_too():
-    engine, b = _session({"context_overflow": "stop"})
-    b.messages.append({"role": "user", "content": "x" * (4 * WINDOW)})      # already past the line
-    b.messages.append({"role": "assistant", "content": "ok"})
+@pytest.mark.parametrize("legacy", ["stop", "error"])
+async def test_an_already_full_history_recovers_before_the_next_model_request(legacy):
+    engine, b = _session({"context_overflow": legacy}, n=0)
+    b.messages += [{"role": "user", "content": "x" * (4 * WINDOW)},
+                   {"role": "assistant", "content": "ok"}]
     events = await turn(b, "next")
-    assert next(e.data for e in events if e.kind == "result")["subtype"] == "context_stop"
-    assert not [r for r in engine.requests if r["kind"] != "lead"]         # no salvage request
-    engine2, old = _session({})
-    old._context_overflow = "error"
-    old.messages += [{"role": "user", "content": "x" * (4 * WINDOW)}, {"role": "assistant", "content": "ok"}]
-    events = await turn(old, "next")
-    assert next(e.data for e in events if e.kind == "result")["subtype"] == "context_stop"
+    assert not next(e.data for e in events if e.kind == "result")["is_error"]
+    assert [e for e, _ in b.runtime_meter.records if e == "compaction"]
+    assert not [e for e, _ in b.runtime_meter.records if e == "context_stop"]
+    assert max(r["prompt_tokens"] for r in _lead(engine)) <= 0.80 * WINDOW
+    assert not [r for r in engine.requests if r["kind"] != "lead"]
 
 
 @pytest.mark.usefixtures("long_turns")

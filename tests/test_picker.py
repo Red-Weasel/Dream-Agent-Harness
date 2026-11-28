@@ -49,13 +49,13 @@ def claims_sign_in(row) -> bool:
 
 def test_provider_rows_structure_when_nothing_installed(home):
     rows = picker.detect_providers()
-    assert [r.key for r in rows] == ["anthropic", "codex", "grok", "antigravity", "moe"]
+    assert [r.key for r in rows] == ["anthropic", "codex", "grok", "antigravity"]
     by = {r.key: r for r in rows}
     for key in CLI_ROWS:
         assert by[key].ready is False and by[key].status == "not installed"
         assert "install" in by[key].note
-    # With nothing installed, Dream MoE can't form a council.
-    assert by["moe"].ready is False
+    # Retired Council is never offered as a lead.
+    assert "moe" not in by
     assert sum(r.ready for r in rows) == 0
     assert not any(claims_sign_in(r) for r in rows)
 
@@ -72,7 +72,7 @@ def test_installed_clis_are_selectable_without_any_sign_in_file(home):
         assert by[key].ready is True, key
         assert by[key].status.startswith("installed")
         assert "sign-in not checked" in by[key].note
-    assert by["moe"].ready is True and by["moe"].status.startswith("4 ")
+    assert "moe" not in by and sum(row.ready for row in by.values()) == 4
     assert not any(claims_sign_in(r) for r in by.values())
 
 
@@ -99,8 +99,8 @@ def test_a_cli_on_path_is_installed_not_signed_in(home, monkeypatch):
     assert by["anthropic"].ready is True and by["anthropic"].status == "installed"
     assert not claims_sign_in(by["anthropic"])
     assert by["codex"].ready is False and by["grok"].ready is False and by["antigravity"].ready is False
-    # The council count is installed providers, one here.
-    assert by["moe"].ready is True and by["moe"].status.startswith("1 ")
+    # Installation cannot resurrect the retired roster option.
+    assert "moe" not in by and sum(row.ready for row in by.values()) == 1
 
 
 def test_codex_model_is_a_display_detail_that_decides_nothing(home):
@@ -117,5 +117,5 @@ def test_render_picker_runs_without_models(home):
     console = Console(file=io.StringIO(), force_terminal=False, width=80)
     picker.render_picker(console, picker.detect_providers(), [])
     out = console.file.getvalue()
-    assert "Claude" in out and "Dream MoE" in out
+    assert "Claude" in out and "Dream MoE" not in out
     assert "signed in" not in out and "Phase" not in out

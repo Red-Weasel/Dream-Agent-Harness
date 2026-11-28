@@ -1,0 +1,26 @@
+.workspace-rail { background: #08080b; border-right: 1px solid #29262d; padding: 16px 12px 12px; }
+.workspace-heading { font-size: 14px; font-weight: 600; color: #f2f2f2; margin-bottom: 4px; }
+.workspace-rail entry, .workspace-rail button { min-height: 24px; }
+.workspace-rail expander > title { padding: 8px 6px; margin-top: 6px; color: #f2f2f2; border-radius: 8px; }
+.workspace-rail expander > title:hover { background: #19141d; }
+.workspace-rail expander > title > arrow { color: #f2f2f2; min-width: 16px; min-height: 16px; }
+.workspace-project { font-weight: 600; color: #f2f2f2; }
+.workspace-count { font-size: 11px; color: #b8b8b8; background: #1c1a20; border-radius: 9px; padding: 1px 7px; }
+/* DREAM-788: the picker of conversations to bring in, in the list's own colours (the toolkit's default is white). */
+.bring-list, .bring-list row { background: transparent; }
+.bring-list row { border: 1px solid transparent; border-radius: 8px; }
+.bring-list row:hover { background: #19141d; }
+.bring-list row:selected { background: #241721; border-color: #f0609e; }
+.bring-list row:disabled label { color: #6f6f6f; }
+.workspace-conversation { background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 10px 8px; }
+.workspace-conversation:hover { background: #19141d; }
+.workspace-conversation.selected { background: #241721; border-color: #f0609e; }
+.workspace-conversation:focus { outline: 2px solid #eeb8d0; outline-offset: -3px; }
+.workspace-title { color: #f2f2f2; }
+.workspace-activity, .workspace-state { font-size: 11px; color: #b8b8b8; }
+.workspace-state.working { color: #78d9b4; }
+.workspace-state.attention { color: #f29bc0; }
+/* DREAM-507: a conversation that is in a turn breathes; an idle or stopped one is still. */
+@keyframes workspace-in-turn { 0% { opacity: 1; } 50% { opacity: 0.35; } 100% { opacity: 1; } }
+.workspace-state.in-turn { animation: workspace-in-turn 1.6s ease-in-out infinite; }
+.workspace-actions { border-top: 1px solid #29262d; padding-top: 12px; }

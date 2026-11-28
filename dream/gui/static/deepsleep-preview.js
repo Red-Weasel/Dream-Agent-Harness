@@ -18,7 +18,7 @@
   toggle.type = 'button';
   toggle.setAttribute('aria-label', 'Preview artifacts');
   toggle.setAttribute('aria-pressed', 'false');
-  toggle.title = 'Preview pages, reports, images and documents beside the terminals (Esc closes)';
+  toggle.title = 'Preview pages, reports, images, media, documents and text files beside the terminals (Esc closes)';
   const after = controls.querySelector('button[aria-label="Message Board: show connections and delivery activity"]');
   if (after) after.after(toggle); else controls.append(toggle);
 
@@ -62,7 +62,7 @@
     }
   }
 
-  const kindLabel = {page: 'Page', svg: 'SVG', report: 'Report', image: 'Image', video: 'Video', audio: 'Audio', document: 'Document'};
+  const kindLabel = {page: 'Page', svg: 'SVG', report: 'Report', image: 'Image', video: 'Video', audio: 'Audio', document: 'Document', text: 'Text'};
   const ago = at => {
     const s = Math.max(0, Date.now() / 1000 - (at || 0));
     return s < 90 ? 'just now' : s < 5400 ? Math.round(s / 60) + ' min ago' : s < 129600 ? Math.round(s / 3600) + ' h ago'
@@ -120,7 +120,7 @@
       if (truncated && !q) list.append(el('p', 'ds-pv-note', 'Showing the 500 newest. Search to narrow the list.'));
     }
     if (!made.length && !more.length) {
-      list.append(el('p', 'ds-pv-empty', q ? 'Nothing matches.' : 'Nothing to preview yet. Pages, reports, images and documents in the workspace appear here.'));
+      list.append(el('p', 'ds-pv-empty', q ? 'Nothing matches.' : 'Nothing to preview yet. Pages, reports, images, media, documents and text files in the workspace appear here.'));
     }
   }
 
@@ -140,6 +140,7 @@
   }
 
   // Any previewable workspace file: a text kind's content from the download route, a binary kind the file itself.
+  // A text or code file over the panel's cap (ART_TEXT_MAX, DREAM-431) is not read: its card offers Download.
   async function openFile(f) {
     const key = `file:${f.path}`;
     const known = artifacts.get(key);
@@ -147,7 +148,7 @@
     const a = known || {key, title: f.path.split('/').pop(), kind: ART_KIND[f.type] || 'html', versions: []};
     a.path = f.path; a.bytes = f.bytes; a.size = fileSize(f.bytes || 0); a.at = f.at;
     let body = String(f.at || Date.now());
-    if (ART_TEXT.has(a.kind)) {
+    if (ART_TEXT.has(a.kind) && !(a.kind === 'text' && (f.bytes || 0) > ART_TEXT_MAX)) {
       try {
         const r = await fetch('/api/download?path=' + encodeURIComponent(f.path) + '&token=' + encodeURIComponent(TOKEN), {cache: 'no-store'});
         body = r.ok ? await r.text() : null;

@@ -13,7 +13,7 @@ without reading it all.
 1. Get the full text: `read_file` for a local PDF, `browse` for an open-access page. If only the abstract is
    available, say so and limit the summary to it. Note the venue, year and whether it is peer reviewed.
 2. Read in this order: abstract, figures and tables, methods, results, then discussion. Figures often show what the
-   text overstates; look at image figures with `media_read` or `see` when needed.
+   text overstates; look at image figures with `media_read` or `view_image` when needed.
 3. Extract the question, the design (sample, setting, measures, comparison) and the main claims. For each claim, find
    the result that supports it: the number, the interval, the figure or table.
 4. Assess: sample size and selection, controls, confounding, multiple comparisons, missing data, whether conclusions go

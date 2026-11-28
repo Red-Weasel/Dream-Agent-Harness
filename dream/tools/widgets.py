@@ -664,6 +664,13 @@ async def ask_user_input(args: dict[str, Any]) -> dict[str, Any]:
                 "type": _s(enum=["single_select", "multi_select", "rank_priorities"])}}}}})
     if why:
         return err(f"ask_user_input: {why}.")
+    context = ctx()
+    if context.bot is not None and context.bot_question is not None:
+        answers = []
+        for question in args["questions"]:
+            result = await context.bot_question(question["question"], question["options"])
+            answers.append(result)
+        return ok(json.dumps(answers, ensure_ascii=False))
     qs = []
     for i, q in enumerate(args["questions"]):
         kind = q.get("type") or "single_select"

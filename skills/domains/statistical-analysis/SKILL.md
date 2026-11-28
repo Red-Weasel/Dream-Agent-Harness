@@ -20,7 +20,7 @@ with results someone can check.
 4. Run the analysis in the script. Report the estimate, a confidence interval and the test result; for several
    comparisons, correct for multiplicity or say that the analysis is exploratory.
 5. Plot what supports the conclusion: distributions by group, the fitted relationship, residuals. Use
-   `chart_display_v0` for simple charts or save image files from the script and check them with `see`.
+   `chart_display_v0` for simple charts or save image files from the script and check them with `view_image`.
 6. Interpret in plain words, including what the analysis cannot show (causation from observational data, results
    outside the sampled range).
 

@@ -23,7 +23,6 @@ import json
 import re
 import shutil
 from collections import Counter
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,9 +38,11 @@ from dream.memory.store import MemoryStore
 from dream.memory.tasks import TaskStore
 from dream.memory.working import WorkingMemory
 from dream.tools.context import ToolContext
-from test_desktop_companion import studio  # noqa: F401
-from test_fresh_start import live  # noqa: F401
-from test_project_outline import _outline_module, outline_text, small_project, write_map, ws  # noqa: F401
+from test_desktop_companion import studio as _studio
+from test_fresh_start import live as _live
+from test_project_outline import _outline_module, outline_text, small_project, write_map, ws as _ws
+
+studio, live, ws = _studio, _live, _ws
 
 
 # --- a real Engine on a backend that answers each prompt once ------------------------------------------
@@ -187,20 +188,39 @@ async def test_a_domain_edge_with_a_non_string_endpoint_leaves_the_domains_out(w
 # --- 2. /resume, /learn analyze and Council work mark their prompts -----------------------------------------
 
 
-async def test_resume_marks_its_priming_prompt_and_the_owners_next_message_is_not_marked(real):
+async def test_resume_marks_saved_restoration_without_model_call_and_next_owner_message_is_unmarked(real):
     from dream.tui.app import App
+    from dream.core.backends.openai_compat import OpenAICompatBackend
+    from dream.core.profiles import PROFILES
+    from dream.gui.bus import EventBus
 
     real.store.start_session("old-session", "Earlier work")
     real.store.add_turn("old-session", "user", "Build the launch page")
     real.store.add_turn("old-session", "assistant", "The page is up.")
+    reply_backend = real.backend
+    real.backend = OpenAICompatBackend(provider=real.provider, model='fixture',
+        system_prompt='Preserve instructions.', tools=[], permission_cb=None, profile=PROFILES['balanced'])
+    def forbidden(*args, **kwargs):
+        pytest.fail('Resume must not request a provider turn')
+    real.backend.ask = forbidden
     app = App.__new__(App)
     app.engine = real
+    app.bus = EventBus()
     app.renderer = SimpleNamespace(console=Console(record=True))
-    app._ask = turn_runner(real)
-    await app._resume("old-session")
-    await app._ask("Now fix the landing burn")                         # the owner's next message
-    assert [(t["content"][:41], t["tool_name"]) for t in user_turns(real)] == [
-        ("[context restored from a previous session", "dream:resume"), ("Now fix the landing burn", None)]
+    app._render_event = lambda event: None
+    app._gui_prompts = asyncio.Queue()
+    app._project_active_work = lambda: False
+    app._ask = forbidden
+    result = await app._resume("old-session")
+    assert result['source_session_id'] == 'old-session'
+    marker, = user_turns(real)
+    assert marker['content'].startswith('[Saved conversation for reference.')
+    assert marker['tool_name'] == turn_origin.RESUME
+    assert real.backend.messages[-1]['content'] == marker['content']
+    real.backend = reply_backend
+    await turn_runner(real)("Now fix the landing burn")
+    assert [(t["content"].startswith('[Saved conversation for reference.'), t["tool_name"]) for t in user_turns(real)] == [
+        (True, "dream:resume"), (False, None)]
     asked, _, generated = handoff.transcript(real.store, real.session_id)
     assert asked == ["Now fix the landing burn"] and generated == 1
 
@@ -221,8 +241,7 @@ async def test_learn_analyze_marks_its_prompt(real, monkeypatch):
 
 @pytest.fixture
 def council(tmp_path, real):
-    """CouncilControls with two members; each member's work turn goes to the real Engine (tests/test_council_work.py's
-    worker, with the Engine logging)."""
+    """Explicit agent work uses the real Engine's transcript with a fake provider lifecycle."""
     from dream.core.moe import MoeConfig
     from dream.tui.council import CouncilControls
 
@@ -253,7 +272,9 @@ async def test_council_work_marks_its_wrapper_and_the_handoff_lists_the_owners_q
     handoff's 500-character clip; the handoff now lists the question itself, once for the whole relay."""
     question = "Rework the landing burn: " + "keep the booster's timing table intact, " * 9 + "and END-OF-QUESTION."
     real.working.log_turn("user", "Build the launch page")
-    await council._work_council(question)
+    for provider in ('codex', 'gemini'):
+        result = await council._work_council(question, selection={'provider': provider, 'model': '', 'effort': None})
+        assert result == {'completed': [provider], 'main_restored': True}
     turns = user_turns(real)
     assert [t["tool_name"] for t in turns] == [None, "dream:council", "dream:council"]    # one per member
     assert all(t["content"].endswith("User task:\n" + question) for t in turns[1:])
@@ -308,8 +329,8 @@ async def test_a_long_council_task_is_listed_once_though_the_members_labels_diff
     """The transcript read keeps a user turn's first 2,000 characters, and each member's wrapper opens with its own
     label: a long task comes back as two prefixes of different lengths. It is still one request."""
     question = "Rework the landing burn. " + "Keep the booster's timing table intact and log every change. " * 60
-    council.engine._moe = replace(council.engine._moe, advisors=["codex", "a-member-with-a-much-longer-name"])
-    await council._work_council(question)
+    for provider in ('codex', 'a-member-with-a-much-longer-name'):
+        await council._work_council(question, selection={'provider': provider, 'model': '', 'effort': None})
     asked, _, generated = handoff.transcript(real.store, real.session_id)
     assert len(asked) == 1 and question.startswith(asked[0]) and generated == 2
 
@@ -462,26 +483,41 @@ PACKAGE = Path(dream.__file__).resolve().parent
 # (module, function, what it calls): the origin constant the site sets (turn_origin.<NAME>), or None where the text
 # is not Dream's: the owner's typed line, or a relay of the prompt it was given.
 PROMPT_SITES = Counter({
-    ("dream/tui/app.py", "App.run", "self._ask", None): 1,                        # the owner's line
-    ("dream/tui/app.py", "App.run", "self._ask", "GUIDED"): 1,                    # a guided task's prompt
+    ("dream/tui/app.py", "App.run", "self._ask_owner", None): 1,                  # the owner's line
+    ("dream/tui/app.py", "App.run", "self._ask_owner", "GUIDED"): 1,              # a guided task's prompt
     ("dream/tui/app.py", "App._stream", "self.engine.ask_chat", None): 1,         # relays App._ask's prompt
     ("dream/tui/app.py", "App._stream", "self.engine.ask", None): 1,
     ("dream/core/loop.py", "AutonomousLoop._drive.produce", "self.engine.ask", "LOOP"): 1,
     ("dream/tui/app.py", "App._review.ask", "self.engine.ask", "REVIEW"): 1,
-    ("dream/tui/app.py", "App._resume", "self._ask", "RESUME"): 1,
     ("dream/tui/learn_cmd.py", "command", "app._ask", "LEARN"): 1,
     ("dream/tui/critique_cmd.py", "command", "app._ask", "CRITIQUE"): 1,
     ("dream/tui/council.py", "CouncilControls._work_council", "self._ask", "COUNCIL"): 1,
-    ("dream/tui/app.py", "App._command", "self._ask", "INVOKED"): 1,              # /skill, /plugin: around the task
-    ("dream/tui/app.py", "App.run", "self._ask", "INVOKED"): 1,                  # Studio's expanded invocation
+    ("dream/tui/app.py", "App._command", "self._ask_owner", "INVOKED"): 1,        # /skill, /plugin: around the task
+    ("dream/tui/app.py", "App.run", "self._ask_owner", "INVOKED"): 1,            # Studio's expanded invocation
+    ("dream/tui/session_automation.py", "AutomationControls._ask_owner", "self._ask", "FORWARDED"): 1,
+    ("dream/tui/session_automation.py", "SessionAutomation.run_ready", "self.app._ask_turn", "SCHEDULED"): 1,
+    ("dream/tui/session_automation.py", "SessionAutomation.run_ready", "self.app._ask_turn", "GOAL"): 1,
+    # Explicit evaluation relays the exact owner-selected task file in its isolated trial workspace.
+    ("dream/context_eval.py", "_case", "engine.ask", None): 1,
+    # DREAM-743. The coding quiz and the one-task runner (DeepSWE) each relay the task they were started with, in a
+    # Dream of their own with nothing of the owner's in it.
+    ("dream/quiz_eval.py", "_problem", "engine.ask", None): 1,
+    ("dream/task_run.py", "_session", "engine.ask_chat", None): 1,
+    ("dream/tui/app.py", "App._sandman_command", "self._ask_owner", "SANDMAN"): 1,   # /sandman ask, /sandman verify
+    ("dream/tui/app.py", "App._build_command", "self._ask_owner", "BUILD"): 1,       # /build <goal> (DREAM-781)
     # Relays a linked DeepSleep terminal's turn: the owner's line (from App._ask), or another session's message,
     # which App.run sends inside turn_origin.generated(LINKED) (test_a_linked_sessions_message_is_marked...).
     ("dream/tui/app.py", "App._ask_linked", "self._ask", None): 1,
 })
 # Calls that write a user-role turn, each able to carry the marker (a tool_name keyword or ** of one).
 USER_LOG_SITES = Counter({
+    ("dream/core/session_recovery.py", "resume", "engine.store.add_turn"): 1,
     ("dream/core/engine.py", "Engine._log_user_turn", "self.working.log_turn"): 2,
     ("dream/core/steering.py", "SteeringInbox._submit.capture", "self.log_turn"): 1,
+    ("dream/mission_worker.py", "MissionEngine.ask", "self.working.log_turn"): 1,
+    ("dream/core/session_recovery.py", "_stage_native_resume", "engine.store.add_turn"): 1,
+    ("dream/tui/app.py", "App._steer_gui_prompt", "working.log_turn"): 1,
+    ("dream/tui/app.py", "App._agent_steer", "working.log_turn"): 1,
 })
 # The Engine's calls of _log_user_turn, each passing the origin read on the event loop.
 LOG_USER_TURN_CALLS = Counter({("dream/core/engine.py", "Engine.ask"): 1, ("dream/core/engine.py", "Engine._ask"): 1})
@@ -497,6 +533,10 @@ def _dotted(node) -> str:
 def _origin(node) -> str | None:
     """X for `turn_origin.generated(turn_origin.X)` or `turn_origin.current.set(turn_origin.X)`."""
     arg = node.args[0] if isinstance(node, ast.Call) and node.args else None
+    return _origin_value(arg)
+
+
+def _origin_value(arg) -> str | None:
     if isinstance(arg, ast.Attribute) and arg.attr == "origin" and _dotted(arg.value) in {"incoming", "prompt"}:
         return "INVOKED"
     return arg.attr if isinstance(arg, ast.Attribute) and _dotted(arg.value) == "turn_origin" else None
@@ -543,6 +583,15 @@ class _Sites(ast.NodeVisitor):
     def visit_With(self, node):
         marks = [_origin(item.context_expr) for item in node.items
                  if isinstance(item.context_expr, ast.Call) and _dotted(item.context_expr.func) == "turn_origin.generated"]
+        # The owner relay applies its origin argument only when present. Keep this
+        # exact conditional visible: dropping the generated context must fail the audit.
+        for item in node.items:
+            expr = item.context_expr
+            if (isinstance(expr, ast.IfExp) and _dotted(expr.test) == 'origin'
+                    and isinstance(expr.body, ast.Call) and _dotted(expr.body.func) == 'turn_origin.generated'
+                    and len(expr.body.args) == 1 and _dotted(expr.body.args[0]) == 'origin'
+                    and isinstance(expr.orelse, ast.Call) and _dotted(expr.orelse.func) == 'nullcontext'):
+                marks.append('FORWARDED')
         self.marks.extend(marks)
         self.generic_visit(node)
         del self.marks[len(self.marks) - len(marks):]
@@ -556,12 +605,15 @@ class _Sites(ast.NodeVisitor):
     def visit_Attribute(self, node):
         name = _dotted(node)
         if (name.endswith(("engine.ask", "engine.ask_chat"))
-                or (name in ("self._ask", "app._ask") and self.module.startswith("dream/tui/"))):
+                or (name in ("self._ask", "app._ask", "self.app._ask_turn") and self.module.startswith("dream/tui/"))):
             self.prompts.append((self.module, self._function(), name, self._mark()))
         self.generic_visit(node)
 
     def visit_Call(self, node):
         callee, first = _dotted(node.func), _dotted(node.args[0]) if node.args else ""
+        if callee == 'self._ask_owner' and self.module.startswith('dream/tui/'):
+            origin = next((keyword.value for keyword in node.keywords if keyword.arg == 'origin'), None)
+            self.prompts.append((self.module, self._function(), callee, _origin_value(origin)))
         # log_turn(role, …), add_turn(session, role, …), or either handed to a thread: in_thread(x.log_turn, role, …)
         for name, args in ((callee, node.args), (first, node.args[1:])):
             if name.endswith("log_turn") or name.endswith("add_turn"):
@@ -587,6 +639,22 @@ def _scan():
     return sites
 
 
+@pytest.mark.parametrize('marked', [True, False])
+def test_prompt_audit_distinguishes_generated_owner_dispatch_from_unmarked_dispatch(marked):
+    visitor = _Sites('dream/tui/example.py')
+    origin = ', origin=turn_origin.GUIDED' if marked else ''
+    visitor.visit(ast.parse(f'async def dispatch(self, prompt):\n    await self._ask_owner(prompt{origin})'))
+    assert visitor.prompts == [('dream/tui/example.py', 'dispatch', 'self._ask_owner', 'GUIDED' if marked else None)]
+
+
+@pytest.mark.parametrize('marked', [True, False])
+def test_prompt_audit_detects_lost_origin_context_in_owner_relay(marked):
+    visitor = _Sites('dream/tui/example.py')
+    scope = 'turn_origin.generated(origin) if origin else nullcontext()' if marked else 'nullcontext()'
+    visitor.visit(ast.parse(f'async def relay(self, prompt, origin=None):\n    with {scope}:\n        await self._ask(prompt)'))
+    assert visitor.prompts == [('dream/tui/example.py', 'relay', 'self._ask', 'FORWARDED' if marked else None)]
+
+
 def test_every_place_a_prompt_reaches_the_engine_is_the_owners_a_relay_or_marked():
     """A prompt Dream writes itself must reach the Engine inside `turn_origin.generated(...)` (or a task that set
     turn_origin.current), so it is logged as Dream's. A new place fails here until it is marked and listed."""
@@ -594,7 +662,8 @@ def test_every_place_a_prompt_reaches_the_engine_is_the_owners_a_relay_or_marked
     assert found == PROMPT_SITES, (
         "A prompt reaches the Engine at a place this test does not know, or a known one lost its marker. If Dream "
         "wrote the prompt, send it inside turn_origin.generated(<origin>) (dream/core/turn_origin.py); then list it. "
-        f"New or changed: {sorted((found - PROMPT_SITES).elements())}; missing: {sorted((PROMPT_SITES - found).elements())}")
+        f"New or changed: {sorted((found - PROMPT_SITES).elements(), key=repr)}; "
+        f"missing: {sorted((PROMPT_SITES - found).elements(), key=repr)}")
 
 
 def test_every_place_a_user_turn_is_logged_can_carry_the_marker():
@@ -646,9 +715,10 @@ async def test_the_engine_emits_the_guards_notes_as_dreams(live):
     assert {r.get("origin") for r in receipts} == {"dream:progress_guard"}
 
 
-def _receipt(identifier, status, origin=None):
+def _receipt(identifier, status, origin=None, text=None):
     return {"id": identifier, "status": status, "user_turn_id": None, "session_id": "s", "turn": 1,
-            "recovery_path": "/tmp/r.json", **({"origin": origin} if origin else {})}
+            "recovery_path": "/tmp/r.json", **({"origin": origin} if origin else {}),
+            **({"text": text} if text else {})}
 
 
 @pytest.mark.parametrize("layout", ["companion", "browser"])
@@ -671,15 +741,19 @@ async def test_the_chat_pane_labels_the_guards_notes_as_dreams(studio, tmp_path,
     await page.goto(url if layout == "companion" else url.replace("?companion=1", ""))
     notes = page.locator("#stream .sys.dream-note")
     owner = page.locator("#stream .sys:not(.dream-note)", has_text="Correction")
-    await expect(notes).to_have_count(1)
+    # DREAM-500: a note Dream wrote is not narrated while it waits (no "added to the next request" lines); its own
+    # text is shown once, when it is sent. The owner's correction keeps its three receipts.
     await expect(owner).to_have_count(1)
+    await expect(notes).to_have_count(0)
+    said = "[Dream progress guard] 12 read-only steps."
     for status in ("pending", "included", "submitted"):
         srv.bus.publish(Event("steering", _receipt("a" * 32, status)))                        # the owner's
-        srv.bus.publish(Event("steering", _receipt("b" * 32, status, "dream:progress_guard")))  # the guard's
-    await expect(notes).to_have_count(4)
+        srv.bus.publish(Event("steering", _receipt("b" * 32, status, "dream:progress_guard", said)))  # the guard's
     await expect(owner).to_have_count(4)
+    await expect(notes).to_have_count(1)
     for text in await notes.all_inner_texts():
-        assert text.startswith("Dream's progress-guard note, not from you:") and "Correction" not in text
+        assert text == "Dream's progress-guard note (added to the model, not from you): " + said
+        assert "Correction" not in text
     assert await owner.nth(0).inner_text() == ("Correction saved; waiting for the next model request after "
                                                "current tools finish.")
     color = "el => getComputedStyle(el).color"

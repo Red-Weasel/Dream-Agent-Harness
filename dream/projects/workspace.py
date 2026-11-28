@@ -354,13 +354,19 @@ class ProjectWorkspace:
 
 
 def build_context(workspace, prompt=''):
-    result = {'text': '', 'names': [], 'warnings': [], 'revision': 0, 'max_chars': MAX_CONTEXT}
+    result = {'text': '', 'names': [], 'warnings': [], 'revision': 0, 'max_chars': MAX_CONTEXT,
+              'request': '', 'stable': ''}
     if not workspace:
         return result
     try:
         result = ProjectWorkspace(workspace).context(prompt)
     except (OSError, ValueError) as exc:
         result['warnings'].append(f'Project pins unavailable: {exc}')
+    # DREAM-597: `text` is the whole context, as it always was. It is also returned in its two parts, so that a
+    # backend that holds the conversation can send the second one once: `request` is the pins, ordered by this
+    # request's words; `stable` is the saved instructions and the selected documents and notes, which stay the
+    # same until the owner edits them.
+    result['request'], result['stable'] = result['text'], ''
     # The same path is used by ordinary turns and autonomous Engine workers.
     # Private project records never become global memory or tool permissions.
     try:
@@ -369,14 +375,16 @@ def build_context(workspace, prompt=''):
         project = ProjectLibrary().find_workspace(workspace)
         if project:
             pieces = [result['text']] if result['text'] else []
+            saved = []
             if project['instructions']:
-                pieces.append('Saved project instructions:\n' + project['instructions'])
+                saved.append('Saved project instructions:\n' + project['instructions'])
                 result['names'].append(project['name'] + ' instructions')
             notes = document_context(project['id'])
             if notes:
-                pieces.append('User-selected project documents and memory notes:\n' + notes)
+                saved.append('User-selected project documents and memory notes:\n' + notes)
                 result['names'].append(project['name'] + ' selected notes')
-            result['text'] = '\n\n'.join(pieces)
+            result['text'] = '\n\n'.join(pieces + saved)
+            result['stable'] = '\n\n'.join(saved)
             result['max_chars'] = MAX_CONTEXT + 16000 + 6000 + 200
     except (OSError, ValueError, RecursionError) as exc:
         result['warnings'].append(f'Saved project context unavailable: {exc}')

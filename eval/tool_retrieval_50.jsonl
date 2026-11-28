@@ -1,0 +1,50 @@
+{"query": "modify source", "expect": ["str_replace_edit"], "group": "original-paraphrase"}
+{"query": "find where a symbol appears across the repository", "expect": ["grep"], "group": "original-paraphrase"}
+{"query": "inspect a folder's entries", "expect": ["list_dir"], "group": "original-paraphrase"}
+{"query": "execute a command in the terminal", "expect": ["run_bash"], "group": "original-paraphrase"}
+{"query": "look something up on the internet", "expect": ["web_search"], "group": "original-paraphrase"}
+{"query": "open a website and extract its content", "expect": ["browse"], "group": "original-paraphrase"}
+{"query": "keep a fact for later conversations", "expect": ["remember"], "group": "original-paraphrase"}
+{"query": "retrieve a saved memory", "expect": ["recall"], "group": "original-paraphrase"}
+{"query": "write new contents into a text file", "expect": ["write_file"], "group": "original-paraphrase"}
+{"query": "keep track of phases and steps for the job", "expect": ["update_plan"], "group": "original-paraphrase"}
+{"query": "find the project overview and important modules", "expect": ["project_outline"], "group": "original-paraphrase"}
+{"query": "pause for a few seconds", "expect": ["sleep"], "group": "original-paraphrase"}
+{"query": "str_replace_edit", "expect": ["str_replace_edit"], "group": "original-exact-name"}
+{"query": "read_file", "expect": ["read_file"], "group": "original-exact-name"}
+{"query": "list_dir", "expect": ["list_dir"], "group": "original-exact-name"}
+{"query": "run_bash", "expect": ["run_bash"], "group": "original-exact-name"}
+{"query": "web_search", "expect": ["web_search"], "group": "original-exact-name"}
+{"query": "update_plan", "expect": ["update_plan"], "group": "original-exact-name"}
+{"query": "Find every mention of parse_config in files under the local workspace", "expect": ["grep"], "group": "local-search"}
+{"query": "Search source code for a regular expression and return line numbers", "expect": ["grep"], "group": "local-search"}
+{"query": "Find the repository files containing the text timeout", "expect": ["grep"], "group": "local-search"}
+{"query": "Read lines 50 through 100 of a Python source file", "expect": ["read_file"], "group": "local-files"}
+{"query": "Append a new paragraph to an ordinary text file", "expect": ["write_file"], "group": "local-files"}
+{"query": "Replace one exact snippet in an existing file without rewriting the rest", "expect": ["str_replace_edit"], "group": "local-files"}
+{"query": "Move a folder and all of its contents to a new location", "expect": ["copy_files"], "group": "local-files"}
+{"query": "Remove a directory and everything inside it", "expect": ["delete_file"], "group": "local-files"}
+{"query": "Report a PNG image width, height and whether it has transparency", "expect": ["image_metadata"], "group": "image-inspection"}
+{"query": "Compare two screenshots and measure the pixel differences", "expect": ["measure_image"], "group": "image-inspection"}
+{"query": "Search long term saved facts for my preferred code editor", "expect": ["recall"], "group": "memory-neighbors"}
+{"query": "Find what we discussed about the database in a previous chat session", "expect": ["recall_sessions"], "group": "memory-neighbors"}
+{"query": "Open the exact past conversation around a known turn identifier", "expect": ["read_session"], "group": "memory-neighbors"}
+{"query": "List the names and versions of all memory files in this project", "expect": ["memory_list"], "group": "memory-neighbors"}
+{"query": "Read the complete contents of a memory whose name I already know", "expect": ["memory_read"], "group": "memory-neighbors"}
+{"query": "Update a saved memory by replacing one exact string using its current version", "expect": ["memory_str_replace"], "group": "memory-neighbors"}
+{"query": "Record a temporary scratchpad note for the task I am doing now", "expect": ["note"], "group": "memory-neighbors"}
+{"query": "Find text that was saved as notes when old context was compacted", "expect": ["read_notes"], "group": "memory-neighbors"}
+{"query": "Search the Library for a document by filename or subject", "expect": ["library_search"], "group": "library"}
+{"query": "Search for a regex inside an already identified Library document", "expect": ["library_find"], "group": "library"}
+{"query": "Read the full text of a Library document using its id", "expect": ["library_read"], "group": "library"}
+{"query": "Create an editable local copy of a Library file", "expect": ["library_materialize"], "group": "library"}
+{"query": "Roll workspace files back to a saved checkpoint", "expect": ["checkpoint_restore"], "group": "recovery"}
+{"query": "List available saved file snapshots before choosing a rollback", "expect": ["checkpoint_list"], "group": "recovery"}
+{"query": "Give me the console errors from the hidden HTML preview", "expect": ["get_webview_logs"], "group": "preview"}
+{"query": "Evaluate JavaScript against the preview DOM to read a computed style", "expect": ["eval_js"], "group": "preview"}
+{"query": "Display this finished file in the user Studio panel while I keep working", "expect": ["show_to_user"], "group": "preview"}
+{"query": "Capture a screenshot of the user Studio panel including their current input", "expect": ["screenshot_user_view"], "group": "preview"}
+{"query": "Save a task that remains unfinished so a future session can pick it up", "expect": ["task_add"], "group": "planning"}
+{"query": "Mark an existing durable task as done", "expect": ["task_update"], "group": "planning"}
+{"query": "Find installed skills by name and description", "expect": ["search_skills", "skill_find"], "group": "extensions"}
+{"query": "Read an installed skill and list its bundled reference files", "expect": ["skill_open"], "group": "extensions"}

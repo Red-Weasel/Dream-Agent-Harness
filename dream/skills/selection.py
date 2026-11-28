@@ -60,12 +60,14 @@ _NOT_A_BUG_REPORT = (r"^(?![\s\S]*?\b(?:fix(?:es|ed|ing)?|bugs?|crash\w*|errors?
                      r'|repro\w*|regression|todo|fixme|expected\s*:|actual\s*:|hangs?|stuck'
                      r'|empty|blank|stale|missing|nothing|wrong|slow|forever|incorrect|disappear\w*|garbled|corrupt\w*'
                      r'|(?:0|zero)\s+nodes)\b)')
-_OPENER = r'(?:(?:and\s+then|then|also|next|now|first|so|and)\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?'
+_OPENER = r'(?:(?:and\s++then|then|also|next|now|first|so|and)\s++)?(?:(?:can|could|would|will)\s++you\s++)?(?:please\s++)?'
 # a slash command counts only at the start of the request or of a line, and never with a "/" after it (a path)
 _SLASH = r'(?:^|\n)[ \t]*/'
-_REQUEST = (_NOT_ASKING + _NOT_A_BUG_REPORT + r'\s*(?:(?:hey|ok|okay|please)\b\s*,?\s*)?' + _OPENER
-            + r'(?:(?:[^.!?;:\n]|\.(?=\w))*?,\s*(?:and\s+then|then|also|next|now)\s+'
-            r'(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?)?')
+# Prefix spacing never needs to be returned to the clause scanner: doing so
+# rescans the whole suffix once per space after e.g. "please" or "can you".
+_REQUEST = (_NOT_ASKING + _NOT_A_BUG_REPORT + r'\s*+(?:(?:hey|ok|okay|please)\b\s*+,?\s*+)?' + _OPENER
+            + r'(?:(?:[^.!?;:\n]|\.(?=\w))*?,\s*+(?:and\s++then|then|also|next|now)\s++'
+            r'(?:(?:can|could|would|will)\s++you\s++)?(?:please\s++)?)?')
 _REPO = r'(?:repo|repository|project|codebase|code\s?base|code)\b'
 # What may follow the request is allowlisted too: only further INSTRUCTIONS, each opened by a mark (", then/also/next/
 # now/and", " and (then)", a sentence end or a new line) and an optional connector / "can you" / "please" / "don't", then
@@ -155,8 +157,16 @@ _RULES = {
         r'\b(?:visual identity|typography|distinctive|aesthetic|look and feel|ui design|redesign|landing page|hero section|color palette|design tokens)\b',
     ),
     'grill-me': (
+        # Owner request, not a quoted phrase or a task about interview UI.
+        r'^\s*(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?interview\s+me(?=\s*(?:$|[.!?,:]|(?:about|on|regarding|for)\b))',
         r'\bgrill(?:ing)?\s+(?:me|us)\b|\bgrill\s+(?:my|our|this|the)\s+(?:plan|idea|design|decision|proposal|thinking|approach|spec|architecture)\b',
         r'\b(?:stress[- ]test|pressure[- ]test|poke holes in)\b.{0,40}\b(?:plan|idea|design|decision|proposal|thinking|approach|spec|architecture)\b',
+    ),
+    'blindspot-pass': (
+        r'^\s*(?:please\s+)?(?:run|do|perform)\s+(?:a\s+)?blind\s?spot[- ]pass\b',
+    ),
+    'diff-quiz': (
+        r'^\s*(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?quiz\s+me\s+on\s+(?:the|this|our|my|current)\s+(?:(?:current|build)\s+)?diff\b',
     ),
     # DREAM-181: the user is musing, not asking for work -- untangle the idea with them, build nothing yet.
     # The owner's own words about their message, never a topic: "the thinking out loud skill" or "the model is thinking
@@ -230,7 +240,7 @@ _ACTION_PATTERN_INDEX = {
     'computer-use': (0, 1, 2, 3, 4), 'coding': (2,), 'research': (0, 2),
     'writing': (0,), 'documents': (1,), 'data-analysis': (1,), 'media': (1,),
     'library': (1,), 'verifying': (1,), 'brainstorming': (0,), 'debugging': (0, 1),
-    'gated-build': (0,), 'frontend-design': (0,), 'grill-me': (0, 1), 'thinking-out-loud': (0, 1, 2), 'handoff': (0, 1), 'understand': (0, 1, 2),
+    'gated-build': (0,), 'frontend-design': (0,), 'grill-me': (0, 1, 2), 'blindspot-pass': (0,), 'diff-quiz': (0,), 'thinking-out-loud': (0, 1, 2), 'handoff': (0, 1), 'understand': (0, 1, 2),
     'understand-dashboard': (0, 1, 2), 'understand-domain': (0, 1),
 }
 # A selected workflow that contradicts another drops it unless the user named it: grill-me asks every open decision
@@ -261,7 +271,7 @@ _NEGATED = re.compile(r"(?i)\b(?:don'?t|do\s+not|not|never|no\s+need\s+to|if|whe
 def _work_order(prompt: str) -> bool:
     """True when some sentence of the owner's is an affirmative work order. A go-ahead counts unless its clause is
     negated or conditional ("don't go ahead yet", "if we ever go ahead"). A sentence that OPENS with a work verb
-    counts too, unless the owner has said this is musing ("thinking out loud", "don't take this as instructions"):
+    counts too, unless the owner has said this is musing ([feedback], [feedback]):
     then only an explicit go-ahead ends it, since a proposed step or a noun ("Update frequency is a concern",
     "Possible approach: add retries") is part of the musing (Codex review #5, #6 and re-review #5, #6). A polite
     request ("can you fix …", "please add …") is an order; a hypothetical ("could we …", "what if …") is not."""
@@ -403,10 +413,10 @@ def select_for_task(prompt: str, skills: Iterable[loader.FileSkill] | None = Non
     as the SDK path's `mcp__dream__<name>`; in Blender work frontend-design needs a
     web-page word (DREAM-120).
 
-    DREAM-258: in the experimental description mode nothing is selected and no SKILL.md is opened: the reply is
-    the empty guidance, so the caller injects no workflow body and records no skill as opened. The skill index
-    in the wake-up and skill_find / skill_open carry discovery there. Every other mode, an unknown value
-    included, selects exactly as before.
+    DREAM-258: description mode leaves general discovery to skill_find / skill_open.
+    DREAM-339 adds only the short owner-requested go, blindspot-pass, diff-quiz and
+    interview-me workflows here. Ordinary requests still load no workflow body.
+    Every other mode, an unknown value included, selects exactly as before.
 
     Which mode (correction 1): `discovery_mode` when the caller hands one, else the mode the PROCESS STARTED in
     (discovery.startup), the same frozen value the system prompt and a backend built without a mode follow.
@@ -416,26 +426,46 @@ def select_for_task(prompt: str, skills: Iterable[loader.FileSkill] | None = Non
     in another mode must pass that mode here itself (the Engine passes its session's, discovery.for_provider).
     """
     from ..core import discovery
-    if discovery.resolve(discovery_mode).descriptions:
-        return TaskGuidance()
+    descriptions = discovery.resolve(discovery_mode).descriptions
     budget = max(0, int(max_chars))          # a caller with a large window may pass more than the default (guidance_budget)
     prompt = _request_text(prompt)
     opt_out = re.search(r"\b(?:do not|don't|never|avoid|skip|without)\s+(?:(?:use|using|load|loading|apply|applying)\s+)?(?:(?:any|all|automatic|extra|additional|installed)\s+)?skills?\b", prompt, re.I)
     if budget < 160 or not prompt.strip() or opt_out:
         return TaskGuidance()
-    if skills is None:
-        from ..tools.installed_skill_tools import installed
-        skills = installed()
     # Bound work on pasted files while preserving instructions at either end.
     prompt = prompt if len(prompt) <= 32000 else prompt[:24000] + '\n' + prompt[-8000:]
     positive = _positive_actions(prompt)
+    # DREAM-339: these short owner-requested workflows work in description mode
+    # too. General inference-based workflow routing remains off in that mode.
+    requested_small = {
+        name for name in ('go', 'blindspot-pass', 'diff-quiz')
+        if _explicit_position(prompt, name) not in (None, -1)
+        or any(pattern.search(positive) for pattern in _PATTERNS.get(name, ()))
+    }
+    if _PATTERNS['grill-me'][0].search(positive):
+        requested_small.add('grill-me')
+    if descriptions and not requested_small:
+        return TaskGuidance()
+    if skills is None:
+        from ..tools.installed_skill_tools import installed
+        skills = installed()
     # a name as the backend reports it: raw (`blender__x`, the MiMo path) or the SDK path's `mcp__dream__blender__x`
     blender_work = (any(str(name).removeprefix(f"mcp__{config.MCP_SERVER_NAME}__").startswith(_BLENDER_TOOL_PREFIXES)
                         for name in used)
                     or bool(_BLENDER_WORDS.search(positive)))
     candidates = []
     for skill in skills:
+        if descriptions and skill.name not in requested_small:
+            continue
+        # Automatic guidance must not load procedures reserved for an owner's
+        # explicit /skill invocation, including inventories supplied by bots.
+        # DREAM-616: ... and the short workflows the owner asked for (requested_small, DREAM-339) ARE that
+        # explicit invocation. The mark keeps a skill from the model's own choice, not from the owner's
+        # request; skipped here with the rest, `$go` and "quiz me on the diff" started nothing. A skill
+        # the owner switched off stays off.
         if not loader.enabled(skill):
+            continue
+        if skill.disable_model_invocation is not False and skill.name not in requested_small:
             continue
         explicit = _explicit_position(prompt, skill.name)
         excluded = re.search(rf"\b(?:without|avoid|skip)\s+(?:the\s+)?\$?{re.escape(skill.name)}\s+skill\b", prompt, re.I)

@@ -89,7 +89,7 @@ for motion checks. Choose frames around the change, plus endpoints when they mat
 Label draft settings and restore intended final settings for the final render.
 Lower samples can hide or introduce issues; a draft is not final-quality evidence.
 
-Inspect actual images with `see` when vision is available. For video, inspect motion
+Inspect actual images with `view_image` when vision is available. For video, inspect motion
 through available playback or adequately spaced frames; one still proves neither
 timing nor smoothness. If vision is unavailable, report successful file/scene checks
 and the remaining visual gap without claiming the composition looks right.

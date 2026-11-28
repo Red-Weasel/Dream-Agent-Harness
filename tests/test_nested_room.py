@@ -59,7 +59,7 @@ async def owners_run(s, failed=(2, 8, 13)):
 
 async def _room(page) -> dict:
     return await page.evaluate("""() => { const h = s => document.querySelector(s).getBoundingClientRect();
-        const body = h('#nd-orch-body'), convo = h('#nd-orch-scroll'), send = h('#nd-send');
+        const body = h('#nd-orch-body'), convo = h('#nd-orch-scroll'), send = h('#send');
         return {body: body.height, convo: convo.height, convoBottom: convo.bottom, bodyBottom: body.bottom,
                 send: send.bottom, inner: innerHeight, bodyScrolls: document.querySelector('#nd-orch-body').scrollHeight
                     > document.querySelector('#nd-orch-body').clientHeight + 1}; }""")

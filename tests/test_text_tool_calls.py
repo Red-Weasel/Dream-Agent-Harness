@@ -18,11 +18,14 @@ So the backend has to recover calls from the text when the server gives it none.
 from __future__ import annotations
 
 import json
+
+import pytest
 from types import SimpleNamespace
 
 from dream.core.backends.openai_compat import (
     OpenAICompatBackend,
     _parse_text_tool_calls,
+    _open_call,
 )
 
 
@@ -324,6 +327,30 @@ def test_a_qwen_string_parameter_that_looks_like_a_number_stays_a_string():
     assert json.loads(calls[0]["args"]) == {"query": "2010"}
 
 
+def _read_schema(extra: dict | None = None) -> dict:
+    return {"type": "function", "function": {"name": "read_file", "parameters": {
+        "type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, **(extra or {})},
+        "required": ["path"]}}}
+
+
+def test_a_qwen_call_nesting_its_fields_under_arguments_is_unwrapped():
+    # DREAM-434 (2026-11-14): Flash-Next nested the fields in one `arguments` parameter; read_file refused
+    # {"arguments": {...}} twice before the model retried.
+    body = ("<tool_call>\n<function=read_file>\n<parameter=arguments>\n"
+            '{"path": "/tmp/monitor/src/kern.rs", "offset": 0}\n</parameter>\n</function>\n</tool_call>')
+    _, calls = _parse_text_tool_calls(body, [_read_schema()])
+    assert json.loads(calls[0]["args"]) == {"path": "/tmp/monitor/src/kern.rs", "offset": 0}
+
+
+def test_a_declared_arguments_field_or_a_plain_string_is_kept_as_written():
+    body = "<tool_call>\n<function=read_file>\n<parameter=arguments>\n{\"path\": \"a\"}\n</parameter>\n</function>\n</tool_call>"
+    _, calls = _parse_text_tool_calls(body, [_read_schema({"arguments": {"type": "object"}})])
+    assert json.loads(calls[0]["args"]) == {"arguments": {"path": "a"}}
+    text = "<tool_call>\n<function=read_file>\n<parameter=arguments>\nkern.rs\n</parameter>\n</function>\n</tool_call>"
+    _, calls = _parse_text_tool_calls(text, [_read_schema()])
+    assert json.loads(calls[0]["args"]) == {"arguments": "kern.rs"}
+
+
 def test_a_truncated_qwen_block_is_left_as_prose():
     body = "<tool_call>\n<function=web_search>\n<parameter=query>\ncredit"
     text, calls = _parse_text_tool_calls(body, [_search_schema()])
@@ -351,3 +378,478 @@ async def test_a_qwen_text_call_runs_the_tool_and_the_turn_goes_on():
     assert not any(k == "assistant_done" and "<tool_call>" in d for k, d in kinds), \
         "the raw call must never be shown as the answer"
     assert any(k == "assistant_done" and d == "Computing it from the data instead." for k, d in kinds)
+
+
+# B137: quoted documentation is never an executable model action.
+_CALL_FORMS = [
+    DEEPSEEK_BLOCK,
+    '<tool_call><function=list_dir><parameter=path>/tmp</parameter></function></tool_call>',
+]
+_QUOTES = [
+    ('```xml\n', '\n```'),
+    ('~~~xml\n', '\n~~~'),
+    ('````xml\n```\n', '\n```\n````'),
+    ('~~~~xml\n~~~\n', '\n~~~\n~~~~'),
+    ('   ```xml\n', '\n   `````'),
+    ('`', '`'),
+    ('``', '``'),
+    ('```xml\n', ''),
+    ('~~~xml\n', ''),
+    ('```xml\n', '\n~~~'),
+    ('~~~xml\n', '\n```'),
+    ('``', ''),
+]
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize(('opening', 'closing'), _QUOTES)
+def test_quoted_calls_are_preserved_without_recovery(call, opening, closing):
+    body = 'Example only:\n' + opening + call + closing
+    assert _parse_text_tool_calls(body) == (body, [])
+    assert not _open_call(body)
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize(('opening', 'closing'), _QUOTES)
+def test_quoted_incomplete_calls_are_not_reported_as_actions(call, opening, closing):
+    body = 'Example only:\n' + opening + call[:call.index('</parameter>')] + closing
+    assert _parse_text_tool_calls(body) == (body, [])
+    assert not _open_call(body)
+
+
+@pytest.mark.parametrize('example', _CALL_FORMS)
+@pytest.mark.parametrize('actual', _CALL_FORMS)
+def test_only_the_unquoted_call_is_recovered(example, actual):
+    prose = 'Example only:\n~~~xml\n' + example + '\n~~~\nNow act.'
+    text, calls = _parse_text_tool_calls(prose + '\n' + actual)
+    assert text == prose
+    assert len(calls) == 1
+    assert json.loads(calls[0]['args']) == {'path': '/tmp'}
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+def test_markdown_inside_actual_arguments_does_not_quote_later_calls(call):
+    # The value deliberately opens an unclosed fence. It is tool data, not
+    # answer markup, and must not swallow the following real call.
+    value = 'Example:\n```python\nprint(`literal`)'
+    call = call.replace('/tmp', value)
+    text, calls = _parse_text_tool_calls(call + '\n' + DEEPSEEK_BLOCK)
+    assert text == ''
+    assert len(calls) == 2
+    assert json.loads(calls[0]['args']) == {'path': value}
+    assert json.loads(calls[1]['args']) == {'path': '/tmp'}
+
+
+@pytest.mark.parametrize('complete', _CALL_FORMS)
+@pytest.mark.parametrize('incomplete', _CALL_FORMS)
+def test_incomplete_batch_does_not_recover_its_complete_prefix(complete, incomplete):
+    body = complete + '\n' + incomplete[:incomplete.index('</parameter>')]
+    assert _parse_text_tool_calls(body) == (body, [])
+    assert _open_call(body)
+
+
+@pytest.mark.parametrize('worker', [False, True], ids=['lead', 'worker'])
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize('fence', ['```', '~~~', '````', '`'])
+async def test_quoted_calls_never_reach_lead_or_worker_handler(worker, call, fence):
+    seen = []
+
+    async def handler(args):
+        seen.append(args)
+        return {'content': [{'type': 'text', 'text': 'executed'}]}
+
+    body = 'Here is the syntax:\n' + fence + '\n' + call + '\n' + fence
+    backend = _backend([_tool('list_dir', handler)])
+    if worker:
+        backend._subagents = {'explorer': SimpleNamespace(prompt='explain', tool_names=('list_dir',))}
+        backend._post_with_retry = _FakePost([_msg(body)])
+        text, failed = await backend._run_subagent('explorer', 'explain the syntax')
+        assert not failed
+        assert text == body
+    else:
+        backend._client = _FakeClient([_text_round(body)])
+        events = [event async for event in backend.ask('explain the syntax')]
+        assert any(event.kind == 'assistant_done' and event.data == body for event in events)
+        assert not any(event.kind == 'tool_use' for event in events)
+        assert not any(event.kind == 'error' for event in events)
+    assert seen == []
+
+
+@pytest.mark.parametrize('worker', [False, True], ids=['lead', 'worker'])
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize('tail', [None, '<invoke', '<tool_call>', '<tool_call'])
+async def test_incomplete_batch_fails_visibly_without_any_dispatch(worker, call, tail):
+    seen = []
+
+    async def handler(args):
+        seen.append(args)
+        return {'content': [{'type': 'text', 'text': 'executed'}]}
+
+    body = call + '\n' + (tail if tail is not None else call[:call.index('</parameter>')])
+    backend = _backend([_tool('list_dir', handler)])
+    if worker:
+        backend._subagents = {'explorer': SimpleNamespace(prompt='explore', tool_names=('list_dir',))}
+        backend._post_with_retry = _FakePost([_msg(body)])
+        text, failed = await backend._run_subagent('explorer', 'list the files')
+        assert failed
+        assert 'unfinished' in text
+        assert body in text
+    else:
+        backend._client = _FakeClient([_text_round(body)])
+        events = [event async for event in backend.ask('list the files')]
+        result = next(event.data for event in events if event.kind == 'result')
+        assert result['is_error']
+        assert any(event.kind == 'system' and 'unfinished' in event.data for event in events)
+        assert any(event.kind == 'assistant_done' and event.data == body for event in events)
+    assert seen == []
+
+
+@pytest.mark.parametrize('worker', [False, True], ids=['lead', 'worker'])
+@pytest.mark.parametrize('allowed', [False, True], ids=['denied', 'allowed'])
+@pytest.mark.parametrize('actual', _CALL_FORMS)
+async def test_real_call_after_example_retains_permission_and_exactly_once_dispatch(worker, allowed, actual):
+    seen, requested = [], []
+
+    async def handler(args):
+        seen.append(args)
+        return {'content': [{'type': 'text', 'text': 'executed'}]}
+
+    async def permission(name, args):
+        requested.append((name, args))
+        return allowed
+
+    body = 'Example only:\n~~~xml\n' + DEEPSEEK_BLOCK.replace('/tmp', '/example') + '\n~~~\n' + actual
+    backend = _backend([_tool('list_dir', handler)])
+    backend.permission_cb = permission
+    backend.ask_tools = frozenset({'list_dir'})
+    if worker:
+        backend._subagents = {'explorer': SimpleNamespace(prompt='explore', tool_names=('list_dir',))}
+        backend._post_with_retry = _FakePost([_msg(body), _msg('reported')])
+        text, failed = await backend._run_subagent('explorer', 'list the files')
+        assert text == 'reported'
+        assert not failed
+    else:
+        backend._client = _FakeClient([_text_round(body), _text_round('reported')])
+        events = [event async for event in backend.ask('list the files')]
+        assert any(event.kind == 'assistant_done' and event.data == 'reported' for event in events)
+    assert requested == [('list_dir', {'path': '/tmp'})]
+    assert seen == ([{'path': '/tmp'}] if allowed else [])
+
+
+_REVIEW_QUOTES = [
+    lambda call: '\n'.join('    ' + line for line in call.splitlines()),
+    lambda call: '\n'.join('\t' + line for line in call.splitlines()),
+    lambda call: '> ~~~xml\n' + '\n'.join('> ' + line for line in call.splitlines()) + '\n> ~~~',
+    lambda call: call.replace('<invoke', r'\<invoke').replace('<tool_call>', r'\<tool_call>'),
+]
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize('quote', _REVIEW_QUOTES, ids=['indented', 'tab', 'blockquote', 'escaped'])
+def test_review_quoted_actions_are_preserved(call, quote):
+    body = quote(call)
+    assert _parse_text_tool_calls(body) == (body, [])
+    assert not _open_call(body)
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+def test_escaped_literal_backtick_does_not_hide_a_real_action(call):
+    prose = r'Here is a literal backtick: \`'
+    text, calls = _parse_text_tool_calls(prose + '\n' + call)
+    assert text == prose
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('tail', ['<invoke', '<invoke ', '<tool_call>', '<tool_call'])
+@pytest.mark.parametrize('complete', _CALL_FORMS)
+def test_bare_incomplete_opening_invalidates_the_entire_batch(complete, tail):
+    body = complete + '\n' + tail
+    assert _parse_text_tool_calls(body) == (body, [])
+    assert _open_call(body)
+
+
+@pytest.mark.parametrize('worker', [False, True], ids=['lead', 'worker'])
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize('quote', _REVIEW_QUOTES, ids=['indented', 'tab', 'blockquote', 'escaped'])
+async def test_review_quoted_actions_never_dispatch_even_at_start_of_response(worker, call, quote):
+    seen = []
+
+    async def handler(args):
+        seen.append(args)
+        return {'content': [{'type': 'text', 'text': 'executed'}]}
+
+    body = quote(call)
+    backend = _backend([_tool('list_dir', handler)])
+    if worker:
+        backend._subagents = {'explorer': SimpleNamespace(prompt='explain', tool_names=('list_dir',))}
+        backend._post_with_retry = _FakePost([_msg(body)])
+        text, failed = await backend._run_subagent('explorer', 'explain syntax')
+        assert not failed
+        assert text == body
+    else:
+        backend._client = _FakeClient([_text_round(body)])
+        events = [event async for event in backend.ask('explain syntax')]
+        assert any(event.kind == 'assistant_done' and event.data == body for event in events)
+        assert not any(event.kind == 'error' for event in events)
+    assert seen == []
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize('quote', _REVIEW_QUOTES, ids=['indented', 'tab', 'blockquote', 'escaped'])
+def test_review_quoted_prose_stays_intact_beside_a_real_call(call, quote):
+    prose = quote(call)
+    text, calls = _parse_text_tool_calls(prose + '\n' + DEEPSEEK_BLOCK)
+    assert text == prose
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+def test_an_escaped_backslash_does_not_escape_the_following_call(call):
+    # Two source backslashes render one literal slash; the call stays unescaped.
+    text, calls = _parse_text_tool_calls('\\\\' + call)
+    assert text == '\\\\'
+    assert len(calls) == 1
+
+
+_LIST_FENCES = [
+    ('', '- ', '  '),
+    ('', '+ ', '  '),
+    ('', '* ', '  '),
+    ('', '1. ', '   '),
+    ('', '12) ', '    '),
+    ('- Parent\n', '  - ', '    '),
+    ('', '- - ', '    '),
+    ('', '> - ', '>   '),
+    ('', '- > ', '  > '),
+    ('> - Parent\n', '>   1. ', '>      '),
+]
+
+
+def _list_fenced_call(call, container, *, closed=True):
+    intro, opening, continuation = container
+    body = intro + opening + '~~~xml\n' + '\n'.join(continuation + line for line in call.splitlines())
+    return body + ('\n' + continuation + '~~~' if closed else '')
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize('container', _LIST_FENCES)
+@pytest.mark.parametrize('closed', [False, True])
+def test_list_container_fences_are_prose(call, container, closed):
+    body = _list_fenced_call(call, container, closed=closed)
+    assert _parse_text_tool_calls(body) == (body, [])
+    assert not _open_call(body)
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize('container', _LIST_FENCES)
+def test_list_fenced_examples_preserve_a_later_real_action(call, container):
+    prose = _list_fenced_call(call, container)
+    body = prose + '\n\n' + DEEPSEEK_BLOCK
+    text, calls = _parse_text_tool_calls(body)
+    assert text == prose
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('worker', [False, True], ids=['lead', 'worker'])
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize('container', _LIST_FENCES)
+async def test_list_fenced_examples_never_reach_lead_or_worker_handlers(worker, call, container):
+    seen = []
+
+    async def handler(args):
+        seen.append(args)
+        return {'content': [{'type': 'text', 'text': 'executed'}]}
+
+    body = _list_fenced_call(call, container)
+    backend = _backend([_tool('list_dir', handler)])
+    if worker:
+        backend._subagents = {'explorer': SimpleNamespace(prompt='explain', tool_names=('list_dir',))}
+        backend._post_with_retry = _FakePost([_msg(body)])
+        text, failed = await backend._run_subagent('explorer', 'explain syntax')
+        assert text == body
+        assert not failed
+    else:
+        backend._client = _FakeClient([_text_round(body)])
+        events = [event async for event in backend.ask('explain syntax')]
+        assert any(event.kind == 'assistant_done' and event.data == body for event in events)
+        assert not any(event.kind == 'error' for event in events)
+    assert seen == []
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+def test_a_list_fence_with_tabbed_close_preserves_the_next_real_action(call):
+    prose = '- ~~~xml\n  ' + call.replace('\n', '\n  ') + '\n\t~~~'
+    text, calls = _parse_text_tool_calls(prose + '\n\n' + DEEPSEEK_BLOCK)
+    assert text == prose
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize('closing', ['~~~', '  ~~', '  ```', '- ~~~'])
+def test_a_wrong_container_or_marker_does_not_expose_fence_contents(call, closing):
+    body = '- ~~~xml\n  example\n' + closing + '\n' + call
+    assert _parse_text_tool_calls(body) == (body, [])
+    assert not _open_call(body)
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize('prefix', ['- Example\n  ', '> - Example\n>   '])
+def test_list_continuation_fence_and_outdented_new_fence_remain_prose(call, prefix):
+    body = prefix + '~~~xml\n' + prefix.split('\n')[-1] + 'example\n~~~\n' + call + '\n~~~'
+    assert _parse_text_tool_calls(body) == (body, [])
+    assert not _open_call(body)
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+def test_indented_top_level_fence_accepts_a_valid_unindented_close(call):
+    prose = '  ~~~xml\n' + call + '\n~~~'
+    text, calls = _parse_text_tool_calls(prose + '\n' + DEEPSEEK_BLOCK)
+    assert text == prose
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+def test_real_argument_markdown_does_not_change_following_example_boundaries(call):
+    value = '~~~python\n- Example\n  \\`literal\n> ~~~xml\nprint(1)'
+    actual = call.replace('/tmp', value)
+    quoted = '- ~~~xml\n  ' + DEEPSEEK_BLOCK.replace('\n', '\n  ') + '\n  ~~~'
+    text, calls = _parse_text_tool_calls(actual + '\n' + quoted + '\n' + call)
+    assert text.lstrip('\n') == quoted
+    assert len(calls) == 2
+    assert json.loads(calls[0]['args']) == {'path': value}
+
+
+@pytest.mark.parametrize('call', _CALL_FORMS)
+@pytest.mark.parametrize('marker', ['```', '````', '~~~~'])
+def test_nested_list_long_and_backtick_fences_preserve_real_calls(call, marker):
+    prose = '- Parent\n  1. ' + marker + 'xml\n     ' + call.replace('\n', '\n     ') + '\n     ' + marker
+    text, calls = _parse_text_tool_calls(prose + '\n\n' + DEEPSEEK_BLOCK)
+    assert text == prose
+    assert len(calls) == 1
+
+
+def test_large_real_source_argument_is_preserved_without_rendering_its_markdown():
+    value = ('~~~python\n- list item\n> quote\n`literal`\n' * 5000) + 'tail'
+    actual = DEEPSEEK_BLOCK.replace('/tmp', value)
+    text, calls = _parse_text_tool_calls(actual + '\n' + DEEPSEEK_BLOCK)
+    assert text == ''
+    assert len(calls) == 2
+    assert json.loads(calls[0]['args']) == {'path': value}
+
+
+@pytest.mark.parametrize('actual', _CALL_FORMS)
+@pytest.mark.parametrize('with_parameter', [False, True])
+@pytest.mark.parametrize('marker', ['~~~', '```'])
+def test_incomplete_quoted_example_cannot_swallow_a_later_real_call(actual, with_parameter, marker):
+    example = actual[:actual.index('</parameter>')] if with_parameter else actual[:actual.index('<parameter')]
+    example = example.replace('list_dir', 'example')
+    prose = marker + 'xml\n' + example + '\n' + marker
+    text, calls = _parse_text_tool_calls(prose + '\n\n' + actual)
+    assert text == prose
+    assert len(calls) == 1
+    assert calls[0]['name'] == 'list_dir'
+    assert json.loads(calls[0]['args']) == {'path': '/tmp'}
+
+
+@pytest.mark.parametrize('worker', [False, True], ids=['lead', 'worker'])
+@pytest.mark.parametrize('actual', _CALL_FORMS)
+async def test_real_call_after_incomplete_example_runs_once_for_lead_and_worker(worker, actual):
+    seen = []
+
+    async def handler(args):
+        seen.append(args)
+        return {'content': [{'type': 'text', 'text': 'executed'}]}
+
+    example = actual[:actual.index('<parameter')].replace('list_dir', 'example')
+    body = '~~~xml\n' + example + '\n~~~\n\n' + actual
+    backend = _backend([_tool('list_dir', handler)])
+    if worker:
+        backend._subagents = {'explorer': SimpleNamespace(prompt='explore', tool_names=('list_dir',))}
+        backend._post_with_retry = _FakePost([_msg(body), _msg('reported')])
+        text, failed = await backend._run_subagent('explorer', 'list the files')
+        assert not failed
+        assert text == 'reported'
+    else:
+        backend._client = _FakeClient([_text_round(body), _text_round('reported')])
+        events = [event async for event in backend.ask('list the files')]
+        assert any(event.kind == 'assistant_done' and event.data == 'reported' for event in events)
+    assert seen == [{'path': '/tmp'}]
+
+
+@pytest.mark.parametrize('actual', _CALL_FORMS)
+@pytest.mark.parametrize('marker', ['~~~xml', '~~~', '```'])
+def test_argument_fence_then_incomplete_example_does_not_cross_the_quote_boundary(actual, marker):
+    value = '\n~~~python\nprint(1)'
+    first = actual.replace('/tmp', value)
+    example = actual[:actual.index('<parameter')].replace('list_dir', 'example')
+    prose = marker + '\n' + example + '\n' + marker[:3]
+    text, calls = _parse_text_tool_calls(first + '\n\n' + prose + '\n\n' + actual)
+    assert text.lstrip('\n') == prose
+    assert len(calls) == 2
+    assert all(call['name'] == 'list_dir' for call in calls)
+    assert json.loads(calls[0]['args']) == {'path': value.lstrip('\n') if actual.startswith('<tool_call>') else value}
+
+
+@pytest.mark.parametrize('limit', ['_TEXT_CALL_MAX_INPUT_CHARS', '_TEXT_CALL_SCAN_BUDGET', '_TEXT_CALL_MAX_PASSES'])
+def test_text_recovery_limits_fail_explicitly(monkeypatch, limit):
+    from dream.core.backends import openai_compat as module
+    monkeypatch.setattr(module, limit, 1)
+    with pytest.raises(module._TextToolCallLimit, match='parsing budget'):
+        _parse_text_tool_calls(DEEPSEEK_BLOCK)
+    assert _open_call(DEEPSEEK_BLOCK)
+
+
+@pytest.mark.parametrize('worker', [False, True], ids=['lead', 'worker'])
+@pytest.mark.parametrize('limit', ['_TEXT_CALL_MAX_INPUT_CHARS', '_TEXT_CALL_SCAN_BUDGET', '_TEXT_CALL_MAX_PASSES'])
+async def test_text_recovery_limit_never_dispatches_or_reports_success(monkeypatch, worker, limit):
+    from dream.core.backends import openai_compat as module
+    monkeypatch.setattr(module, limit, 1)
+    seen = []
+
+    async def handler(args):
+        seen.append(args)
+        return {'content': [{'type': 'text', 'text': 'executed'}]}
+
+    backend = _backend([_tool('list_dir', handler)])
+    if worker:
+        backend._subagents = {'explorer': SimpleNamespace(prompt='explore', tool_names=('list_dir',))}
+        backend._post_with_retry = _FakePost([_msg(DEEPSEEK_BLOCK)])
+        text, failed = await backend._run_subagent('explorer', 'list the files')
+        assert failed
+        assert 'parsing budget' in text
+        assert DEEPSEEK_BLOCK in text
+    else:
+        backend._client = _FakeClient([_text_round(DEEPSEEK_BLOCK)])
+        events = [event async for event in backend.ask('list the files')]
+        result = next(event.data for event in events if event.kind == 'result')
+        assert result['is_error'] and result['subtype'] == 'text_tool_parse_limit'
+        assert any(event.kind == 'system' and 'parsing budget' in event.data for event in events)
+        assert any(event.kind == 'assistant_done' and event.data == DEEPSEEK_BLOCK for event in events)
+    assert seen == []
+
+
+def test_many_simple_calls_are_masked_in_one_batch(monkeypatch):
+    from dream.core.backends import openai_compat as module
+    body = '\n'.join([DEEPSEEK_BLOCK] * 200)
+    scans = []
+    parse_blocks = module._text_code_blocks
+
+    def counted(source):
+        scans.append(len(source))
+        return parse_blocks(source)
+
+    monkeypatch.setattr(module, '_text_code_blocks', counted)
+    monkeypatch.setattr(module, '_TEXT_CALL_MAX_PASSES', 3)
+    monkeypatch.setattr(module, '_TEXT_CALL_SCAN_BUDGET', len(body) * 3)
+    text, calls = _parse_text_tool_calls(body)
+    assert text == '' and len(calls) == 200
+    assert len(scans) == 2, 'Batch masking must not rescan once per ordinary call'
+
+
+def test_successively_exposed_argument_fences_obey_the_pass_limit(monkeypatch):
+    from dream.core.backends import openai_compat as module
+    value = '\n~~~python\nprint(1)'
+    body = '\n'.join([DEEPSEEK_BLOCK.replace('/tmp', value)] * 30)
+    monkeypatch.setattr(module, '_TEXT_CALL_MAX_PASSES', 4)
+    with pytest.raises(module._TextToolCallLimit, match='parsing budget'):
+        _parse_text_tool_calls(body)

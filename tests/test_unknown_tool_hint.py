@@ -75,3 +75,26 @@ async def test_a_disabled_tool_is_never_the_guess():
     extensions.set_enabled("tool:run_bash", False)
     text, is_error = await backend._exec_tool("run_b=", {})
     assert is_error and text == "Error: unknown tool 'run_b='."
+
+
+# --- DREAM-521: the bare name of a connected server's tool ------------------------------------------------
+
+async def test_the_bare_name_of_one_servers_tool_is_named_and_nothing_runs():
+    tools = [_RecTool(n) for n in ("run_bash", "read_file", "rea__open_binary", "rea__list_documents")]
+    backend = _backend(tools)
+    text, is_error = await backend._exec_tool("open_binary", {"path": "/bin/ls"})
+    assert is_error and text == "Error: unknown tool 'open_binary'. Did you mean 'rea__open_binary'?"
+    assert not any(tool.ran for tool in tools)
+
+
+async def test_a_tail_two_servers_share_gets_no_guess():
+    backend = _backend([_RecTool("rea__search"), _RecTool("docs__search"), _RecTool("read_file")])
+    text, is_error = await backend._exec_tool("search", {})
+    assert is_error and text == "Error: unknown tool 'search'."
+
+
+async def test_the_tail_guess_stays_inside_what_the_call_may_use():
+    backend = _backend([_RecTool("rea__open_binary"), _RecTool("read_file")])
+    text, is_error = await backend._exec_tool("open_binary", {}, allowed={"open_binary", "read_file"})
+    assert is_error and "rea__open_binary" not in text
+

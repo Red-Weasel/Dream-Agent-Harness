@@ -8,9 +8,12 @@ import pytest
 from dream.memory import store as store_module
 from dream.tools.memory_tools import recall_sessions, read_session
 from test_compaction import _text_round
-from test_engine_profile_task import isolated_runtime, task_engine, tool_round
-from test_sdk_review_completion import deny_external_operations
-from test_session_turn_pages import session
+from test_engine_profile_task import isolated_runtime, task_engine as _task_engine, tool_round  # noqa: F401
+from test_sdk_review_completion import deny_external_operations  # noqa: F401
+from test_session_turn_pages import session as _session_store
+
+task_engine = _task_engine
+session = _session_store
 
 
 def advertised_calls(text, prefix='Open: read_session('):
@@ -124,7 +127,9 @@ async def test_advertised_listing_to_unicode_tail_pages_is_read_only(session):
 
 
 async def test_engine_consumes_listing_locator_and_raw_page_continuations(task_engine):
-    e, transport, permissions = await task_engine(history=False)
+    # The roomy profile: in the 8,192-token one about 700 tokens are left after the standing prompt and tools,
+    # one 2,000-character page no longer fits, and Dream cuts it and says so (DREAM-596) -- another test's subject.
+    e, transport, permissions = await task_engine('roomy', history=False)
     e.store.start_session('archived"\\雪', 'Previous task')
     raw = ' \n' + 'Old tool result 🙂e\u0301中\r\n' * 90
     raw += 'FINALCONSTRAINT: preserve shipping.py and perform no edit.\t '
@@ -185,7 +190,7 @@ async def test_engine_consumes_listing_locator_and_raw_page_continuations(task_e
     }, ensure_ascii=False, indent=2))
     # Admission appends the existing source marker after the complete request.
     assert all(any(message['role'] == 'user'
-                   and message['content'].split('\n\n[id:', 1)[0] == request
+                   and message['content'].split('\n\n[id:', 1)[0] == request + '\n\n' + e._runtime_context_note()
                    for message in payload['messages']) for payload in transport.payloads)
     assert any(turn['role'] == 'user' and turn['content'] == request
                for turn in e.store.session_turns(e.session_id))

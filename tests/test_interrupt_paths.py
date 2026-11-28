@@ -129,11 +129,18 @@ async def scripted_ask(self, prompt):
 
 
 async def probe_none(self):
-    return None
+    return 32768    # a loaded engine reports its size; with none Dream sends nothing (and says so)
 
 
 oc.OpenAICompatBackend.ask = scripted_ask
 oc.OpenAICompatBackend._probe_n_ctx = probe_none
+
+
+async def capacity_confirmed(self, **_):
+    return True     # the app sends a local turn only once the loaded model's capacity is confirmed
+
+
+oc.OpenAICompatBackend.refresh_local_context = capacity_confirmed
 
 from dream.local import machx
 
@@ -290,6 +297,8 @@ def test_ctrl_c_at_a_permission_prompt_declines(tmp_path):
 class _StubEngine:
     def __init__(self, stream):
         self.store = None
+        # What the app's session card reads from every real Engine (_studio_session_info).
+        self.session_id, self.model, self.effort = "stub-session", "stub-model", None
         self._stream = stream
         self.interrupt_calls = 0
 
@@ -299,6 +308,9 @@ class _StubEngine:
 
     async def interrupt(self):
         self.interrupt_calls += 1
+
+    def vision_status(self):
+        return {}
 
 
 def _app(tmp_path) -> App:
@@ -423,7 +435,7 @@ async def test_reconnected_studio_stop_owns_turn_while_sigint_declines_prompt(tm
         assert await asyncio.to_thread(reading.wait, 2)
         app.studio.client_count = 1
         if control == "studio":
-            assert await app._runtime_control({"action": "interrupt"}) == {"interrupted": True}
+            assert await app._runtime_control({"action": "interrupt"}) == {"interrupted": True, "held": 0, "held_preview": []}
             assert await asyncio.wait_for(asyncio.shield(turn), 2) is None
             assert app.interrupted
             assert not continued.is_set()
@@ -435,7 +447,7 @@ async def test_reconnected_studio_stop_owns_turn_while_sigint_declines_prompt(tm
             assert await asyncio.wait_for(turn, 2) == "continued"
             assert not app.interrupted
         assert await asyncio.to_thread(reader_stopped.wait, 2)
-        assert await app._runtime_control({"action": "interrupt"}) == {"interrupted": False}
+        assert await app._runtime_control({"action": "interrupt"}) == {"interrupted": False, "held": 0, "held_preview": []}
         assert await app._run_turn(asyncio.sleep(0, result="next turn")) == "next turn"
         assert not app.interrupted
     finally:
@@ -459,11 +471,11 @@ async def test_studio_stop_cancels_outermost_nested_turn(tmp_path):
     turn = asyncio.create_task(app._run_turn(outer()))
     try:
         await asyncio.wait_for(entered.wait(), 2)
-        assert await app._runtime_control({"action": "interrupt"}) == {"interrupted": True}
+        assert await app._runtime_control({"action": "interrupt"}) == {"interrupted": True, "held": 0, "held_preview": []}
         await asyncio.wait_for(asyncio.shield(turn), 2)
         assert not continued.is_set()
         assert app.interrupted
-        assert await app._runtime_control({"action": "interrupt"}) == {"interrupted": False}
+        assert await app._runtime_control({"action": "interrupt"}) == {"interrupted": False, "held": 0, "held_preview": []}
     finally:
         turn.cancel()
         await asyncio.gather(turn, return_exceptions=True)

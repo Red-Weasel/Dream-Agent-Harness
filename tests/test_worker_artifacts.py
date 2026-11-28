@@ -54,12 +54,39 @@ async def test_large_worker_result_saved_exact_before_next_request_and_readable(
     assert 'artifact_read' in {s['function']['name'] for s in seen[0]['tools']}
 
 
-async def test_storage_failure_does_not_replay_completed_effect(fixture_context,monkeypatch):
+@pytest.mark.parametrize('reason, said', [('disk_limit', "the project's store of saved results is full"),
+                                          ('unsafe_path', 'the project folder can be written by other users'),
+                                          ('storage_io', 'the store could not be written')])
+async def test_a_result_that_cannot_be_saved_never_ends_the_sub_agent(fixture_context,monkeypatch,reason,said):
+    """DREAM-728 (the owner, 2026-11-21): a full store ended every sub-agent of a project for two days. A result
+    Dream cannot keep in full is given to the sub-agent as its beginning, said so; the sub-agent works on, and the
+    tool that already ran is not run again."""
+    calls,posted=[],[]
+    async def effect(args):
+        calls.append('effect completed')
+        return {'content':[{'type':'text','text':'needle at the start '+'x'*20000}]}
+    def fail(*args,**kwargs):raise ArtifactError(reason)
+    monkeypatch.setattr(ArtifactStore,'save',fail)
+    b=_backend([_tool('web_search',effect),artifact_read],_researcher())
+    class Transport:
+        async def post(self,url,json=None):
+            posted.append(copy.deepcopy(json))
+            return _PostResp(_sub_toolcall('web_search',{'q':'fixture'}) if len(posted)==1 else _sub_final('the answer'))
+    b._client=Transport()
+    with context.bind_context(fixture_context):answer,failed=await b._run_subagent('researcher','fixture')
+    assert not failed and 'the answer' in answer
+    assert len(calls)==1 and len(posted)==2                                   # ran once, never replayed
+    seen=[m['content'] for m in posted[1]['messages'] if m['role']=='tool'][0]
+    assert seen.startswith(f'[Dream could not save this tool result in full ({said}), so it cannot be paged')
+    assert 'needle at the start' in seen and 'storage failed' not in seen
+
+
+async def test_a_store_that_was_tampered_with_still_ends_the_sub_agent(fixture_context,monkeypatch):
     calls,posted=[],[]
     async def effect(args):
         calls.append('effect completed')
         return {'content':[{'type':'text','text':'x'*20000}]}
-    def fail(*args,**kwargs):raise ArtifactError('disk_limit')
+    def fail(*args,**kwargs):raise ArtifactError('integrity')
     monkeypatch.setattr(ArtifactStore,'save',fail)
     b=_backend([_tool('web_search',effect),artifact_read],_researcher())
     class Transport:
@@ -69,7 +96,7 @@ async def test_storage_failure_does_not_replay_completed_effect(fixture_context,
     b._client=Transport()
     with context.bind_context(fixture_context):answer,failed=await b._run_subagent('researcher','fixture')
     assert failed and len(calls)==len(posted)==1
-    assert 'reason=disk_limit' in answer and 'must not be replayed' in answer
+    assert 'reason=integrity' in answer and 'must not be replayed' in answer
     assert 'No persisted original is claimed' in answer
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import fcntl
 import hashlib
 import json
@@ -12,6 +13,7 @@ import shutil
 import stat
 import tempfile
 import time
+import yaml
 
 from .. import config
 from . import loader
@@ -68,6 +70,8 @@ def _originals():
 
 
 def _info(skill, originals=None):
+    from .. import extensions
+
     managed = _managed(skill)
     originals = _originals() if originals is None else originals
     # DREAM-171: what the Skills workspace may do with it -- edit a copy, delete, restore the original, or none.
@@ -77,9 +81,58 @@ def _info(skill, originals=None):
     plugin = skill.parent_extension.split(':', 1)[1] if skill.parent_extension else None
     return {'name': skill.name, 'description': skill.description, 'source': skill.source, 'origin': origin,
             'plugin': plugin, 'copy_of': f'{plugin}:{skill.name}' if managed and plugin else None,
+            'extension_id': extensions.extension_id('skill', skill.name),
+            'parent_enabled': (extensions.is_enabled(skill.parent_extension, extensions._parent_default(skill.parent_extension))
+                               if skill.parent_extension else None),
             'provenance': 'private-managed' if managed else skill.provenance,
             'managed': managed, 'enabled': loader.enabled(skill), 'path': str(skill.manifest),
-            'edit_target': str(_root() / _target(skill.name) / 'SKILL.md')}
+            'edit_target': str(_root() / _target(skill.name) / 'SKILL.md'),
+            'global_target': str(skill.manifest),
+            'save_modes': ['global', 'personal'] if not managed and _global_writable(skill) else ['personal'],
+            'save_mode': 'global' if not managed and skill.provenance == 'dream-owned' and _global_writable(skill) else 'personal'}
+
+
+def _global_writable(skill):
+    try:
+        info = skill.manifest.lstat()
+        return (stat.S_ISREG(info.st_mode) and bool(info.st_mode & 0o222)
+                and os.access(skill.manifest, os.W_OK) and os.access(skill.root, os.W_OK))
+    except OSError:
+        return False
+
+
+def _save_global(skill, content, expected_sha256):
+    if _managed(skill) or not _global_writable(skill):
+        raise ValueError('This global skill file cannot be edited. Save a personal copy instead.')
+    # The catalog selects the path. Open its parent once, then use no-follow
+    # operations relative to that descriptor for both revision check and rename.
+    fd = os.open(skill.root.resolve(), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temporary = '.draft-' + os.urandom(12).hex()
+    try:
+        original = os.stat(skill.manifest.name, dir_fd=fd, follow_symlinks=False)
+        current = _bytes_at(fd, skill.manifest.name, MAX_CONTENT)
+        if not stat.S_ISREG(original.st_mode) or not original.st_mode & 0o222:
+            raise ValueError('This global skill file is not writable and regular.')
+        if hashlib.sha256(current).hexdigest() != expected_sha256:
+            raise Conflict('Skill changed since it was opened. Reload before saving; your draft was not written.')
+        out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        with os.fdopen(out, 'wb') as stream:
+            stream.write(content.encode())
+            os.fchmod(stream.fileno(), stat.S_IMODE(original.st_mode) & 0o777)
+            stream.flush()
+            os.fsync(stream.fileno())
+        latest = os.stat(skill.manifest.name, dir_fd=fd, follow_symlinks=False)
+        if ((latest.st_dev, latest.st_ino, latest.st_mtime_ns, latest.st_size) !=
+                (original.st_dev, original.st_ino, original.st_mtime_ns, original.st_size)):
+            raise Conflict('Global skill changed during save. Reload before retrying.')
+        os.replace(temporary, skill.manifest.name, src_dir_fd=fd, dst_dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        os.close(fd)
 
 
 def listing():
@@ -92,7 +145,15 @@ def _bytes_at(fd, name, limit):
     try:
         child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except OSError as exc:
-        raise ValueError('Cannot safely read the skill bundle; symlinks are not supported.') from exc
+        if exc.errno == errno.ELOOP:
+            reason = 'symlinks are not supported'
+        elif exc.errno in (errno.EACCES, errno.EPERM):
+            reason = 'permission denied'
+        elif exc.errno == errno.ENOENT:
+            reason = 'the file no longer exists'
+        else:
+            reason = 'the file cannot be opened'
+        raise ValueError(f'Cannot safely read the skill bundle; {reason}.') from exc
     try:
         info = os.fstat(child)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
@@ -132,15 +193,35 @@ def _validate(name, content):
         raise ValueError('SKILL.md must be UTF-8 text no larger than 120000 bytes.')
     if '\x00' in content:
         raise ValueError('SKILL.md must not contain NUL characters.')
-    end = content.find('\n---', 3)
-    if not content.startswith('---\n') or not 0 < end < loader.HEADER_MAX_CHARS:
-        raise ValueError('Begin with YAML frontmatter containing name and description.')
-    metadata = loader._frontmatter(content[:end + 4])
+    notices = []
+    if content.startswith('\ufeff'):
+        content = content[1:]
+        notices.append('Removed the leading UTF-8 marker from the skill header.')
+    # A common paste omits only the first fence. Keep every instruction byte,
+    # and still require valid metadata and its closing fence before publishing.
+    if re.match(r'^(?:name|description):', content):
+        content = ('---\r\n' if '\r\n' in content else '---\n') + content
+        notices.append('Added the missing opening --- to the skill header.')
+    opening = re.match(r'^---[ \t]*\r?\n', content)
+    closing = re.search(r'^---[ \t]*\r?$', content[opening.end():], re.MULTILINE) if opening else None
+    if not opening or not closing or opening.end() + closing.start() >= loader.HEADER_MAX_CHARS:
+        raise ValueError('Add a header with name: and description: between opening and closing --- lines. Your draft is unchanged.')
+    try:
+        metadata = yaml.safe_load(content[opening.end():opening.end() + closing.start()])
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, 'problem_mark', None)
+        line = f' on header line {mark.line + 1}' if mark is not None else ''
+        raise ValueError(f'Invalid YAML{line}. Check indentation and quote descriptions containing a colon followed by a space. Your draft is unchanged.') from exc
+    if not isinstance(metadata, dict):
+        raise ValueError('The skill header must contain name: and description: fields.')
     if metadata.get('name') != name:
-        raise ValueError('The frontmatter name must match the skill name; renaming is not supported.')
+        raise ValueError(f'The header name must match the Skill name field: {name}. Existing skills cannot be renamed here.')
     desc = metadata.get('description')
     if not isinstance(desc, str) or not desc.strip() or len(desc) > 4096:
         raise ValueError('A nonempty description of at most 4096 characters is required.')
+    if len(content.encode('utf-8')) > MAX_CONTENT:
+        raise ValueError('SKILL.md including its header must be no larger than 120000 bytes.')
+    return content, notices
 
 
 @contextmanager
@@ -233,12 +314,12 @@ def _check_relative_references(content, bundle):
 def create(name, content):
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise ValueError('New skill names use lowercase letters, numbers and hyphens, up to 80 characters.')
-    _validate(name, content)
+    content, notices = _validate(name, content)
     with _locked_root() as rootfd:
         if any(s.name.casefold() == name.casefold() for s in _catalog()):
             raise Conflict('A skill with this name already exists. Open it to edit.')
         _publish(rootfd, name, content)
-    return read(name)
+    return {**read(name), 'notices': notices}
 
 
 def _publish(rootfd, name, content, source=None):
@@ -272,16 +353,20 @@ def _publish(rootfd, name, content, source=None):
             os.close(datafd)
 
 
-def save(name, content, expected_sha256):
+def save(name, content, expected_sha256, save_mode='personal'):
+    if save_mode not in {'personal', 'global'}:
+        raise ValueError('Choose global or personal as the skill save destination.')
     if not isinstance(expected_sha256, str) or not re.fullmatch('[0-9a-f]{64}', expected_sha256):
         raise ValueError('A current SHA-256 revision is required. Reopen this skill.')
     with _locked_root() as rootfd:
         skill = _find(name)
-        _validate(skill.name, content)
+        content, notices = _validate(skill.name, content)
         current = _content(skill)
         if hashlib.sha256(current.encode()).hexdigest() != expected_sha256:
             raise Conflict('Skill changed since it was opened. Reload before saving; your draft was not written.')
-        if not _managed(skill):
+        if save_mode == 'global':
+            _save_global(skill, content, expected_sha256)
+        elif not _managed(skill):
             if not loader.enabled(skill):
                 raise ValueError('This skill or its parent plugin is disabled. Enable it separately before creating an override.')
             _publish(rootfd, skill.name, content, source=skill)
@@ -303,7 +388,7 @@ def save(name, content, expected_sha256):
                 except FileNotFoundError:
                     pass
                 os.close(fd)
-    return read(skill.name)
+    return {**read(skill.name), 'notices': notices}
 
 
 def remove(name, expected_sha256):

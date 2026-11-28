@@ -90,18 +90,22 @@ async def test_selected_settings_reach_actual_stream_payload():
     assert any(e.kind == "assistant_done" for e in events)
 
 
-def test_overflow_error_preserves_history():
-    with session_options({"context_overflow": "error", "max_tokens": 128}, "fixture"):
+@pytest.mark.parametrize("legacy", ["error", "stop"])
+def test_a_launch_saved_with_the_retired_overflow_choice_recovers_instead_of_refusing(legacy):
+    """"error" and "stop" used to refuse the request when the context filled. Both now read as "compact": an
+    old saved launch must not disable recovery, and a model keeps working."""
+    with session_options({"context_overflow": legacy, "max_tokens": 128}, "fixture"):
         b = backend()
+    assert b._context_overflow == "compact"
     b.n_ctx = 2048
     b.messages += [{"role": "user", "content": "a" * 30000},
                    {"role": "assistant", "content": "b" * 30000},
                    {"role": "user", "content": "latest"}]
-    before = copy.deepcopy(b.messages)
-    assert b._maybe_compact() == []
-    with pytest.raises(ContextOverflow):
-        b._admit_request(b.messages, [])
-    assert b.messages == before
+    head = copy.deepcopy(b.messages[0])
+    notices = b._maybe_compact()
+    assert len(notices) == 1 and notices[0].kind == "system" and "compacted context" in notices[0].data
+    assert b.messages[0] == head and b.messages[-1] == {"role": "user", "content": "latest"}
+    b._admit_request(b.messages, [])          # admitted: no ContextOverflow
 
 
 @pytest.mark.asyncio

@@ -2,7 +2,7 @@
   "presets": {
     "Software Development": {
       "skills": ["code-review", "test-writing", "api-design", "dependency-upgrade", "coding", "debugging", "verifying", "gated-build", "brainstorming", "frontend-design", "understand", "understand-dashboard", "understand-domain"],
-      "tools": ["files", "project_outline", "web", "studio", "checkpoint_tools", "project", "github_tools", "visual_check", "measure_image", "vision", "questions"],
+      "tools": ["files", "project_outline", "web", "studio", "checkpoint_tools", "project", "github_tools", "visual_check", "measure_image", "vision", "questions", "agent_tools", "sandman_tools"],
       "mcp": [],
       "plugins": ["understand-anything"]
     },

@@ -136,7 +136,7 @@ def test_workflow_modified_enter_paste_navigation_and_approval_boundary(tmp_path
         send('/council ask the board\r')
         wait(lambda: state().get('phase') == 'ordinary')
         assert state()['prompts'][3:] == ['normal', '/help', '/council ask the board']
-        assert b'No request was sent' in output
+        assert b'unknown command: /council' in output
 
         # Global parsing consumes the explicit sequence, but other PTK prompts
         # retain their original bindings: it neither inserts nor accepts input.
@@ -161,22 +161,3 @@ def test_workflow_modified_enter_paste_navigation_and_approval_boundary(tmp_path
         os.close(master)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('configuration', [None, SimpleNamespace(advisors=[])])
-async def test_council_without_advisors_explains_connections_without_dispatch(configuration, tmp_path):
-    from dream.tui.app import App
-
-    app = App(provider='machx', model='fixture', workspace=str(tmp_path), gui=False)
-    app.engine = SimpleNamespace(_moe=configuration, store=object())
-    output = StringIO()
-    app.renderer.console = Console(file=output, width=180, color_system=None)
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError('Council without advisors attempted dispatch')
-
-    app._consult_council = app._run_turn = forbidden
-    await app._command('/council ask the board')
-    await app._command('/council ask the board again')
-    message = output.getvalue()
-    assert message.count('No request was sent.') == 2
-    assert message.count('use the Message Board.') == 2

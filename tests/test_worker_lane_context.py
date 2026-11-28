@@ -24,7 +24,7 @@ import pytest
 from dream import config
 from dream.core import settings
 from dream.core.backends import openai_compat
-from test_local_subagents import _PostResp, _backend as sub_backend, _researcher, _sub_final, _sub_toolcall, \
+from test_local_subagents import _PostResp, _backend as sub_backend, _researcher, _sub_final, _sub_toolcall,\
     _tool as sub_tool
 
 N_CTX, SLOT_CTX, PRESET = 262_144, 32_768, 16_384
@@ -245,9 +245,43 @@ async def test_no_tool_from_a_cut_reply_runs_and_a_cut_call_is_named_in_the_ask(
     out, failed = await b._run_subagent("researcher", "find X")
     assert (out, failed) == ("REPORT", False) and ran == []
     ask = b._client.posted[1]["messages"][-1]["content"]
+    # DREAM-556: the call did not run, so the worker is first asked to make it again in smaller pieces (it may
+    # also answer with its report, as here); the final report is demanded only if that is cut too.
     assert ask.startswith("Your reply was cut off at the reply limit while writing a tool call, so the call did not "
-                          "run.") and ask.endswith("Give your final report now, from what you have, without more "
-                                                   "reasoning.")
+                          "run.") and "Make it again in smaller pieces" in ask
+    assert "give your final report instead" in ask
+
+
+async def test_a_cut_call_is_retried_smaller_and_the_work_goes_on():
+    ran = []
+    call = [{"id": "s1", "function": {"name": "web_search", "arguments": '{"q": "half a ca'}}]
+    b = _lanes_session(_cut(None, tool_calls=call), _sub_toolcall("web_search", {"q": "short"}),
+                       _sub_final("REPORT with the search done."), ran=ran)
+    out, failed = await b._run_subagent("researcher", "find X")
+    assert (out, failed) == ("REPORT with the search done.", False)
+    assert len(ran) == 1                                   # the smaller call ran; the cut one never did
+
+
+async def test_an_answer_cut_and_then_a_call_cut_still_sends_the_smaller_retry():
+    """DREAM-565: the first cut left pieces of an answer behind; the retry step then crashed before its request."""
+    ran = []
+    call = [{"id": "s1", "function": {"name": "web_search", "arguments": '{"q": "half a ca'}}]
+    b = _lanes_session(_cut("Half an answer, "), _cut(None, tool_calls=call), _sub_toolcall("web_search", {"q": "short"}),
+                       _sub_final("REPORT after the smaller search."), ran=ran)
+    out, failed = await b._run_subagent("researcher", "find X")
+    assert (out, failed) == ("REPORT after the smaller search.", False) and len(ran) == 1
+    assert "Make it again in smaller pieces" in b._client.posted[2]["messages"][-1]["content"]
+
+
+async def test_a_call_cut_twice_is_then_asked_for_its_final_report():
+    ran = []
+    call = [{"id": "s1", "function": {"name": "web_search", "arguments": '{"q": "half a ca'}}]
+    b = _lanes_session(_cut(None, tool_calls=call), _cut(None, tool_calls=call), _sub_final("REPORT"), ran=ran)
+    out, failed = await b._run_subagent("researcher", "find X")
+    assert (out, failed) == ("REPORT", False) and ran == []
+    asks = [request["messages"][-1]["content"] for request in b._client.posted[1:]]
+    assert "Make it again in smaller pieces" in asks[0]
+    assert asks[1].endswith("Give your final report now, from what you have, without more reasoning.")
 
 
 async def test_a_worker_that_goes_back_to_its_tools_after_a_cut_reports_in_its_own_words():
@@ -304,7 +338,7 @@ async def test_the_verifier_and_the_filer_keep_their_cut_result(name):
 
     async def look(a):
         return {"content": [{"type": "text", "text": "seen"}]}
-    inspection = ("show_html", "get_webview_logs", "save_screenshot", "see")
+    inspection = ("show_html", "get_webview_logs", "save_screenshot", "view_image")
     b = openai_compat.OpenAICompatBackend(
         provider=SimpleNamespace(key="machx", label="MachX", base_url="http://x/v1", multimodal=True,
                                  api_key=lambda: "n"),
@@ -433,10 +467,15 @@ def test_the_owner_is_told_what_a_lane_holds_as_the_engine_reports_it():
 # The `task` tool's description as it was before this sentence, word for word: {runs} is how many run at once and
 # {context} is the new sentence's place (empty wherever the lane's size is not known: the prompt's head is unchanged).
 TASK_TOOL = ("Delegate a scoped, self-contained subtask to a specialist subagent that runs in its OWN isolated context "
-             "on this engine and returns a summary. {runs} on this engine; send as many task calls as the job needs: "
-             "the rest wait their turn and start as others finish.{context} Use this to keep your own context clean on "
-             "repetitive or research-heavy work — the subagent does the messy gathering and hands back only the "
-             "result.\nAvailable subagents:\n- researcher: web research")
+             "on this engine and returns a summary. It stays on the current provider/account. "
+             # DREAM-785: an agent the owner names is agent_start, not task
+             'When the owner names one of their saved agents ("have the Verifier check this") or asks for another '
+             "provider (Claude, Grok, Gemini, Codex), that is agent_start, not task: agent_catalog lists them and "
+             "agent_wait gets the result. "
+             "{runs} on this engine; send as many task calls as the job needs: "
+             "the rest wait their turn and start as others finish.{context} Use it to keep your own context clean on "
+             "repetitive or research-heavy work: the subagent gathers and hands back only the "
+             "result.\nAvailable subagents:\n- researcher: web research")   # DREAM-739: the same in fewer words
 
 
 def _task_text(b):

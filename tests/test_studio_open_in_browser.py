@@ -305,6 +305,7 @@ _DESKTOP_PROBE = textwrap.dedent("""
             if FakeAppInfo.fail:
                 raise GLib.Error('no default browser')
             launched.append(uri)
+            return True
     win.Gio = type('FakeGio', (), {'AppInfo': FakeAppInfo})   # never the owner's real browser
 
     PAGE = 'http://127.0.0.1:4321/' + 'T' * 43 + '/'
@@ -329,12 +330,12 @@ _DESKTOP_PROBE = textwrap.dedent("""
     out['page_port_lookalike'] = decide('http://127.0.0.1:43210/' + 'T' * 43 + '/x.html', True)
 
     window = Mock()
-    win.DreamWindow._open_in_default_browser(window, PAGE + 'falcon9/index.html')
+    win.DreamWindow._open_in_default_browser(window, PAGE + 'falcon9/index.html', embedded_fallback=True)
     out['launched'] = list(launched)
     out['launch_status'] = window.status.call_args.args[0]
     FakeAppInfo.fail = True
     window = Mock()
-    win.DreamWindow._open_in_default_browser(window, PAGE + 'falcon9/index.html')
+    win.DreamWindow._open_in_default_browser(window, PAGE + 'falcon9/index.html', embedded_fallback=True)
     out['fallback'] = window.browser.navigate.call_args.args[0]
     out['fallback_status'] = window.status.call_args.args[0]
 

@@ -339,12 +339,16 @@ def test_mcp_command_is_wired_and_documented():
     assert "MCP_CONFIG_PATH" in app
 
 
-def test_engine_connects_at_start_and_closes_at_cleanup():
+@pytest.mark.asyncio
+async def test_engine_connects_at_start_and_closes_at_cleanup(monkeypatch):
     eng = (Path(__file__).parent.parent / "dream" / "core" / "engine.py").read_text()
     assert "await self._mcp.start(" in eng
-    assert "await mcp.stop()" in eng
     # connected BEFORE registry.build so the tools land in the same registry
     assert eng.index("await self._mcp.start(") < eng.index("built = registry.build(")
+    from test_engine_cleanup_failures import fixture_engine
+    engine, calls, _ = fixture_engine(monkeypatch)
+    await engine._cleanup()
+    assert 'mcp' in calls
 
 
 @pytest.mark.asyncio

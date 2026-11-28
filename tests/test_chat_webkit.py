@@ -154,6 +154,13 @@ def driver():
             reply(ok=True)
         elif op == 'clipboard':
             reply(text=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text())
+        elif op == 'studio':
+            # The native side of Studio (DREAM-297): which screen shows, whether WebKit says the page answers.
+            reply(stack=window.studio_stack.get_visible_child_name(), responsive=view.get_is_web_process_responsive(),
+                  welcome=window.welcome_description.get_text(), trusted=window._trusted_studio_document())
+        elif op == 'reconnect':
+            window._connect_studio(force=True)   # what the welcome screen's Reconnect button does
+            reply(ok=True)
         elif op == 'quit':
             reply(ok=True)
             window.destroy()                 # its own handler removes the private folder and ends the main loop
@@ -280,7 +287,10 @@ async def desktop(monkeypatch):
         if X11:
             env.update(GDK_BACKEND='x11', DISPLAY=X11)
         else:
-            display = subprocess.Popen(['broadwayd', '--unixsocket', str(Path(runtime) / 'http.socket'), ':5'],
+            # A helper display must not outlive the run that started it: a stopped or killed test run used to leave
+            # one behind every time (56 were found on 2026-11-19). setpriv has the kernel end it with its parent.
+            bound = [shutil.which('setpriv'), '--pdeathsig', 'TERM'] if shutil.which('setpriv') else []
+            display = subprocess.Popen(bound + ['broadwayd', '--unixsocket', str(Path(runtime) / 'http.socket'), ':5'],
                                        env=env, stdout=log, stderr=log)
             for _ in range(100):                       # its client socket is an abstract one: the log line says it listens
                 if b'Listening on' in Path(log.name).read_bytes():
@@ -297,6 +307,9 @@ async def desktop(monkeypatch):
         await wk.call('connect', base=base, token=token, session_id='chat-test')
         await wk.call('focus')
         await wk.wait("document.getElementById('stat')?.textContent === 'Ready' && document.documentElement.classList.contains('dream-native')")
+        # Dream opens on Home; these are the chat's tests
+        await wk.js("(document.getElementById('dream-nav-chat').click(), true)")
+        await wk.wait("document.documentElement.dataset.dreamView === 'chat'")
         yield srv, wk, prompts, controls
     except BaseException:
         log.flush()
@@ -358,21 +371,22 @@ async def test_column_bubble_markdown_and_composer_in_webkit(desktop, tmp_path):
     await converse(srv, wk)
     g = await wk.js(GEOMETRY)
     col, pane, composer = g['col'], g['pane'], g['composer']
-    assert abs(col['w'] - 960) <= 1, col                                                       # the column's cap (768 until DREAM-240)
+    assert abs(col['w'] - 820) <= 1, col                                                       # the column's cap since the chat workbench (960 under DREAM-240)
     assert abs((col['x'] + col['w'] / 2) - (pane['x'] + pane['w'] / 2)) <= 1.5, (col, pane)    # centered in the pane
-    assert abs(composer['w'] - 960) <= 1 and abs(composer['x'] - col['x']) <= 1.5, (composer, col)   # the composer shares it
+    assert abs(composer['w'] - 820) <= 1 and abs(composer['x'] - col['x']) <= 1.5, (composer, col)   # the composer shares it
     assert not g['pageScrolls'] and not g['paneScrolls'], g                                    # no sideways scroll
     you = await wk.js("""(() => { const m = document.querySelector('#stream .msg.you'), b = m.querySelector('.body').getBoundingClientRect(),
         s = getComputedStyle(m.querySelector('.body')), w = m.querySelector('.who').getBoundingClientRect();
         return {right: b.right, left: b.x, w: b.width, radius: parseFloat(s.borderTopLeftRadius), bg: s.backgroundColor, who: [w.width, w.height]}; })()""")
-    # DREAM-240, the Nested view's look: the owner's message is plain text under its name, from the column's left edge.
-    assert abs(you['left'] - col['x']) <= 1 and you['right'] <= col['r'] + 0.5, (you, col)
+    # the owner's message is plain text under its name, 24 px inside the column on both sides (the workbench's inset;
+    # tests/test_chat_layout.py INSET)
+    assert abs(you['left'] - col['x'] - 24) <= 1 and you['right'] <= col['r'] - 24 + 0.5, (you, col)
     assert you['bg'] == 'rgba(0, 0, 0, 0)' and you['radius'] == 0 and you['who'][1] >= 12, you  # no bubble; the name is shown
     dream = await wk.js("""(() => { const m = document.querySelector('#stream .msg.dream'), s = getComputedStyle(m), b = m.querySelector('.body');
         return {x: b.getBoundingClientRect().x, bg: s.backgroundColor, border: s.borderTopWidth, shadow: s.boxShadow,
                 tags: ['h2', 'table', 'ol', 'ol ul', 'del', 'a', 'blockquote', 'hr', '.codeblock'].map(t => b.querySelectorAll(t).length),
                 list: getComputedStyle(b.querySelector('ol')).listStyleType, tableInside: b.querySelector('.md-table').getBoundingClientRect().right}; })()""")
-    assert abs(dream['x'] - col['x']) <= 1 and dream['bg'] == 'rgba(0, 0, 0, 0)' and dream['border'] == '0px' and dream['shadow'] == 'none', dream
+    assert abs(dream['x'] - col['x'] - 24) <= 1 and dream['bg'] == 'rgba(0, 0, 0, 0)' and dream['border'] == '0px' and dream['shadow'] == 'none', dream
     assert dream['tags'] == [1, 1, 1, 1, 1, 1, 1, 1, 1] and dream['list'] == 'decimal', dream  # the markdown renders
     assert dream['tableInside'] <= col['r'] + 0.5, (dream, col)
     code = await wk.js("""(() => { const c = document.querySelector('#stream .codeblock'), h = c.querySelector('.codehead').getBoundingClientRect(),
@@ -387,11 +401,26 @@ async def test_column_bubble_markdown_and_composer_in_webkit(desktop, tmp_path):
         return {w: r.width, h: r.height, radius: s.borderTopLeftRadius, bg: s.backgroundColor, font: s.fontSize, text: b.textContent, hidden: b.hidden,
                 icon: [i.width, i.height, i.maskImage || i.webkitMaskImage], attach: [ar.width, ar.height, ar.x > box.x, ar.right < box.right],
                 attachIcon: getComputedStyle(a, '::before').maskImage || getComputedStyle(a, '::before').webkitMaskImage,
+                arrow: getComputedStyle(b, '::after').content, label: b.getAttribute('aria-label'),
+                arrowInk: (a => ({display: a.display, visibility: a.visibility, opacity: a.opacity, color: a.color, size: a.fontSize}))(getComputedStyle(b, '::after')),
                 right: box.right - r.right, stopHidden: document.getElementById('stop').hidden}; })()""")
-    assert (send['h'], send['radius'], send['text']) == (32, '2px', 'Send') and send['w'] >= 52 and not send['hidden'], send   # Send says Send (DREAM-240)
-    assert send['bg'] not in ('rgba(0, 0, 0, 0)', 'transparent') and send['font'] == '14px', send
+    # the workbench's Send: a 38 px square with 8 px corners and an arrow; its word stays as its name
+    assert (send['w'], send['h'], send['radius'], send['text']) == (38, 38, '8px', 'Send') and not send['hidden'], send
+    assert send['bg'] not in ('rgba(0, 0, 0, 0)', 'transparent') and send['font'] == '0px', send
+    assert send['arrow'] not in ('none', 'normal', '""') and send['label'] == 'Send', send
+    # DREAM-680: and the arrow is really drawn: displayed, opaque, a readable size, in contrast with the button
+    ink = send['arrowInk']
+    assert ink['display'] != 'none' and ink['visibility'] == 'visible' and float(ink['opacity']) >= 0.9, ink
+    assert float(ink['size'].replace('px', '')) >= 12, ink
+    rgb = lambda text: [float(v) for v in __import__('re').findall(r'[\d.]+', text)]
+    lum = lambda c: sum(w * ((v / 255) / 12.92 if v / 255 <= .03928 else ((v / 255 + .055) / 1.055) ** 2.4)
+                        for w, v in zip((.2126, .7152, .0722), c[:3]))
+    arrow_colour, fill = rgb(ink['color']), rgb(send['bg'])
+    assert len(arrow_colour) == 3 or arrow_colour[3] >= 0.9, ink
+    hi, lo = sorted((lum(arrow_colour), lum(fill)), reverse=True)
+    assert (hi + .05) / (lo + .05) >= 3, (ink, send['bg'])
     assert send['attach'][:2] == [32, 32] and send['attach'][2] and send['attach'][3] and 'svg' in send['attachIcon'], send   # "+" keeps its mask
-    assert 0 <= send['right'] <= 12 and send['stopHidden'], send
+    assert 0 <= send['right'] <= 16 and send['stopHidden'], send
     await wk.shot('markdown.png', tmp_path)
     await wk.js("(() => { document.getElementById('main').scrollTop = 0; return true; })()")
     await wk.shot('markdown-top.png', tmp_path)
@@ -449,9 +478,11 @@ async def test_stop_is_the_round_button_while_a_turn_runs(desktop, tmp_path):
                 progress: document.getElementById('chat-progress').hidden, cursor: document.querySelectorAll('#stream .cursor').length}; })()""")
     # DREAM-237: at the desktop's width Stop says Stop beside its square (the round icon was missed); DREAM-240: the
     # Nested view's 32 px button with the box's inner corner.
-    assert busy['stop']['w'] >= 66 and (busy['stop']['h'], busy['stop']['radius'], busy['stop']['text']) == (32, '2px', 'Stop'), busy
+    # the chat workbench gave the three their 8 px corners (2 px was the Nested view's)
+    assert busy['stop']['w'] >= 66 and (busy['stop']['h'], busy['stop']['radius'], busy['stop']['text']) == (32, '8px', 'Stop'), busy
     assert busy['send']['text'] == 'Queue' and busy['send']['shown'] and busy['steer']['shown'], busy       # Queue and Steer stay
-    assert busy['send']['x'] < busy['steer']['x'] < busy['stop']['x'] and not busy['progress'] and busy['cursor'] == 1, busy
+    # the workbench's order, left to right: Stop, Steer, Queue
+    assert busy['stop']['x'] < busy['steer']['x'] < busy['send']['x'] and not busy['progress'] and busy['cursor'] == 1, busy
     g = await wk.js(GEOMETRY)
     assert not g['pageScrolls'] and not g['paneScrolls'], g
     await wk.shot('streaming.png', tmp_path)
@@ -481,11 +512,15 @@ async def test_selects_are_drawn_flat_like_the_other_controls(desktop, tmp_path)
     assert 'svg' in preset['image'] and 'svg' in detail['image'], info                        # each keeps a chevron
     # What was painted: inside each select, left of its text, and beside it.
     points = [[preset['x'] + 2, preset['y'] + preset['h'] / 2], [row['x'] + 3, row['y'] + 2],
-              [detail['x'] + 3, detail['y'] + detail['h'] / 2]]
+              [detail['x'] + 3, detail['y'] + detail['h'] / 2], [detail['x'] - 6, detail['y'] + detail['h'] / 2]]
     painted = (await wk.call('snapshot', pixels=points))['pixels']
     near = lambda a, b: all(abs(x - y) <= 6 for x, y in zip(a, b))
     assert near(painted[0], painted[1]), painted                                              # Preset: the row's own surface, no grey fill
-    assert near(painted[2], [28, 26, 33]), painted                                            # Feed detail: the Nested palette's raised surface (DREAM-240)
+    # Feed detail: painted as the stylesheet says (its own background, or the surface beside it when that is
+    # clear), never the toolkit's grey button
+    own = [float(v) for v in __import__('re').findall(r'[\d.]+', detail['bg'])]
+    expected = [round(v) for v in own[:3]] if len(own) == 3 or (len(own) > 3 and own[3] >= 0.99) else painted[3]
+    assert near(painted[2], expected), (painted, detail['bg'])
     await wk.shot('selects.png', tmp_path)
 
 

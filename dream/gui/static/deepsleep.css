@@ -1,44 +1,45 @@
-#dream-deepsleep{--bg0:#0e0d0b;--bg:#191612;--panel:#211e19;--line:#494034;--fg:#f2ede3;--dim:#b9ae9c;color-scheme:dark;position:fixed;inset:0 0 0 190px;z-index:40;display:flex;flex-direction:column;background:var(--bg0,#0e0d0b);color:var(--fg,#f2ede3);font:13px/1.4 system-ui,sans-serif;min-width:0}
+#dream-deepsleep{--bg0:#000000;--bg:#000000;--panel:#050505;--line:#303030;--fg:#f2f2f2;--dim:#b8b8b8;color-scheme:dark;position:fixed;inset:0 0 0 190px;z-index:40;display:flex;flex-direction:column;background:var(--bg0,#000000);color:var(--fg,#f2f2f2);font:13px/1.4 system-ui,sans-serif;min-width:0}
 #dream-deepsleep[hidden],#dream-deepsleep [hidden]{display:none!important}
 .dream-native #dream-deepsleep{left:0}
-#dream-deepsleep button,#dream-deepsleep select,#dream-deepsleep textarea{font:inherit;color:inherit;background:var(--panel,#211e19);border:1px solid var(--line,#494034);border-radius:8px;padding:7px 10px;min-width:0}
-#dream-deepsleep button{cursor:pointer;white-space:nowrap}#dream-deepsleep button:disabled{opacity:.5;cursor:default}#dream-deepsleep button:focus-visible,#dream-deepsleep select:focus-visible,#dream-deepsleep textarea:focus-visible{outline:2px solid #f6a06a;outline-offset:2px}
-#dream-deepsleep .ds-primary{background:#d97e47;color:#17120d;border-color:#f4a372;font-weight:650}
-#dream-deepsleep .ds-toolbar{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:18px 24px;border-bottom:1px solid var(--line,#332d24);background:var(--bg,#191612);flex-wrap:wrap;flex-shrink:0}
-#dream-deepsleep .ds-eyebrow{font-size:10px;letter-spacing:.2em;color:#f6a06a}#dream-deepsleep h1{font-size:19px;font-weight:550;margin:3px 0 0;letter-spacing:-.02em}
+#dream-deepsleep button,#dream-deepsleep select,#dream-deepsleep textarea{font:inherit;color:inherit;background:var(--panel,#050505);border:1px solid var(--line,#303030);border-radius:8px;padding:7px 10px;min-width:0}
+#dream-deepsleep button{cursor:pointer;white-space:nowrap}#dream-deepsleep button:disabled{opacity:.5;cursor:default}#dream-deepsleep button:focus-visible,#dream-deepsleep select:focus-visible,#dream-deepsleep textarea:focus-visible{outline:2px solid #f0609e;outline-offset:2px}
+#dream-deepsleep .ds-primary{background:var(--palette-field,#131313);color:#f0609e;border-color:#f0609e;font-weight:650}
+#dream-deepsleep .ds-toolbar{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:18px 24px;border-bottom:1px solid var(--line,#303030);background:var(--bg,#000000);flex-wrap:wrap;flex-shrink:0}
+#dream-deepsleep .ds-eyebrow{font-size:10px;letter-spacing:.2em;color:#f0609e}#dream-deepsleep h1{font-size:19px;font-weight:550;margin:3px 0 0;letter-spacing:-.02em}
 #dream-deepsleep .ds-controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center}#dream-deepsleep .ds-controls select{max-width:210px}
-#dream-deepsleep .ds-feedback{margin:0;padding:9px 24px;color:var(--dim,#b9ae9c);background:var(--bg,#191612);min-height:18px;flex-shrink:0}#dream-deepsleep .ds-feedback[data-error=true]{color:#ff9d9d}
-#dream-deepsleep .ds-viewport{flex:1;min-height:120px;min-width:0;overflow:auto;position:relative;overscroll-behavior:contain;background-image:radial-gradient(#7c663d33 .8px,transparent .8px);background-size:24px 24px}
+#dream-deepsleep .ds-feedback{margin:0;padding:9px 24px;color:var(--dim,#b8b8b8);background:var(--bg,#000000);min-height:18px;flex-shrink:0}#dream-deepsleep .ds-feedback[data-error=true]{color:#ff9d9d}
+#dream-deepsleep .ds-factory-error{margin:0;padding:8px 24px;color:#ff9d9d;background:var(--bg,#000000);flex-shrink:0}
+#dream-deepsleep .ds-viewport{flex:1;min-height:120px;min-width:0;overflow:auto;position:relative;overscroll-behavior:contain;background:var(--bg0,#000000) var(--dream-fibers,url("dream-fibers.png")) center / 100% 100% no-repeat}
 #dream-deepsleep .ds-board{position:relative;min-width:100%;min-height:100%}
-#dream-deepsleep .ds-empty{position:absolute;top:15%;left:50%;transform:translateX(-50%);max-width:480px;width:calc(100% - 48px);text-align:center;color:var(--dim,#b9ae9c)}#dream-deepsleep .ds-empty h2{font-size:26px;color:var(--fg,#f2ede3);font-weight:500}#dream-deepsleep .ds-empty-mark{font-size:44px;color:#f6a06a}
-#dream-deepsleep .ds-wires{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}#dream-deepsleep .ds-wire{fill:none;stroke:#d5ab67;stroke-width:2;opacity:.85}#ds-arrow path{fill:#d5ab67}
-#dream-deepsleep .ds-node{position:absolute;display:flex;flex-direction:column;box-sizing:border-box;min-width:340px;min-height:320px;border:1px solid #65543c;border-radius:12px;background:#171510;box-shadow:0 14px 30px #0005;overflow:hidden}
-#dream-deepsleep .ds-node[data-linking=true]{border-color:#f6a06a;box-shadow:0 0 0 2px #f6a06a55}
-#dream-deepsleep .ds-node-head{display:flex;align-items:center;gap:8px;padding:9px 10px;background:linear-gradient(100deg,#30271c,#241f17);flex-shrink:0}
+#dream-deepsleep .ds-empty{position:absolute;top:15%;left:50%;transform:translateX(-50%);max-width:480px;width:calc(100% - 48px);text-align:center;color:var(--dim,#b8b8b8)}#dream-deepsleep .ds-empty h2{font-size:26px;color:var(--fg,#f2f2f2);font-weight:500}#dream-deepsleep .ds-empty-mark{font-size:44px;color:#f0609e}
+#dream-deepsleep .ds-wires{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}#dream-deepsleep .ds-wire{fill:none;stroke:#f0609e;stroke-width:2;opacity:.85}#ds-arrow path{fill:#f0609e}
+#dream-deepsleep .ds-node{position:absolute;display:flex;flex-direction:column;box-sizing:border-box;min-width:340px;min-height:320px;border:1px solid #505050;border-radius:12px;background:#050505;box-shadow:0 14px 30px #0005;overflow:hidden}
+#dream-deepsleep .ds-node[data-linking=true]{border-color:#f0609e;box-shadow:0 0 0 2px #f0609e55}
+#dream-deepsleep .ds-node-head{display:flex;align-items:center;gap:8px;padding:9px 10px;background:linear-gradient(100deg,#101010,#101010);flex-shrink:0}
 #dream-deepsleep .ds-node-head h2{font-size:13px;margin:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#dream-deepsleep .ds-node-head button{padding:4px 7px;font-size:11px}
-#dream-deepsleep .ds-move{touch-action:none;cursor:grab!important;font-size:19px!important;background:transparent!important;border:0!important}#dream-deepsleep .ds-state{font-size:10px;color:#c9b99e;max-width:90px;overflow:hidden;text-overflow:ellipsis}
-#dream-deepsleep .ds-ports{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:5px 10px;background:#1d1913;flex-shrink:0}#dream-deepsleep .ds-ports button{padding:2px 6px;font-size:11px;color:#dec18f;background:transparent;border-color:transparent}#dream-deepsleep .ds-model{font-size:10px;color:var(--dim,#b9ae9c);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#dream-deepsleep .ds-terminal{flex:1;min-height:70px;min-width:0;padding:8px;background:#11100e;overflow:hidden}#dream-deepsleep .ds-terminal .xterm{height:100%}
-#dream-deepsleep .ds-terminal-status{display:flex;justify-content:space-between;align-items:center;padding:3px 12px;font-size:10px;color:#b6a88f;background:#11100e;flex-shrink:0}#dream-deepsleep .ds-terminal-status button{font-size:10px;padding:2px 5px;background:transparent}
-#dream-deepsleep .ds-agents{display:flex;flex-wrap:wrap;gap:5px;list-style:none;padding:3px 12px;margin:0;max-height:55px;overflow:auto;font-size:10px;color:#d6c8ae}#dream-deepsleep .ds-agents li{padding:3px 7px;background:#332819;border-radius:12px}
-#dream-deepsleep .ds-node-note{font-size:11px;color:#e7b18e;padding:2px 24px 7px 12px;margin:0;max-height:50px;overflow:auto;flex-shrink:0}
-#dream-deepsleep .ds-resize{position:absolute;right:1px;bottom:1px;padding:1px 4px!important;border:0!important;background:transparent!important;color:#c7a570!important;cursor:nwse-resize!important;touch-action:none}
-#dream-deepsleep .ds-activity{position:absolute;right:16px;top:130px;width:min(360px,calc(100% - 32px));max-height:calc(100% - 155px);overflow:auto;z-index:1000;padding:18px;box-sizing:border-box;border:1px solid #6d5737;border-radius:12px;background:#1c1812;box-shadow:0 16px 60px #0008}#dream-deepsleep .ds-activity h2{font-size:14px;margin:0 0 9px}#dream-deepsleep .ds-activity p{font-size:12px;color:#c4b79f;overflow-wrap:anywhere}#dream-deepsleep .ds-link-row{display:flex;align-items:center;gap:9px;justify-content:space-between;padding:9px 0;border-bottom:1px solid #493b28;font-size:12px}#dream-deepsleep .ds-link-row button{font-size:11px;padding:4px 7px}#dream-deepsleep .ds-receipts{max-height:180px;overflow:auto}#dream-deepsleep .ds-forward-label{display:flex;gap:8px;font-size:11px;color:#d1c2a5;margin:12px 0}
-#dream-deepsleep .ds-group{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;padding:14px 24px;background:#251e15;border-bottom:1px solid #594830;flex-shrink:0}#dream-deepsleep .ds-group label{display:flex;flex-direction:column;gap:5px;font-size:11px;color:#cbbb9d}#dream-deepsleep .ds-group select{max-width:220px}#dream-deepsleep .ds-group textarea{flex:1;min-width:200px;min-height:60px;max-height:130px}
+#dream-deepsleep .ds-move{touch-action:none;cursor:grab!important;font-size:19px!important;background:transparent!important;border:0!important}#dream-deepsleep .ds-state{font-size:10px;color:#b8b8b8;max-width:90px;overflow:hidden;text-overflow:ellipsis}
+#dream-deepsleep .ds-ports{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:5px 10px;background:#050505;flex-shrink:0}#dream-deepsleep .ds-ports button{padding:2px 6px;font-size:11px;color:#b8b8b8;background:transparent;border-color:transparent}#dream-deepsleep .ds-model{font-size:10px;color:var(--dim,#b8b8b8);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#dream-deepsleep .ds-terminal{flex:1;min-height:70px;min-width:0;padding:8px;background:#000000;overflow:hidden}#dream-deepsleep .ds-terminal .xterm{height:100%}
+#dream-deepsleep .ds-terminal-status{display:flex;justify-content:space-between;align-items:center;padding:3px 12px;font-size:10px;color:#b8b8b8;background:#000000;flex-shrink:0}#dream-deepsleep .ds-terminal-status button{font-size:10px;padding:2px 5px;background:transparent}
+#dream-deepsleep .ds-agents{display:flex;flex-wrap:wrap;gap:5px;list-style:none;padding:3px 12px;margin:0;max-height:55px;overflow:auto;font-size:10px;color:#b8b8b8}#dream-deepsleep .ds-agents li{padding:3px 7px;background:#101010;border-radius:12px}
+#dream-deepsleep .ds-node-note{font-size:11px;color:#b8b8b8;padding:2px 24px 7px 12px;margin:0;max-height:50px;overflow:auto;flex-shrink:0}
+#dream-deepsleep .ds-resize{position:absolute;right:1px;bottom:1px;padding:1px 4px!important;border:0!important;background:transparent!important;color:#b8b8b8!important;cursor:nwse-resize!important;touch-action:none}
+#dream-deepsleep .ds-activity{position:absolute;right:16px;top:130px;width:min(360px,calc(100% - 32px));max-height:calc(100% - 155px);overflow:auto;z-index:1000;padding:18px;box-sizing:border-box;border:1px solid #505050;border-radius:12px;background:#050505;box-shadow:0 16px 60px #0008}#dream-deepsleep .ds-activity h2{font-size:14px;margin:0 0 9px}#dream-deepsleep .ds-activity p{font-size:12px;color:#b8b8b8;overflow-wrap:anywhere}#dream-deepsleep .ds-link-row{display:flex;align-items:center;gap:9px;justify-content:space-between;padding:9px 0;border-bottom:1px solid #303030;font-size:12px}#dream-deepsleep .ds-link-row button{font-size:11px;padding:4px 7px}#dream-deepsleep .ds-receipts{max-height:180px;overflow:auto}#dream-deepsleep .ds-forward-label{display:flex;gap:8px;font-size:11px;color:#b8b8b8;margin:12px 0}
+#dream-deepsleep .ds-group{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;padding:14px 24px;background:#050505;border-bottom:1px solid #303030;flex-shrink:0}#dream-deepsleep .ds-group label{display:flex;flex-direction:column;gap:5px;font-size:11px;color:#b8b8b8}#dream-deepsleep .ds-group select{max-width:220px}#dream-deepsleep .ds-group textarea{flex:1;min-width:200px;min-height:60px;max-height:130px}
 @media(max-width:1199px){#dream-deepsleep{left:62px}.dream-native #dream-deepsleep{left:0}}
 @media(max-width:700px){#dream-deepsleep{left:0;top:42px}.dream-native #dream-deepsleep{top:0}#dream-deepsleep .ds-toolbar{padding:12px;gap:10px}#dream-deepsleep h1{font-size:17px}#dream-deepsleep .ds-controls{gap:6px}#dream-deepsleep .ds-controls select{max-width:160px}#dream-deepsleep .ds-feedback{padding:8px 12px;font-size:12px}#dream-deepsleep .ds-group{padding:12px}#dream-deepsleep .ds-activity{top:200px;max-height:calc(100% - 220px)}}
 #dream-deepsleep .ds-receipts pre { white-space:pre-wrap;overflow-wrap:anywhere;max-height:200px;overflow:auto;font-size:11px; }
 
 /* Per-terminal tools stay distinct from the provider's live terminal status. */
-#dream-deepsleep .ds-footer-tools{position:relative;flex-shrink:0;padding:7px 12px 0;background:#191610;border-top:1px solid #382e20;min-width:0}
-#dream-deepsleep .ds-repo{font-size:11px;color:#e0d2b9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:5px}
-#dream-deepsleep .ds-launch-info{display:block;font-size:10px;color:#b6a68a;margin:0 0 6px;overflow-wrap:anywhere}
+#dream-deepsleep .ds-footer-tools{position:relative;flex-shrink:0;padding:7px 12px 0;background:#050505;border-top:1px solid #303030;min-width:0}
+#dream-deepsleep .ds-repo{font-size:11px;color:#b8b8b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:5px}
+#dream-deepsleep .ds-launch-info{display:block;font-size:10px;color:#a6a6a6;margin:0 0 6px;overflow-wrap:anywhere}
 #dream-deepsleep .ds-footer-actions{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
-#dream-deepsleep .ds-footer-actions button{font-size:10px;padding:4px 7px;min-height:27px;background:#292015;border-color:#4d3b26;border-radius:6px}
-#dream-deepsleep .ds-footer-actions button[aria-pressed=true]{color:#ffd7bd;border-color:#ef9e6e;background:#493023}
-#dream-deepsleep .ds-file-explorer{position:absolute;bottom:100%;left:12px;right:12px;max-height:240px;display:flex;flex-direction:column;background:#251e15;border:1px solid #75603f;border-radius:10px;box-shadow:0 8px 30px #0008;z-index:3;padding:8px;overflow:hidden}
+#dream-deepsleep .ds-footer-actions button{font-size:10px;padding:4px 7px;min-height:27px;background:#101010;border-color:#303030;border-radius:6px}
+#dream-deepsleep .ds-footer-actions button[aria-pressed=true]{color:#b8b8b8;border-color:#f0609e;background:#131313}
+#dream-deepsleep .ds-file-explorer{position:absolute;bottom:100%;left:12px;right:12px;max-height:240px;display:flex;flex-direction:column;background:#050505;border:1px solid #505050;border-radius:10px;box-shadow:0 8px 30px #0008;z-index:3;padding:8px;overflow:hidden}
 #dream-deepsleep .ds-file-head{display:flex;gap:8px;align-items:center;margin-bottom:5px}
-#dream-deepsleep .ds-file-path{flex:1;min-width:0;font-size:11px;overflow-wrap:anywhere;color:#e0d2b9}
+#dream-deepsleep .ds-file-path{flex:1;min-width:0;font-size:11px;overflow-wrap:anywhere;color:#b8b8b8}
 #dream-deepsleep .ds-file-head button{font-size:12px;padding:2px 7px}
 #dream-deepsleep .ds-file-list{display:flex;flex-direction:column;gap:4px;overflow:auto;min-height:0}
 #dream-deepsleep .ds-file-list button{text-align:left;font-size:11px;white-space:normal;overflow-wrap:anywhere;padding:6px 8px}
@@ -51,8 +52,8 @@
 #dream-deepsleep .ds-controls{gap:5px}
 #dream-deepsleep .ds-controls button,#dream-deepsleep .ds-controls select{padding:4px 7px;font-size:11px;border-radius:5px;max-width:165px}
 #dream-deepsleep .ds-feedback{padding:3px 10px;font-size:10px;min-height:14px}
-#dream-deepsleep .ds-node{border-color:#493c29;border-radius:5px;box-shadow:none;min-height:300px}
-#dream-deepsleep .ds-node-head{padding:3px 6px;gap:5px;background:#292218;min-height:24px}
+#dream-deepsleep .ds-node{border-color:#303030;border-radius:5px;box-shadow:none;min-height:300px}
+#dream-deepsleep .ds-node-head{padding:3px 6px;gap:5px;background:#101010;min-height:24px}
 #dream-deepsleep .ds-node-head h2{font-size:11px}
 #dream-deepsleep .ds-node-head button{font-size:10px;padding:2px 5px;border-radius:4px}
 #dream-deepsleep .ds-node-head .ds-move{font-size:14px!important;padding:1px 3px!important}
@@ -75,14 +76,14 @@
 
 /* Workflow panes lead with the conversation and keep optional tools closed. */
 #dream-deepsleep .ds-terminal{position:relative}
-#dream-deepsleep .ds-terminal .ds-latest{position:absolute;right:22px;bottom:10px;z-index:5;padding:5px 10px;font-size:12px;border-radius:16px;background:#352919;box-shadow:0 2px 8px #0005}
+#dream-deepsleep .ds-terminal .ds-latest{position:absolute;right:22px;bottom:10px;z-index:5;padding:5px 10px;font-size:12px;border-radius:16px;background:#101010;box-shadow:0 2px 8px #0005}
 #dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-tools{padding:0 10px 6px;border-top:0}
 #dream-deepsleep .ds-node:not(.ds-native-pane) .ds-repo-bar{gap:10px;min-height:28px}
 #dream-deepsleep .ds-node:not(.ds-native-pane) .ds-repo{font-size:12px;min-width:65px}
-#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-effort{font-size:12px;padding:3px 0;background:transparent;border-color:transparent;color:#f2c96d;margin-left:auto}
+#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-effort{font-size:12px;padding:3px 0;background:transparent;border-color:transparent;color:#f0609e;margin-left:auto}
 #dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions{gap:4px}
 #dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button{font-size:12px;padding:3px 6px;min-height:27px;background:transparent;border-color:transparent}
-#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button:hover{background:#332819;border-color:#685031}
+#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button:hover{background:#101010;border-color:#505050}
 #dream-deepsleep .ds-node:not(.ds-native-pane) .ds-tools-drawer{padding-top:6px;max-height:180px;overflow:auto}
 #dream-deepsleep .ds-node:not(.ds-native-pane) .ds-launch-info{font-size:12px}
 #dream-deepsleep .ds-node:not(.ds-native-pane) .ds-node-note{font-size:12px;padding:2px 22px 5px 10px;max-height:50px}
@@ -93,77 +94,77 @@
   #dream-deepsleep .ds-node:not(.ds-native-pane) .ds-permissions-info{padding-bottom:0}
 }
 
-#dream-deepsleep .ds-terminal .xterm-viewport{background-color:#11100e}
+#dream-deepsleep .ds-terminal .xterm-viewport{background-color:#000000}
 
 /* Warm accents identify controls without tinting the conversation itself. */
-#dream-deepsleep .ds-node-head h2{color:#ffd29b}
-#dream-deepsleep .ds-ports button{color:#f2c96d}
-#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button{color:#f5e8d3}
-#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button[data-command=model],#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button[data-command=changes]{color:#f2c96d}
-#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button[aria-expanded]{color:#ffb56b}
-#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button[aria-pressed]{color:#edc58b}
+#dream-deepsleep .ds-node-head h2{color:#b8b8b8}
+#dream-deepsleep .ds-ports button{color:#f0609e}
+#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button{color:#f2f2f2}
+#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button[data-command=model],#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button[data-command=changes]{color:#f0609e}
+#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button[aria-expanded]{color:#f0609e}
+#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-footer-actions button[aria-pressed]{color:#b8b8b8}
 #dream-deepsleep .ds-tools-repo{display:flex;align-items:center;gap:4px;max-width:100%;min-width:0}
 #dream-deepsleep .ds-tools-repo>button{flex-shrink:0}
-#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-repo-badge{display:flex;align-items:center;gap:5px;min-width:0;max-width:100%;box-sizing:border-box;margin:0;padding:3px 7px;border:1px solid #9c7741;border-radius:5px;color:#ffe0a0;background:#211b12}
-#dream-deepsleep .ds-repo-badge>svg{width:15px;height:15px;flex-shrink:0;fill:none;stroke:#f2c96d;stroke-width:1.5;stroke-linejoin:round}
+#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-repo-badge{display:flex;align-items:center;gap:5px;min-width:0;max-width:100%;box-sizing:border-box;margin:0;padding:3px 7px;border:1px solid #505050;border-radius:5px;color:#b8b8b8;background:#101010}
+#dream-deepsleep .ds-repo-badge>svg{width:15px;height:15px;flex-shrink:0;fill:none;stroke:#f0609e;stroke-width:1.5;stroke-linejoin:round}
 #dream-deepsleep .ds-repo-badge>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 
 /* Floating connection points: no reserved gutter or terminal reflow. */
 #dream-deepsleep .ds-node{padding-left:0}
 #dream-deepsleep .ds-companions{position:absolute;inset:0;pointer-events:none;z-index:250}
-#dream-deepsleep .ds-wires.ds-character-wires{z-index:240}
+#dream-deepsleep .ds-wires.ds-character-wires{z-index:240}/* DREAM-676: with character cords the cord layer is raised; a cord's + stays above it, or a crossing cord's hit area would take its click */#dream-deepsleep .ds-wires.ds-character-wires~.ds-wire-insert{z-index:241}
 #dream-deepsleep .ds-avatar-anchor{position:absolute;display:flex;align-items:center;gap:3px;pointer-events:none;--avatar-height:104px}
 #dream-deepsleep .ds-avatar-anchor[data-size=small]{--avatar-height:72px}
 #dream-deepsleep .ds-avatar-anchor[data-size=large]{--avatar-height:144px}
 #dream-deepsleep .ds-avatar-anchor[hidden]{display:none}
-#dream-deepsleep .ds-avatar-port{pointer-events:auto;padding:2px 3px;min-width:22px;height:22px;font-size:10px;line-height:1;border:1px solid #80603a;border-radius:6px;background:#241b11;color:#ffcf83}
-#dream-deepsleep .ds-avatar-port[aria-pressed=true]{background:#794619;border-color:#ffc675;color:#fff3dd}
-#dream-deepsleep .ds-avatar-port:focus-visible{outline:2px solid #ffc675;outline-offset:2px}
+#dream-deepsleep .ds-avatar-port{pointer-events:auto;padding:2px 3px;min-width:22px;height:22px;font-size:10px;line-height:1;border:1px solid #505050;border-radius:6px;background:#101010;color:#f0609e}
+#dream-deepsleep .ds-avatar-port[aria-pressed=true]{background:#131313;border-color:#f0609e;color:#f2f2f2}
+#dream-deepsleep .ds-avatar-port:focus-visible{outline:2px solid #f0609e;outline-offset:2px}
 #dream-deepsleep .ds-avatar-slot{position:relative;width:calc(var(--avatar-height)*.87);height:var(--avatar-height);display:flex;align-items:center;justify-content:center;padding:0;border:0;background:transparent;box-shadow:none;cursor:grab;touch-action:none;pointer-events:auto;border-radius:8px}
 #dream-deepsleep .ds-avatar-slot[hidden]{display:none}
 #dream-deepsleep .ds-avatar-slot img{width:100%;height:100%;object-fit:contain;pointer-events:none;user-select:none}
-#dream-deepsleep .ds-avatar-slot:focus-visible{outline:1px dashed #ffc675;outline-offset:2px}
+#dream-deepsleep .ds-avatar-slot:focus-visible{outline:1px dashed #f0609e;outline-offset:2px}
 #dream-deepsleep .ds-avatar-slot.ds-avatar-dragging{cursor:grabbing;filter:drop-shadow(0 2px 4px #0009)}
-#dream-deepsleep .ds-avatar-fallback{font:14px ui-monospace,monospace;color:#d7b16c;border:1px solid #685031;border-radius:6px;padding:4px}
+#dream-deepsleep .ds-avatar-fallback{font:14px ui-monospace,monospace;color:#b8b8b8;border:1px solid #505050;border-radius:6px;padding:4px}
 #dream-deepsleep[data-skin=characters] .ds-node{border-color:transparent;background:transparent;border-radius:2px}
-#dream-deepsleep[data-skin=characters] .ds-node-head{background:#191610;box-shadow:inset 0 1px #8b6b3b}
-#dream-deepsleep[data-skin=characters] .ds-terminal{box-shadow:inset 1px 0 #342a1b,inset -1px 0 #342a1b}
-#dream-deepsleep[data-skin=characters] .ds-ports{background:#171510}
-#dream-deepsleep #ds-character-toggle[aria-pressed=true]{color:#ffcf83;border-color:#a47c42;background:#302316}
-#dream-deepsleep .ds-character-choice{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;color:#e4c58a;margin-top:6px}
+#dream-deepsleep[data-skin=characters] .ds-node-head{background:#050505;box-shadow:inset 0 1px #505050}
+#dream-deepsleep[data-skin=characters] .ds-terminal{box-shadow:inset 1px 0 #303030,inset -1px 0 #303030}
+#dream-deepsleep[data-skin=characters] .ds-ports{background:#050505}
+#dream-deepsleep #ds-character-toggle[aria-pressed=true]{color:#f0609e;border-color:#505050;background:#131313}
+#dream-deepsleep .ds-character-choice{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;color:#b8b8b8;margin-top:6px}
 #dream-deepsleep .ds-character-choice select{font-size:12px;padding:3px 6px}
 
 /* Text layouts share one terminal and one read-only activity record. */
-#dream-deepsleep .ds-content{display:flex;flex:1;flex-direction:column;min-height:82px;min-width:0;overflow:hidden;background:#11100e}
+#dream-deepsleep .ds-content{display:flex;flex:1;flex-direction:column;min-height:82px;min-width:0;overflow:hidden;background:#000000}
 #dream-deepsleep .ds-content>.ds-terminal{min-height:70px}
-#dream-deepsleep .ds-event-panel{display:flex;flex-direction:column;min-height:0;min-width:0;flex:1;overflow:hidden;color:#f2ede3}
-#dream-deepsleep .ds-event-status{flex-shrink:0;margin:0;padding:5px 9px;color:#c7b99f;font-size:11px;line-height:1.35}
-#dream-deepsleep .ds-event-list{position:relative;flex:1;min-height:0;overflow:auto;overflow-anchor:none;padding:0 10px 6px;scrollbar-color:#6c5437 #11100e;font:13px/1.5 ui-monospace,SFMono-Regular,monospace}
-#dream-deepsleep .ds-event{border-bottom:1px solid #332a20;padding:5px 0;overflow-wrap:anywhere}
+#dream-deepsleep .ds-event-panel{display:flex;flex-direction:column;min-height:0;min-width:0;flex:1;overflow:hidden;color:#f2f2f2}
+#dream-deepsleep .ds-event-status{flex-shrink:0;margin:0;padding:5px 9px;color:#b8b8b8;font-size:11px;line-height:1.35}
+#dream-deepsleep .ds-event-list{position:relative;flex:1;min-height:0;overflow:auto;overflow-anchor:none;padding:0 10px 6px;scrollbar-color:#505050 #101010;font:13px/1.5 ui-monospace,SFMono-Regular,monospace}
+#dream-deepsleep .ds-event{border-bottom:1px solid #303030;padding:5px 0;overflow-wrap:anywhere}
 #dream-deepsleep .ds-event summary{cursor:pointer;line-height:1.5}
-#dream-deepsleep .ds-event-label{color:#e9aa62;margin-right:10px}
-#dream-deepsleep .ds-event[data-kind=user] .ds-event-label{color:#f2d38e}
+#dream-deepsleep .ds-event-label{color:#f0609e;margin-right:10px}
+#dream-deepsleep .ds-event[data-kind=user] .ds-event-label{color:#b8b8b8}
 #dream-deepsleep .ds-event[data-kind=error] .ds-event-label{color:#ff9b85}
-#dream-deepsleep .ds-event-preview{color:#bfb39f;font-size:12px}
+#dream-deepsleep .ds-event-preview{color:#b8b8b8;font-size:12px}
 #dream-deepsleep .ds-event[open] .ds-event-preview{display:none}
-#dream-deepsleep .ds-event pre{margin:6px 0 8px;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;color:#f2ede3}
+#dream-deepsleep .ds-event pre{margin:6px 0 8px;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;color:#f2f2f2}
 #dream-deepsleep .ds-event-panel[data-layout=conversation] .ds-event{padding:10px 0}
 #dream-deepsleep .ds-event-panel[data-layout=activity] .ds-event-label{display:inline-block;min-width:115px}
 #dream-deepsleep .ds-with-events>.ds-terminal{flex:0 0 94px;min-height:70px}
-#dream-deepsleep .ds-terminal-toggle{flex-shrink:0;text-align:left;border-radius:0;font-size:11px;padding:4px 9px;background:#231d15;border-color:#51412b;color:#efd09a}
+#dream-deepsleep .ds-terminal-toggle{flex-shrink:0;text-align:left;border-radius:0;font-size:11px;padding:4px 9px;background:#101010;border-color:#505050;color:#b8b8b8}
 #dream-deepsleep .ds-events-unavailable>.ds-event-panel{flex:0 0 auto;max-height:80px}
 #dream-deepsleep .ds-events-unavailable>.ds-terminal{flex:1}
-#dream-deepsleep .ds-event summary:focus-visible,#dream-deepsleep .ds-event-list:focus-visible{outline:1px solid #e9aa62;outline-offset:-1px}
+#dream-deepsleep .ds-event summary:focus-visible,#dream-deepsleep .ds-event-list:focus-visible{outline:1px solid #f0609e;outline-offset:-1px}
 
 #dream-deepsleep .ds-event-panel[data-stale=true] .ds-event-list{opacity:.65}
 
 #dream-deepsleep .ds-appearance-controls{display:flex;flex-wrap:wrap;align-items:center;gap:0 12px}
-#dream-deepsleep .ds-display-name{display:flex;flex:1;min-width:215px;align-items:center;flex-wrap:wrap;gap:6px 8px;margin-top:6px;font-size:12px;color:#e4c58a}
-#dream-deepsleep .ds-display-name input{box-sizing:border-box;flex:1;width:100px;min-width:100px;max-width:100%;padding:4px 6px;border:1px solid #65543c;border-radius:4px;background:#11100e;color:#f2ede3;font:13px system-ui,sans-serif}
+#dream-deepsleep .ds-display-name{display:flex;flex:1;min-width:215px;align-items:center;flex-wrap:wrap;gap:6px 8px;margin-top:6px;font-size:12px;color:#b8b8b8}
+#dream-deepsleep .ds-display-name input{box-sizing:border-box;flex:1;width:100px;min-width:100px;max-width:100%;padding:4px 6px;border:1px solid #505050;border-radius:4px;background:#000000;color:#f2f2f2;font:13px system-ui,sans-serif}
 #dream-deepsleep .ds-terminal-name-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;min-width:0}
 #dream-deepsleep .ds-terminal-name-row .ds-display-name{min-width:min(215px,100%)}
 #dream-deepsleep .ds-terminal-name-row button{padding:4px 7px;font-size:12px}
-#dream-deepsleep .ds-name-status{flex-basis:100%;font-size:11px;color:#e4c58a;overflow-wrap:anywhere}
+#dream-deepsleep .ds-name-status{flex-basis:100%;font-size:11px;color:#b8b8b8;overflow-wrap:anywhere}
 #dream-deepsleep .ds-name-status:empty{display:none}
 
 /* Header collapse is a local view state; expanded geometry and PTY survive. */
@@ -171,22 +172,22 @@
 #dream-deepsleep .ds-node.ds-collapsed>:not(.ds-node-head):not(.ds-avatar-slot){display:none!important}
 #dream-deepsleep .ds-node.ds-collapsed .ds-node-head{height:42px;min-height:0;box-sizing:border-box}
 #dream-deepsleep .ds-node.ds-collapsed .ds-login{display:none}
-#dream-deepsleep .ds-collapsed-output{font-size:10px;color:#ffc675;white-space:nowrap}
+#dream-deepsleep .ds-collapsed-output{font-size:10px;color:#f0609e;white-space:nowrap}
 
 /* DREAM-277: shared compact frame, with useful input space in every layout. */
-#dream-deepsleep .ds-node-head{min-height:24px;background:#181612;border-bottom:1px solid #342d24}
-#dream-deepsleep .ds-node-head h2{font-size:12px;color:#e9c99e}
+#dream-deepsleep .ds-node-head{min-height:24px;background:#050505;border-bottom:1px solid #303030}
+#dream-deepsleep .ds-node-head h2{font-size:12px;color:#b8b8b8}
 #dream-deepsleep .ds-node-head .ds-state{font-size:10px}
-#dream-deepsleep .ds-node .ds-footer-tools{padding:3px 7px 4px;border-top:1px solid #342d24;background:#181612}
+#dream-deepsleep .ds-node .ds-footer-tools{padding:3px 7px 4px;border-top:1px solid #303030;background:#050505}
 #dream-deepsleep .ds-node .ds-repo-bar{min-height:26px;gap:6px;flex-wrap:nowrap}
 #dream-deepsleep .ds-tools-repo{flex:1;overflow:hidden;gap:6px}
-#dream-deepsleep .ds-node .ds-repo-badge{font-size:11px;min-width:0;flex:1;border:0;background:transparent;padding:2px 0;color:#bdb4a5}
-#dream-deepsleep .ds-node .ds-repo-badge>svg{width:13px;height:13px;stroke:#bca078}
-#dream-deepsleep .ds-node .ds-effort{font-size:11px;flex-shrink:0;padding:3px 5px;background:transparent;border:0;color:#dec18d;margin:0}
-#dream-deepsleep .ds-node .ds-tools-drawer{padding:6px 0 2px;max-height:185px;overflow:auto;border-top:1px solid #342d24}
+#dream-deepsleep .ds-node .ds-repo-badge{font-size:11px;min-width:0;flex:1;border:0;background:transparent;padding:2px 0;color:#b8b8b8}
+#dream-deepsleep .ds-node .ds-repo-badge>svg{width:13px;height:13px;stroke:#b8b8b8}
+#dream-deepsleep .ds-node .ds-effort{font-size:11px;flex-shrink:0;padding:3px 5px;background:transparent;border:0;color:#b8b8b8;margin:0}
+#dream-deepsleep .ds-node .ds-tools-drawer{padding:6px 0 2px;max-height:185px;overflow:auto;border-top:1px solid #303030}
 #dream-deepsleep .ds-node .ds-footer-actions{gap:4px}
-#dream-deepsleep .ds-node .ds-footer-actions button{font-size:11px;padding:3px 6px;min-height:25px;background:transparent;border:1px solid #40362a;color:#e0d4bf}
-#dream-deepsleep .ds-node .ds-launch-info{font-size:10px;color:#a99e8b;margin:3px 0 5px}
+#dream-deepsleep .ds-node .ds-footer-actions button{font-size:11px;padding:3px 6px;min-height:25px;background:transparent;border:1px solid #303030;color:#f2f2f2}
+#dream-deepsleep .ds-node .ds-launch-info{font-size:10px;color:#a6a6a6;margin:3px 0 5px}
 #dream-deepsleep .ds-repo-bar .ds-terminal-status{max-width:30%;font-size:9px}
 #dream-deepsleep .ds-repo-bar .ds-terminal-status>span{display:none}
 #dream-deepsleep .ds-event-panel{flex:1 1 45%}
@@ -198,49 +199,50 @@
 #dream-deepsleep .ds-event-retry{font:inherit;padding:1px 6px;margin-left:8px;white-space:nowrap}
 #dream-deepsleep .ds-events-empty>.ds-terminal,#dream-deepsleep .ds-events-unavailable>.ds-terminal{flex:1;min-height:70px}
 #dream-deepsleep .ds-with-events.ds-events-unavailable>.ds-terminal{flex:1 1 55%;min-height:130px}
-#dream-deepsleep .ds-terminal-toggle{font-size:10px;padding:2px 8px;min-height:23px;background:#181612;border:0;border-top:1px solid #342d24;color:#bca98a}
+#dream-deepsleep .ds-terminal-toggle{font-size:10px;padding:2px 8px;min-height:23px;background:#050505;border:0;border-top:1px solid #303030;color:#a6a6a6}
 
 #dream-deepsleep .ds-node.ds-collapsed .ds-node-head{border-bottom:0}
-#dream-deepsleep[data-skin=characters] .ds-node{border:1px solid #493c29;background:#171510}
+#dream-deepsleep[data-skin=characters] .ds-node{border:1px solid #303030;background:#050505}
 #dream-deepsleep[data-skin=characters] .ds-node-head{box-shadow:none}
 #dream-deepsleep .ds-node .ds-node-note{font-size:11px;padding:3px 8px;max-height:42px}
 
-#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-repo-badge{border:0;background:transparent;flex:0 1 auto;font-size:11px;min-width:0;padding:2px 0;color:#bdb4a5}
+#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-repo-badge{border:0;background:transparent;flex:0 1 auto;font-size:11px;min-width:0;padding:2px 0;color:#b8b8b8}
 #dream-deepsleep .ds-node .ds-footer-tools{padding-bottom:2px}
 
 /* Optional label stays beside creation controls in the board or shell header. */
-#dream-deepsleep .ds-terminal-name,#dream-deepsleep-header .ds-terminal-name{box-sizing:border-box;width:178px;max-width:100%;min-width:100px;font:inherit;color:inherit;background:var(--panel,#211e19);border:1px solid var(--line,#494034);border-radius:8px;padding:7px 10px}
-#dream-deepsleep .ds-terminal-name:focus-visible,#dream-deepsleep-header .ds-terminal-name:focus-visible{outline:2px solid #f6a06a;outline-offset:2px}
+#dream-deepsleep .ds-terminal-name,#dream-deepsleep-header .ds-terminal-name{box-sizing:border-box;width:178px;max-width:100%;min-width:100px;font:inherit;color:inherit;background:var(--panel,#050505);border:1px solid var(--line,#303030);border-radius:8px;padding:7px 10px}
+#dream-deepsleep .ds-terminal-name:focus-visible,#dream-deepsleep-header .ds-terminal-name:focus-visible{outline:2px solid #f0609e;outline-offset:2px}
 
 /* One movable board channel, with explicit recipients and recorded delivery states. */
-#dream-deepsleep .ds-activity{display:flex;flex-direction:column;padding:0;overflow:hidden;max-width:calc(100% - 16px);border-radius:10px;background:#1c1812}
-#dream-deepsleep .ds-channel-head{display:flex;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid #55432c;flex-shrink:0}
+#dream-deepsleep .ds-activity{display:flex;flex-direction:column;padding:0;overflow:hidden;max-width:calc(100% - 16px);border-radius:10px;background:#050505}
+#dream-deepsleep .ds-channel-head{display:flex;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid #303030;flex-shrink:0}
 #dream-deepsleep .ds-channel-head h2{flex:1;margin:0;font-size:15px}
 #dream-deepsleep .ds-channel-head button{padding:5px 8px;font-size:12px}
 #dream-deepsleep .ds-channel-move{cursor:grab;touch-action:none}
-#dream-deepsleep .ds-channel-size{position:absolute;left:1px;bottom:1px;padding:1px 4px!important;border:0!important;background:transparent!important;color:#c7a570!important;cursor:nesw-resize!important;touch-action:none;z-index:2}
-#dream-deepsleep .ds-channel-size:hover,#dream-deepsleep .ds-channel-size:focus-visible{color:#f5c986!important}
+#dream-deepsleep .ds-channel-size{position:absolute;left:1px;bottom:1px;padding:1px 4px!important;border:0!important;background:transparent!important;color:#b8b8b8!important;cursor:nesw-resize!important;touch-action:none;z-index:2}
+#dream-deepsleep .ds-channel-size:hover,#dream-deepsleep .ds-channel-size:focus-visible{color:#f0609e!important}
 #dream-deepsleep .ds-channel-about,#dream-deepsleep .ds-channel-empty{padding:8px 12px;margin:0;font-size:11px;flex-shrink:0}
-#dream-deepsleep .ds-channel-history{flex:1;min-height:70px;overflow:auto;padding:8px 12px;overflow-anchor:none;scrollbar-color:#80613d #1c1812}
-#dream-deepsleep .ds-channel-message{max-width:92%;padding:9px 11px;margin:0 0 12px;border:1px solid #53432d;border-radius:10px;background:#262119;overflow-wrap:anywhere}
-#dream-deepsleep .ds-channel-message.ds-channel-request{margin-left:8%;background:#38291a;border-color:#80532e}
+#dream-deepsleep .ds-activity>.ds-session-repo-path{margin:0;padding:4px 12px;flex-shrink:0}
+#dream-deepsleep .ds-channel-history{flex:1;min-height:70px;overflow:auto;padding:8px 12px;overflow-anchor:none;scrollbar-color:#505050 #151515}
+#dream-deepsleep .ds-channel-message{max-width:92%;padding:9px 11px;margin:0 0 12px;border:1px solid #303030;border-radius:10px;background:#101010;overflow-wrap:anywhere}
+#dream-deepsleep .ds-channel-message.ds-channel-request{margin-left:8%;background:#131313;border-color:#505050}
 /* The project's open board and the direct link messages (2026-10-10): a pinned note, and a message on a cord. */
-#dream-deepsleep .ds-channel-message.ds-channel-board{background:#1f2420;border-color:#4f6a4f}
+#dream-deepsleep .ds-channel-message.ds-channel-board{background:#131313;border-color:#232323}
 #dream-deepsleep .ds-channel-message.ds-channel-board .ds-channel-author{color:#a8d8a0}
-#dream-deepsleep .ds-channel-message.ds-channel-direct{margin-left:4%;background:#23181a;border:1px dashed #b5523a}
+#dream-deepsleep .ds-channel-message.ds-channel-direct{margin-left:4%;background:#131313;border:1px dashed #b5523a}
 #dream-deepsleep .ds-channel-message.ds-channel-direct .ds-channel-author{color:#ff9a6a}
-#dream-deepsleep .ds-channel-message p{white-space:pre-wrap;font:14px/1.5 system-ui,sans-serif;color:#f2ede3;margin:6px 0}
-#dream-deepsleep .ds-channel-author{font-size:12px;font-weight:600;color:#f5c986}
-#dream-deepsleep .ds-channel-state{font-size:11px;color:#c5b898}
+#dream-deepsleep .ds-channel-message p{white-space:pre-wrap;font:14px/1.5 system-ui,sans-serif;color:#f2f2f2;margin:6px 0}
+#dream-deepsleep .ds-channel-author{font-size:12px;font-weight:600;color:#f0609e}
+#dream-deepsleep .ds-channel-state{font-size:11px;color:#b8b8b8}
 #dream-deepsleep .ds-channel-message[data-state=failed] .ds-channel-state,#dream-deepsleep .ds-channel-message[data-state=failed] p{color:#ffb5a2}
-#dream-deepsleep .ds-channel-connections{flex-shrink:0;padding:7px 12px;border-top:1px solid #493b28;max-height:28%;overflow:auto;font-size:12px}
+#dream-deepsleep .ds-channel-connections{flex-shrink:0;padding:7px 12px;border-top:1px solid #303030;max-height:28%;overflow:auto;font-size:12px}
 #dream-deepsleep .ds-channel-connections summary{cursor:pointer}
-#dream-deepsleep .ds-channel-composer{position:relative;display:flex;flex-wrap:wrap;gap:7px;flex-shrink:0;padding:10px 12px;border-top:1px solid #55432c}
+#dream-deepsleep .ds-channel-composer{position:relative;display:flex;flex-wrap:wrap;gap:7px;flex-shrink:0;padding:10px 12px;border-top:1px solid #303030}
 #dream-deepsleep .ds-channel-composer textarea{box-sizing:border-box;width:100%;resize:vertical;max-height:150px;min-height:62px;font-size:14px}
 #dream-deepsleep .ds-channel-status{flex:1;min-width:150px;margin:0;font-size:11px;align-self:center}
-#dream-deepsleep .ds-channel-suggestions{position:absolute;bottom:100%;left:12px;right:12px;max-height:220px;overflow:auto;display:flex;flex-direction:column;gap:4px;padding:7px;border:1px solid #80613d;border-radius:8px;background:#272016;box-shadow:0 6px 24px #0008}
+#dream-deepsleep .ds-channel-suggestions{position:absolute;bottom:100%;left:12px;right:12px;max-height:220px;overflow:auto;display:flex;flex-direction:column;gap:4px;padding:7px;border:1px solid #505050;border-radius:8px;background:#101010;box-shadow:0 6px 24px #0008}
 #dream-deepsleep .ds-channel-suggestions button{text-align:left;white-space:normal;font-size:12px;padding:7px}
-#dream-deepsleep .ds-session-id{font:9px ui-monospace,monospace;color:#bbab8f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100px;flex-shrink:1}
+#dream-deepsleep .ds-session-id{font:9px ui-monospace,monospace;color:#a6a6a6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100px;flex-shrink:1}
 
 #dream-deepsleep .ds-node.ds-native-pane .ds-footer-tools{padding-top:2px;padding-bottom:2px}
 
@@ -249,23 +251,23 @@
 #dream-deepsleep .ds-bar-side{display:flex;align-items:center;gap:inherit;flex:1 1 0}
 #dream-deepsleep .ds-bar-start{min-width:0}
 #dream-deepsleep .ds-bar-end{justify-content:flex-end}
-#dream-deepsleep .ds-port-pill{flex:none;min-width:72px;padding:3px 18px!important;border-radius:999px!important;font-size:11px!important;
-  font-weight:600;letter-spacing:.05em;color:#ffd7a8;background:#3a2716;border:1px solid #a8743d}
-#dream-deepsleep .ds-port-pill:hover:not(:disabled),#dream-deepsleep .ds-port-pill:focus-visible{color:#fff0d7;background:#4d321b;border-color:#e9aa62}
-#dream-deepsleep .ds-node[data-linking=true] .ds-port-pill{border-color:#ffb35c;box-shadow:0 0 0 2px #ff8a1c55}
+#dream-deepsleep .ds-port-pill{flex:none;min-width:72px!important;padding:3px 18px!important;border-radius:999px!important;font-size:11px!important;
+  font-weight:600;letter-spacing:.05em;color:#b8b8b8;background:#131313;border:1px solid #505050}
+#dream-deepsleep .ds-port-pill:hover:not(:disabled),#dream-deepsleep .ds-port-pill:focus-visible{color:#f2f2f2;background:#131313;border-color:#f0609e}
+#dream-deepsleep .ds-node[data-linking=true] .ds-port-pill{border-color:#f0609e;box-shadow:0 0 0 2px #ff8a1c55}
 /* A shown character carries this tile's In and Out (its own buttons; the cords attach there), so the pills step aside. */
 #dream-deepsleep .ds-node.ds-character-shown .ds-port-pill{display:none}
 /* The Chat tab's controls for a Dream terminal (2026-10-10): one row under the bottom bar, starting at the repo,
    drawn as the toolbar's own small rounded chips. */
-#dream-deepsleep .ds-chat-row{display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:0 0 3px;font-size:10.5px;line-height:16px;color:#c6bbaa;min-width:0}
+#dream-deepsleep .ds-chat-row{display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:0 0 3px;font-size:10.5px;line-height:16px;color:#b8b8b8;min-width:0}
 #dream-deepsleep .ds-chat-row .ds-chip{padding:0 9px!important;border-radius:999px!important;font-size:10.5px!important;line-height:16px;min-height:0;
-  background:transparent;border:1px solid #5a4630;color:#f0dcbc}
-#dream-deepsleep .ds-chat-row .ds-chip:hover:not(:disabled),#dream-deepsleep .ds-chat-row .ds-chip:focus-visible{border-color:#e9aa62;color:#fff0d7}
-#dream-deepsleep .ds-chat-row .ds-mode-chip[data-mode=auto]{border-color:#e9aa62;color:#ffd7a8;background:#3a2716}
+  background:transparent;border:1px solid #303030;color:#b8b8b8}
+#dream-deepsleep .ds-chat-row .ds-chip:hover:not(:disabled),#dream-deepsleep .ds-chat-row .ds-chip:focus-visible{border-color:#f0609e;color:#f2f2f2}
+#dream-deepsleep .ds-chat-row .ds-mode-chip[data-mode=auto]{border-color:#f0609e;color:#b8b8b8;background:#131313}
 #dream-deepsleep .ds-chat-row .ds-preset-pick{display:flex;align-items:center;gap:5px;margin:0}
 #dream-deepsleep .ds-chat-row select{font-size:10.5px;padding:0 4px;height:18px;max-width:130px;min-height:0}
-#dream-deepsleep .ds-chat-row .ds-preset-cost{color:#a89a86;white-space:nowrap}
-#dream-deepsleep .ds-chat-row .ds-read-chip.on{border-color:#e9aa62;color:#ffd7a8;background:#3a2716}
+#dream-deepsleep .ds-chat-row .ds-preset-cost{color:#a6a6a6;white-space:nowrap}
+#dream-deepsleep .ds-chat-row .ds-read-chip.on{border-color:#f0609e;color:#b8b8b8;background:#131313}
 #dream-deepsleep .ds-chat-row .ds-ctx-info{color:#f5cf70;white-space:nowrap}
 
 /* The tile's bottom area, polished (the owner, 2026-10-11; this block overrides the layered rules above).
@@ -273,26 +275,273 @@
    right. Row two: three groups -- this terminal's mode and context | Read x2 and Handoff | the skill preset and
    what it costs -- that wrap as whole groups on a narrow tile and never overlap. Every control is 24 px tall,
    11 px text, 6 px apart; groups are 14 px apart. */
-#dream-deepsleep .ds-node .ds-footer-tools{padding:6px 10px 7px;background:#16130f;border-top:1px solid #3a3025}
+#dream-deepsleep .ds-node .ds-footer-tools{padding:6px 10px 7px;background:#050505;border-top:1px solid #303030}
 #dream-deepsleep .ds-node .ds-footer-tools .ds-repo-bar{min-height:24px;gap:8px;flex-wrap:nowrap}
 #dream-deepsleep .ds-node .ds-footer-tools .ds-tools-repo{gap:8px}
 #dream-deepsleep .ds-node .ds-footer-tools :is(.ds-tools-repo>button,.ds-effort,.ds-chip){height:24px;min-height:24px;box-sizing:border-box;
   padding:0 10px!important;font:500 11px/22px system-ui,sans-serif!important;white-space:nowrap}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-tools-repo>button{border-radius:6px;background:#221c15;border:1px solid #4a3b29;color:#f0dcbc}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-tools-repo>button:hover,#dream-deepsleep .ds-node .ds-footer-tools .ds-tools-repo>button:focus-visible{border-color:#e9aa62}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-repo-badge{font-size:11px;color:#c2b39c;gap:5px;padding:0;border:0;background:transparent}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-effort{border-radius:6px;background:transparent;border:1px solid transparent;color:#e9c37f;margin:0}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-effort:hover,#dream-deepsleep .ds-node .ds-footer-tools .ds-effort:focus-visible{border-color:#4a3b29}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-session-id{font:10px ui-monospace,monospace;color:#8f8371;max-width:96px}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-chat-row{margin-top:6px;padding:0;gap:6px 14px;font:11px/24px system-ui,sans-serif;color:#a89a86}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-tools-repo>button{border-radius:6px;background:#101010;border:1px solid #303030;color:#b8b8b8}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-tools-repo>button:hover,#dream-deepsleep .ds-node .ds-footer-tools .ds-tools-repo>button:focus-visible{border-color:#f0609e}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-repo-badge{font-size:11px;color:#b8b8b8;gap:5px;padding:0;border:0;background:transparent}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-effort{border-radius:6px;background:transparent;border:1px solid transparent;color:#b8b8b8;margin:0}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-effort:hover,#dream-deepsleep .ds-node .ds-footer-tools .ds-effort:focus-visible{border-color:#303030}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-session-id{font:10px ui-monospace,monospace;color:#a6a6a6;max-width:96px}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-chat-row{margin-top:6px;padding:0;gap:6px 14px;font:11px/24px system-ui,sans-serif;color:#a6a6a6}
 #dream-deepsleep .ds-node .ds-footer-tools .ds-chip-group{display:flex;align-items:center;gap:6px;flex:0 1 auto;min-width:0}
 #dream-deepsleep .ds-node .ds-footer-tools .ds-chip-group:last-child{flex:1 1 140px}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-chip{border-radius:999px;background:transparent;border:1px solid #4a3b29;color:#e9dcc6}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-chip.on{border-color:#e9aa62;color:#ffd7a8;background:#3a2716}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-chip{border-radius:999px;background:transparent;border:1px solid #303030;color:#f2f2f2}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-chip.on{border-color:#f0609e;color:#b8b8b8;background:#131313}
 #dream-deepsleep .ds-node .ds-footer-tools .ds-mode-chip::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;
   background:currentColor;vertical-align:1px;opacity:.85}
 #dream-deepsleep .ds-node .ds-footer-tools .ds-ctx-info{font:10.5px ui-monospace,monospace;color:#d8b968;white-space:nowrap}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-preset-pick{display:flex;align-items:center;gap:6px;margin:0;color:#a89a86;min-width:0;flex-shrink:0}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-preset-pick{display:flex;align-items:center;gap:6px;margin:0;color:#a6a6a6;min-width:0;flex-shrink:0}
 #dream-deepsleep .ds-node .ds-footer-tools .ds-preset-pick select{height:24px;max-width:160px;min-width:90px;padding:0 6px;border-radius:6px;
-  font-size:11px;background:#221c15;border:1px solid #4a3b29;color:#f0dcbc;text-overflow:ellipsis}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-preset-cost{font-size:10.5px;color:#8f8371;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  font-size:11px;background:#101010;border:1px solid #303030;color:#b8b8b8;text-overflow:ellipsis}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-preset-cost{font-size:10.5px;color:#a6a6a6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+
+/* Factory camera: board geometry stays in world units, chrome stays at readable size. */
+#dream-deepsleep .ds-canvas{position:relative;flex:1;min-height:120px;min-width:0;overflow:hidden;display:flex;flex-direction:column}
+#dream-deepsleep .ds-viewport{touch-action:pan-x pan-y;cursor:grab}
+#dream-deepsleep .ds-viewport.ds-panning{cursor:grabbing;user-select:none;touch-action:none}
+#dream-deepsleep .ds-surface{position:relative;overflow:hidden;min-width:100%;min-height:100%}
+#dream-deepsleep .ds-board{position:absolute;left:0;top:0;min-width:0;min-height:0;transform-origin:0 0}
+#dream-deepsleep .ds-node{cursor:default}
+#dream-deepsleep .ds-node-head{cursor:grab;touch-action:none;user-select:none}
+#dream-deepsleep .ds-canvas-tools{position:absolute;left:12px;bottom:12px;z-index:900;display:flex;gap:4px;align-items:center;max-width:calc(100% - 24px);padding:5px;background:#050505;border:1px solid #505050;border-radius:8px;box-shadow:0 4px 16px #0008;flex-wrap:wrap}
+#dream-deepsleep .ds-canvas-tools button{min-width:32px;height:30px;padding:3px 8px;font-size:12px;border-radius:5px}
+#dream-deepsleep .ds-viewport:focus-visible{outline:2px solid #f0609e;outline-offset:-2px}
+
+/* Editable workflow steps use the same frame, controls and Rose accents as terminals. */
+#dream-deepsleep .ds-factory-node{position:absolute;box-sizing:border-box;display:flex;flex-direction:column;min-width:320px;min-height:380px;border:1px solid #505050;border-radius:6px;background:#050505;color:#f2f2f2;overflow:hidden;cursor:default}
+#dream-deepsleep .ds-factory-node .ds-node-head{flex-shrink:0;border-bottom:1px solid #505050}
+#dream-deepsleep .ds-step-body{display:flex;flex-direction:column;gap:9px;padding:12px;overflow:auto;min-height:0;flex:1}
+#dream-deepsleep :is(.ds-step-body,.ds-step-dialog) label{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:11px;color:#b8b8b8}
+#dream-deepsleep :is(.ds-step-body,.ds-step-dialog) :is(input,textarea,select){box-sizing:border-box;width:100%;min-width:0;background:#000000;color:#f2f2f2;border:1px solid #505050;border-radius:5px;padding:6px;font:12px/1.5 system-ui,sans-serif}
+#dream-deepsleep :is(.ds-step-body,.ds-step-dialog) textarea{resize:vertical;min-height:90px}
+#dream-deepsleep :is(.ds-step-body,.ds-step-dialog) input:focus-visible{outline:2px solid #f0609e;outline-offset:2px}
+#dream-deepsleep .ds-step-body button{font-size:11px;padding:5px 8px}
+#dream-deepsleep .ds-step-status{margin:0;color:#f0609e;font-size:11px;overflow-wrap:anywhere}
+#dream-deepsleep .ds-step-row{display:flex;align-items:center;gap:6px;min-width:0}
+#dream-deepsleep .ds-step-row>select,#dream-deepsleep .ds-step-row>span{flex:1;min-width:0;overflow-wrap:anywhere}
+#dream-deepsleep .ds-step-row>button{flex-shrink:0}
+#dream-deepsleep .ds-step-links{display:flex;flex-direction:column;gap:5px}
+#dream-deepsleep .ds-step-ports{display:flex;justify-content:space-between;padding:5px 24px;border-top:1px solid #303030;color:#f0609e;font-size:10px;flex-shrink:0}
+#dream-deepsleep .ds-step-ports span{padding:2px 8px;border-radius:20px;background:#131313;border:1px solid #505050}
+
+/* Factory control hierarchy: creation, board actions, then local terminal controls. */
+#dream-deepsleep .ds-controls,#dream-deepsleep-header .ds-controls{gap:12px;align-items:center}
+.ds-toolbar-create,.ds-toolbar-organize{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ds-toolbar-organize{padding-left:12px;border-left:1px solid #303030}
+#dream-deepsleep .ds-controls button,#dream-deepsleep-header .ds-controls button{min-height:32px;padding:5px 10px;font-size:12px}
+#dream-deepsleep .ds-canvas-tools{gap:5px;padding:5px;bottom:10px;left:10px;border-radius:7px}
+#dream-deepsleep .ds-canvas-tools button{min-width:30px;min-height:28px;font-size:12px}
+#dream-deepsleep .ds-canvas>.ds-canvas-tools{position:static;align-self:flex-end;flex-shrink:0;margin:6px 10px;box-shadow:none}
+#dream-deepsleep .ds-node-head{min-height:32px;padding:4px 8px;gap:8px}
+#dream-deepsleep .ds-node-head h2{font-size:12px;font-weight:600}
+#dream-deepsleep .ds-title-group{min-width:0;overflow:hidden}
+#dream-deepsleep .ds-title-repo{display:block;overflow:hidden;text-overflow:ellipsis;white-space:pre;font-size:10px;color:#b8b8b8;line-height:1.3}
+#dream-deepsleep .ds-native-pane.ds-compact .ds-node-head{min-height:24px;padding:2px 6px}
+#dream-deepsleep .ds-native-pane.ds-compact .ds-title-group{display:flex;align-items:center;gap:6px}
+#dream-deepsleep .ds-native-pane.ds-compact .ds-title-repo{flex:0 1 auto;max-width:90px}
+#dream-deepsleep .ds-native-pane.ds-compact .ds-title-group h2{flex:0 1 auto}
+#dream-deepsleep .ds-node-head .ds-state{font-size:11px;color:#b8b8b8}
+#dream-deepsleep .ds-node .ds-tools-drawer{position:static;max-height:220px;overflow:auto;overscroll-behavior:contain;padding:8px 0;border-top:1px solid #303030;scrollbar-color:#505050 #151515}
+#dream-deepsleep .ds-control-section{min-width:0;padding:8px 0;border-bottom:1px solid #303030}
+#dream-deepsleep .ds-control-section:last-child{border-bottom:0}
+#dream-deepsleep .ds-control-section h3{margin:0 0 7px;font-size:12px;font-weight:600;color:#f2f2f2}
+#dream-deepsleep .ds-control-section p{margin:5px 0;color:#b8b8b8;font-size:11px;line-height:1.5}
+#dream-deepsleep .ds-inline-controls{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+#dream-deepsleep .ds-control-section label{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:12px;color:#b8b8b8}
+#dream-deepsleep .ds-control-section :is(input:not([type=checkbox]),select){max-width:100%;box-sizing:border-box;background:#000000;color:#f2f2f2;border:1px solid #505050;border-radius:5px;padding:5px 7px;font:12px/1.4 system-ui,sans-serif;min-width:0}
+#dream-deepsleep .ds-node .ds-content{position:relative;box-sizing:border-box}
+#dream-deepsleep .ds-node .ds-content.ds-files-open:not(.ds-files-overlay){padding-left:var(--ds-files-width,280px)}
+#dream-deepsleep .ds-node .ds-file-explorer{position:absolute;inset:0 auto 0 0;box-sizing:border-box;width:var(--ds-files-width,280px);max-width:calc(100% - 24px);height:100%;max-height:none;margin:0;border:0;border-right:1px solid #505050;border-radius:0;box-shadow:none;padding:10px 14px 10px 10px;z-index:8}
+#dream-deepsleep .ds-node .ds-files-overlay .ds-file-explorer{box-shadow:8px 0 24px #0008}
+#dream-deepsleep .ds-file-head{justify-content:space-between;flex-shrink:0}
+#dream-deepsleep .ds-file-repo{margin:2px 0 8px;color:#b8b8b8;font-size:11px;overflow-wrap:anywhere;white-space:pre-wrap;max-height:54px;overflow:auto;flex-shrink:0}
+#dream-deepsleep .ds-file-actions{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;flex-shrink:0}
+#dream-deepsleep .ds-file-actions button{font-size:11px;padding:4px 7px}
+#dream-deepsleep .ds-file-list{flex:1;overscroll-behavior:contain}
+#dream-deepsleep .ds-file-path{flex:0 0 auto;margin-bottom:6px;max-height:40px;overflow:auto}
+#dream-deepsleep .ds-file-resize{position:absolute;top:0;right:0;bottom:0;width:8px;cursor:col-resize;touch-action:none}
+#dream-deepsleep .ds-file-resize:hover,#dream-deepsleep .ds-file-resize:focus-visible{background:#f0609e55;outline:1px solid #f0609e;outline-offset:-1px}
+#dream-deepsleep .ds-node .ds-footer-tools{padding:3px 8px 5px}
+#dream-deepsleep .ds-node .ds-repo-bar{min-height:30px;gap:6px;flex-wrap:wrap}
+#dream-deepsleep .ds-node .ds-repo-bar .ds-terminal-status{max-width:none}
+#dream-deepsleep .ds-node .ds-repo-bar .ds-terminal-status>span{display:inline}
+#dream-deepsleep .ds-node .ds-repo-bar .ds-terminal-status button{font-size:10px}
+#dream-deepsleep .ds-node .ds-repo-bar .ds-session-id{display:none}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-repo-bar{flex-wrap:wrap}
+#dream-deepsleep .ds-node .ds-repo-bar>.ds-bar-start{flex:1 0 160px}
+#dream-deepsleep .ds-node .ds-repo-bar>.ds-bar-end{flex:0 1 auto;min-width:0}
+/* DREAM-646: Out stays in the middle of the bottom bar: the two sides share the room either side of it equally. */
+#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-repo-bar>.ds-bar-start,#dream-deepsleep .ds-node:not(.ds-native-pane) .ds-repo-bar>.ds-bar-end{flex:1 0 160px}
+#dream-deepsleep .ds-node .ds-footer-tools .ds-repo-badge{min-width:13px;flex:1 1 auto}
+#dream-deepsleep .ds-native-pane.ds-compact .ds-footer-tools{padding:1px 6px 3px}
+#dream-deepsleep .ds-native-pane.ds-compact .ds-repo-bar{min-height:24px}
+#dream-deepsleep .ds-native-pane.ds-compact .ds-terminal-status{max-width:110px}
+#dream-deepsleep .ds-node .ds-chat-row{display:flex;flex-wrap:wrap;gap:6px;margin:5px 0;padding:0}
+#dream-deepsleep .ds-node .ds-chat-row .ds-chip-group{gap:5px}
+#dream-deepsleep .ds-port-pill,#dream-deepsleep .ds-step-ports button{background:#131313;color:#f0609e;border:1px solid #232323;border-radius:12px;min-width:38px;min-height:24px;padding:2px 8px;font-size:11px;line-height:1.3}
+#dream-deepsleep :is(.ds-port-pill,.ds-step-ports button)[aria-pressed=true]{background:var(--palette-field,#131313);color:#070707;border-color:#f0609e}
+#dream-deepsleep .ds-link-target{outline:2px solid #71d3a0;outline-offset:2px}
+#dream-deepsleep .ds-link-unavailable{opacity:.4}
+#dream-deepsleep .ds-runner-summary{display:block;margin:6px 0;font-size:11px;color:#b8b8b8;line-height:1.5;overflow-wrap:anywhere}
+#dream-deepsleep .ds-terminal-display{display:flex;align-items:center;gap:5px;font-size:11px;color:#b8b8b8;margin-left:auto}
+#dream-deepsleep .ds-terminal-display select{font:11px system-ui,sans-serif;padding:3px 5px;max-width:110px;border:1px solid #505050;border-radius:5px}
+#dream-deepsleep .ds-step-execution{flex-shrink:0;padding:10px;border-top:1px solid #303030;background:#010101}
+#dream-deepsleep .ds-step-execution label{display:flex;flex-direction:column;gap:5px;color:#b8b8b8;font-size:11px}
+#dream-deepsleep .ds-step-execution select{box-sizing:border-box;width:100%;min-height:32px;font:12px system-ui,sans-serif;border:1px solid #505050;border-radius:5px}
+#dream-deepsleep .ds-step-execution>button{min-height:30px}
+#dream-deepsleep .ds-factory-node .ds-step-body{padding:10px;gap:8px;scrollbar-color:#505050 #151515;overscroll-behavior:contain}
+#dream-deepsleep .ds-step-row{gap:6px;align-items:center;flex-wrap:wrap}
+#dream-deepsleep .ds-step-row button{min-height:30px;font-size:12px}
+#dream-deepsleep .ds-step-row select{min-height:32px}
+
+/* All configuration dialogs are outside the zoomed surface and hidden native toolbar. */
+#dream-deepsleep .ds-dialog{box-sizing:border-box;width:min(540px,calc(100vw - 32px));max-height:calc(100vh - 48px);overflow:auto;overscroll-behavior:contain;padding:24px;background:#050505;color:#f2f2f2;border:1px solid #505050;border-radius:10px;box-shadow:0 18px 70px #0009;color-scheme:dark;font:13px/1.5 system-ui,sans-serif}
+#dream-deepsleep .ds-dialog::backdrop{background:#0009}
+#dream-deepsleep .ds-dialog h2{font-size:18px;margin:0 0 12px;font-weight:600}
+#dream-deepsleep .ds-dialog h3{font-size:13px;margin:0 0 8px}
+#dream-deepsleep .ds-dialog p{color:#b8b8b8;line-height:1.5;margin:8px 0 16px}
+#dream-deepsleep .ds-form-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+#dream-deepsleep .ds-repo-picker{margin-bottom:20px;padding-bottom:8px;border-bottom:1px solid #303030}
+#dream-deepsleep .ds-repo-picker-status{font-size:12px}
+#dream-deepsleep .ds-session-repo-path{overflow-wrap:anywhere;white-space:pre-wrap;user-select:text;color:#f2f2f2}
+#dream-deepsleep .ds-session-drawer>.ds-session-repo-path,#dream-deepsleep .ds-session-drawer>.ds-session-note{margin:4px 12px;font-size:12px}
+#dream-deepsleep .ds-dialog label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:#b8b8b8;min-width:0;margin-bottom:12px}
+#dream-deepsleep .ds-dialog label:has(input[type=checkbox]){flex-direction:row;align-items:center}
+#dream-deepsleep .ds-dialog :is(input:not([type=checkbox]),select,textarea){box-sizing:border-box;display:block;width:100%;min-width:0;max-width:100%;min-height:36px;padding:7px 9px;background:#000000;color:#f2f2f2;border:1px solid #505050;border-radius:5px;font:13px/1.5 system-ui,sans-serif;color-scheme:dark}
+#dream-deepsleep .ds-dialog textarea{min-height:100px;resize:vertical}
+#dream-deepsleep .ds-dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:20px;flex-wrap:wrap}
+#dream-deepsleep .ds-dialog button{min-height:34px}
+#dream-deepsleep .ds-menu-dialog{width:min(350px,calc(100vw - 32px))}
+#dream-deepsleep .ds-menu-dialog>button{display:block;width:100%;text-align:left;margin:8px 0}
+#dream-deepsleep select,#dream-deepsleep option,#dream-deepsleep optgroup{color-scheme:dark;background-color:#050505;color:#f2f2f2}
+#dream-deepsleep select{overscroll-behavior:contain}
+@media(max-width:700px){
+  .ds-toolbar-organize{padding-left:0;border-left:0}
+  #dream-deepsleep .ds-controls,#dream-deepsleep-header .ds-controls{gap:6px}
+  #dream-deepsleep .ds-dialog{padding:16px}
+  #dream-deepsleep .ds-form-grid{grid-template-columns:1fr}
+}
+#dream-deepsleep .ds-step-result{font-size:11px}
+#dream-deepsleep .ds-step-result summary{cursor:pointer}
+#dream-deepsleep .ds-step-result pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 ui-monospace,monospace}
+#dream-deepsleep .ds-step-dialog{box-sizing:border-box;width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 32px);overflow:auto;background:#050505;color:#f2f2f2;border:1px solid #505050;border-radius:10px;padding:20px;box-shadow:0 20px 70px #000a}
+#dream-deepsleep .ds-step-dialog::backdrop{background:#0008}
+#dream-deepsleep .ds-step-dialog h2{margin:0 0 16px;font-size:18px}
+#dream-deepsleep .ds-step-dialog label{margin-bottom:12px}
+#dream-deepsleep .ds-step-dialog>button{margin:12px 6px 0 0}
+#dream-deepsleep.ds-has-maximized .ds-factory-node{visibility:hidden}
+@media(max-width:700px){#dream-deepsleep .ds-canvas-tools{left:6px;bottom:6px;gap:3px;max-width:calc(100% - 12px)}#dream-deepsleep .ds-canvas-tools button{font-size:11px;padding:3px 6px}}
+
+#dream-deepsleep .ds-factory-error{margin:0;padding:5px 10px;color:#ff9d9d;background:#050505;font-size:12px;flex-shrink:0}
+
+/* Executable operations stay compact; configuration lives outside the zoomed canvas. */
+#dream-deepsleep .ds-compact-operation{min-width:240px;min-height:180px;border-color:#494949;box-shadow:0 3px 14px #0005}
+#dream-deepsleep .ds-compact-operation[data-selected=true]{border-color:#f0609e;box-shadow:0 0 0 1px #f0609e55}
+#dream-deepsleep .ds-operation-kind{padding:9px 12px 0;color:#c8a4b4;font-size:10px;letter-spacing:.035em}
+#dream-deepsleep .ds-operation-summary{margin:7px 12px;line-height:1.45;font-size:12px;color:#d3d3d3;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;min-height:30px}
+#dream-deepsleep .ds-operation-configure{margin:0 12px 9px;align-self:flex-start;font-size:11px;min-height:26px}
+#dream-deepsleep .ds-compact-operation .ds-step-ports{margin-top:auto;padding:7px 10px;gap:5px;flex-wrap:wrap;justify-content:flex-end}
+#dream-deepsleep .ds-compact-operation .ds-step-ports>button:first-child{margin-right:auto}
+#dream-deepsleep .ds-compact-operation .ds-step-ports button{font-size:10px;padding:3px 7px;min-width:30px}
+#dream-deepsleep :is(.ds-operation-inspector,.ds-workflow-runs){position:absolute;z-index:1500;right:12px;top:120px;bottom:48px;width:min(360px,calc(100% - 24px));box-sizing:border-box;background:#050505;border:1px solid #505050;border-radius:9px;box-shadow:0 12px 40px #0009;display:flex;flex-direction:column;color-scheme:dark;overflow:hidden}
+#dream-deepsleep :is(.ds-operation-inspector,.ds-workflow-runs)[hidden]{display:none}
+#dream-deepsleep :is(.ds-operation-inspector,.ds-workflow-runs)>header{padding:12px;border-bottom:1px solid #353535;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-shrink:0}
+#dream-deepsleep :is(.ds-operation-inspector,.ds-workflow-runs) h2{margin:0;font-size:14px;overflow-wrap:anywhere}
+#dream-deepsleep :is(.ds-inspector-body,.ds-run-body){min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-color:#505050 #151515}
+#dream-deepsleep .ds-operation-config{display:grid;gap:9px}
+#dream-deepsleep .ds-operation-help{font-size:12px;line-height:1.5;color:#b8b8b8;margin:2px 0 7px}
+#dream-deepsleep .ds-operation-editor .ds-step-body{padding:14px;gap:12px}
+#dream-deepsleep .ds-operation-editor .ds-step-body :is(input,textarea,select){font-size:12px;min-height:34px;background:#000000;color:#f2f2f2}
+#dream-deepsleep .ds-operation-editor .ds-step-body label{font-size:12px}
+#dream-deepsleep .ds-manual-step{border-top:1px solid #353535;padding-top:12px;margin-top:4px;font-size:12px}
+#dream-deepsleep .ds-manual-step summary{cursor:pointer;color:#c6c6c6}
+#dream-deepsleep .ds-manual-step>p{font-size:11px;color:#aaa;line-height:1.5}
+#dream-deepsleep .ds-manual-step .ds-step-row{margin-bottom:8px}
+#dream-deepsleep .ds-operation-palette{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:15px}
+#dream-deepsleep .ds-operation-palette>button{white-space:normal;min-width:0;text-align:left;display:flex;flex-direction:column;padding:12px;gap:6px;min-height:80px;background:#010101}
+#dream-deepsleep .ds-operation-palette strong{font-size:12px;font-weight:600}
+#dream-deepsleep .ds-operation-palette span{max-width:100%;overflow-wrap:anywhere;font-size:11px;line-height:1.5;color:#aaa}
+#dream-deepsleep .ds-wire-hit{stroke:transparent;stroke-width:20px;fill:none;pointer-events:stroke;cursor:pointer;vector-effect:non-scaling-stroke}
+#dream-deepsleep .ds-wire-insert{position:absolute;z-index:2;width:24px;height:24px;min-height:24px;padding:0;transform:translate(-50%,-50%);border:1px solid #805366;background:#131313;color:#f0609e;border-radius:50%;font-size:17px;line-height:20px;opacity:.85}
+#dream-deepsleep .ds-wire-insert:hover,#dream-deepsleep .ds-wire-insert:focus-visible{opacity:1;outline:2px solid #f0609e;outline-offset:3px}
+#dream-deepsleep .ds-wire-label{position:absolute;pointer-events:none;font-size:10px;color:#c8a4b4;padding:2px 5px;background:#000000;border-radius:3px}
+#dream-deepsleep .ds-wire.ds-wire-manual{stroke-dasharray:5 5;opacity:.55}
+#dream-deepsleep .ds-workflow-bar{display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:8px 12px;background:#010101;border-bottom:1px solid #303030;flex-shrink:0}
+#dream-deepsleep .ds-workflow-bar>button{font-size:12px;min-height:30px;padding:4px 10px}
+#dream-deepsleep .ds-workflow-status{flex:1;font-size:11px;color:#b8b8b8;min-width:140px}
+#dream-deepsleep .ds-run-stop-note{font-size:11px;line-height:1.5;color:#b8b8b8;padding:0 12px}
+#dream-deepsleep .ds-run-body{padding:0 12px 12px;font-size:12px;line-height:1.5}
+#dream-deepsleep .ds-run-record{border-bottom:1px solid #404040;padding-bottom:12px;margin-bottom:12px}
+#dream-deepsleep .ds-run-record h3{font-size:13px;margin:8px 0;color:#f2f2f2}
+#dream-deepsleep .ds-activation{padding:9px;margin:9px 0;border:1px solid #353535;border-radius:6px;background:#000000}
+#dream-deepsleep .ds-activation h4{font-size:12px;margin:0 0 6px}
+#dream-deepsleep .ds-activation h5{font-size:10px;color:#aaa;margin:8px 0 3px}
+#dream-deepsleep .ds-run-body pre{white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.5 ui-monospace,monospace;max-height:250px;overflow:auto}
+#dream-deepsleep .ds-run-body details summary{cursor:pointer;color:#bbb}
+#dream-deepsleep .ds-run-body label{display:flex;flex-direction:column;gap:6px;margin:10px 0}
+#dream-deepsleep .ds-run-body textarea{box-sizing:border-box;width:100%;background:#050505;color:#f2f2f2;border:1px solid #505050;border-radius:5px;padding:7px;font:12px/1.5 system-ui,sans-serif}
+#dream-deepsleep .ds-run-error{color:#ffaaa5;overflow-wrap:anywhere}
+@media(max-width:700px){
+  #dream-deepsleep :is(.ds-operation-inspector,.ds-workflow-runs){top:145px;right:8px;bottom:45px;width:calc(100% - 16px)}
+  #dream-deepsleep .ds-operation-palette{grid-template-columns:1fr}
+  #dream-deepsleep .ds-workflow-bar{gap:5px;padding:7px 8px}
+  #dream-deepsleep .ds-workflow-status{order:5;flex-basis:100%}
+}
+
+#dream-deepsleep .ds-review-template{border-bottom:1px solid #404040;padding-bottom:18px;margin-bottom:18px}
+
+#dream-deepsleep :is(.ds-node,.ds-compact-operation)[data-workflow-state=waiting],#dream-deepsleep :is(.ds-node,.ds-compact-operation)[data-workflow-state=running],#dream-deepsleep :is(.ds-node,.ds-compact-operation)[data-workflow-state=queued]{border-color:#f0609e;box-shadow:inset 3px 0 #f0609e}
+#dream-deepsleep :is(.ds-node,.ds-compact-operation)[data-workflow-state=completed]{box-shadow:inset 3px 0 #71d3a0}
+#dream-deepsleep :is(.ds-node,.ds-compact-operation)[data-workflow-state=failed],#dream-deepsleep :is(.ds-node,.ds-compact-operation)[data-workflow-state=uncertain]{border-color:#db8f80}
+
+/* Empty-canvas guidance remains readable over the supplied artwork. */
+#dream-deepsleep .ds-empty{background:rgba(7,7,7,.9);border-radius:10px}
+
+/* Recovery occupies space only while the terminal needs attention. */
+#dream-deepsleep .ds-node .ds-recovery{flex-shrink:0;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 10px;background:#131013;border-bottom:1px solid #75405a;font-size:12px;line-height:1.4}
+#dream-deepsleep .ds-recovery p{flex:1 1 210px;min-width:0;margin:0;overflow-wrap:anywhere;color:#f2f2f2}
+#dream-deepsleep .ds-recovery-actions{display:flex;gap:6px;flex-wrap:wrap}
+#dream-deepsleep .ds-recovery-actions button{min-height:30px;padding:4px 8px;font-size:12px}
+#dream-deepsleep .ds-restart-repo{overflow-wrap:anywhere;font-family:ui-monospace,monospace}
+
+/* Keep the native folder browser beside the exact per-terminal path. */
+#dream-deepsleep .ds-repo-path-row{display:flex;gap:8px;align-items:center;min-width:0}
+#dream-deepsleep .ds-repo-path-row input{flex:1;min-width:0;width:0}
+#dream-deepsleep .ds-repo-path-row button{flex:none;white-space:nowrap}
+
+/* Three launch choices; secondary configuration stays in keyboard-native disclosures. */
+#dream-deepsleep .ds-terminal-dialog h2{margin-bottom:20px}
+#dream-deepsleep .ds-terminal-dialog .ds-terminal-group{margin:0 0 16px;padding:0;border:0;min-width:0}
+#dream-deepsleep .ds-terminal-dialog label{margin:0;color:#e0dbe4}
+#dream-deepsleep .ds-terminal-dialog .ds-repo-picker>label{margin-bottom:6px}
+#dream-deepsleep .ds-terminal-dialog .ds-terminal-folder-note{margin:6px 0 0;font-size:11px;color:#b8b8b8}
+#dream-deepsleep .ds-terminal-model-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(110px,.45fr);gap:0 12px}
+#dream-deepsleep .ds-terminal-model-fields:has(.ds-terminal-effort[hidden]){grid-template-columns:minmax(0,1fr)}
+#dream-deepsleep .ds-terminal-dialog :is(input:not([type=hidden]),select,button){min-height:38px}
+#dream-deepsleep .ds-terminal-dialog :is(input,summary):focus-visible{outline:2px solid #f0609e;outline-offset:2px}
+#dream-deepsleep .ds-terminal-dialog .ds-terminal-disclosure{margin-top:8px;min-width:0}
+#dream-deepsleep .ds-terminal-dialog summary{cursor:pointer;color:#c9b5dc;min-height:36px;box-sizing:border-box;padding:8px 0;font-size:12px}
+#dream-deepsleep .ds-terminal-dialog summary:hover{color:#f2e6fa}
+#dream-deepsleep .ds-terminal-dialog .ds-terminal-disclosure[open]>summary{margin-bottom:8px}
+#dream-deepsleep .ds-terminal-dialog .ds-terminal-advanced>summary{display:flex;align-items:center;gap:12px;list-style:none}
+#dream-deepsleep .ds-terminal-dialog .ds-terminal-advanced>summary::-webkit-details-marker{display:none}
+#dream-deepsleep .ds-terminal-connection{min-width:0;overflow-wrap:anywhere;color:#b8b8b8}
+#dream-deepsleep .ds-terminal-change{margin-left:auto;flex-shrink:0;color:#c9b5dc}
+#dream-deepsleep .ds-terminal-change::after{content:' ▾'}
+#dream-deepsleep .ds-terminal-advanced[open] .ds-terminal-change::after{content:' ▴'}
+#dream-deepsleep .ds-terminal-dialog .model-catalog-details{grid-column:1/-1;display:flex;align-items:flex-start;gap:8px;margin-top:8px;min-width:0}
+#dream-deepsleep .ds-terminal-dialog .model-catalog-details>p{flex:1;min-width:0;font-size:11px;margin:0;line-height:1.5}
+#dream-deepsleep .ds-terminal-dialog .model-catalog-details>button{flex-shrink:0;font-size:11px;padding:6px 8px;min-height:36px}
+#dream-deepsleep .ds-terminal-dialog .ds-terminal-model-fields input:not([hidden]){margin-top:2px}
+#dream-deepsleep .ds-terminal-dialog :is(.ds-repo-picker-status,.ds-dialog-status){margin:8px 0 0;font-size:12px;overflow-wrap:anywhere}
+#dream-deepsleep .ds-terminal-dialog :is(.ds-repo-picker-status,.ds-dialog-status):empty{display:none}
+#dream-deepsleep .ds-terminal-dialog .ds-terminal-disclosure p{font-size:12px;margin:8px 0 0}
+#dream-deepsleep .ds-terminal-dialog .ds-dialog-actions{padding-top:16px;margin-top:0;border-top:1px solid #303030}
+@media(max-width:440px){
+  #dream-deepsleep .ds-terminal-model-fields{grid-template-columns:minmax(0,1fr);row-gap:12px}
+  #dream-deepsleep .ds-terminal-dialog .model-catalog-details{flex-direction:column}
+}

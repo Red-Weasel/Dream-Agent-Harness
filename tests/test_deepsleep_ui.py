@@ -10,7 +10,7 @@ STATIC = Path(__file__).resolve().parents[1] / 'dream/gui/static'
 
 class BoardAPI:
     def __init__(self):
-        self.state = {'nodes': [], 'links': [], 'receipts': [], 'providers': [
+        self.state = {'workspace': '/work/project', 'nodes': [], 'links': [], 'receipts': [], 'providers': [
             {'key': 'anthropic', 'label': 'Claude', 'models': ['opus-fixture']},
             {'key': 'antigravity', 'label': 'Gemini', 'models': ['gemini-fixture']},
             {'key': 'codex', 'label': 'Codex', 'models': ['codex-fixture']},
@@ -19,6 +19,15 @@ class BoardAPI:
         self.fail = None
         self.socket_messages = []
         self.sockets = {}
+
+    async def catalog(self, route):
+        from urllib.parse import urlparse, parse_qs
+        query = parse_qs(urlparse(route.request.url).query, keep_blank_values=True)
+        payload = route.request.post_data_json if route.request.method == 'POST' else {k: v[0] for k, v in query.items()}
+        row = next((p for p in self.state['providers'] if p['key'] == payload['provider']), {})
+        await route.fulfill(json={'ok': True, 'result': {'provider': payload['provider'], 'transport': payload['transport'],
+            'state': 'ready', 'models': [{'id': m, 'label': m, 'efforts': [], 'catalog_source': 'fixture_provider',
+                                        'availability_checked': True} for m in row.get('models', [])]}})
 
     async def route(self, route):
         if route.request.method == 'GET':
@@ -35,6 +44,7 @@ class BoardAPI:
             title = body.get('title') or next(p['label'] for p in self.state['providers'] if p['key'] == key)
             self.state['nodes'].append({'id': 'node-' + str(len(self.state['nodes']) + 1), 'provider': key,
                 'title': title, 'model': body.get('model', ''), 'state': 'ready',
+                'workspace': body.get('workspace', self.state['workspace']),
                 'layout': {'x': 30 + len(self.state['nodes']) * 620, 'y': 30, 'width': 580, 'height': 480},
                 'agents': [{'name': 'researcher', 'state': 'working'}]})
         elif action == 'layout':
@@ -63,8 +73,8 @@ class BoardAPI:
             data = json.loads(message)
             self.socket_messages.append((node, data))
             if 'token' in data:
-                ws.send(json.dumps({'type': 'output', 'data': 'Connected fixture terminal\r\n$ '}))
                 ws.send(json.dumps({'type': 'state', 'state': 'ready'}))
+                ws.send(json.dumps({'type': 'output', 'data': 'Connected fixture terminal\r\n$ '}))
         ws.on_message(received)
 
 
@@ -86,9 +96,10 @@ async def avatar_asset(route):
 
 
 @pytest.fixture
-async def board_page():
+async def board_page(request):
     terminal_js, fit_js, terminal_css = xterm_assets()
     api = BoardAPI()
+    api.state.update(getattr(request, 'param', {}))
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, args=['--disable-gpu'])
         page = await browser.new_page(viewport={'width': 1500, 'height': 980})
@@ -96,13 +107,15 @@ async def board_page():
         errors = []
         page.on('pageerror', lambda error: errors.append(str(error)))
         await page.route('**/api/deepsleep', api.route)
+        await page.route('**/api/projects', lambda route: route.fulfill(json={'projects': []}))
+        await page.route('**/api/model-catalog**', api.catalog)
         await page.route('**/assets/avatars/*', avatar_asset)
         await page.route_web_socket('**/ws/deepsleep/*', api.socket)
         await page.route('http://dream.test/', lambda route: route.fulfill(content_type='text/html', body='''<!doctype html><html data-dream-view="deepsleep"><body><script>const TOKEN='fixture-token';window.logins=[];window.DreamFrontiers={login:p=>logins.push(p)};</script></body></html>'''))
         await page.goto('http://dream.test/')
         for path in [terminal_css, STATIC / 'deepsleep.css', STATIC / 'deepsleep-drawer.css']:
             await page.add_style_tag(path=str(path))
-        for path in [terminal_js, fit_js, STATIC / 'deepsleep-drawer.js', STATIC / 'deepsleep-activity.js', STATIC / 'deepsleep-flow.js', STATIC / 'deepsleep.js']:
+        for path in [terminal_js, fit_js, STATIC / 'deepsleep-drawer.js', STATIC / 'deepsleep-activity.js', STATIC / 'deepsleep-flow.js', STATIC / 'model-catalog.js', STATIC / 'deepsleep.js']:
             if path.name == 'deepsleep.js':
                 await page.evaluate('''() => { window.fixtureTerminals=[]; const Xterm=window.Terminal;
                   window.Terminal=class extends Xterm { constructor(options) {super(options); fixtureTerminals.push(this);} }; }''')
@@ -113,10 +126,23 @@ async def board_page():
 
 
 async def add(page, provider='anthropic'):
-    await page.get_by_label('New terminal provider').select_option(provider)
     await page.get_by_role('button', name='Add terminal', exact=True).click()
-    await expect(page.get_by_role('button', name='Add terminal', exact=True)).to_be_enabled()
+    dialog = page.get_by_role('dialog', name='New terminal', exact=True)
+    if not await dialog.locator('.ds-terminal-advanced').evaluate('node => node.open'):
+        await dialog.locator('.ds-terminal-advanced > summary').click()
+    await dialog.get_by_label('New terminal provider').select_option(provider)
+    await dialog.get_by_label('Terminal experience').select_option('dream')
+    await dialog.get_by_role('combobox', name='New terminal model', exact=True).select_option({'anthropic':'opus-fixture','codex':'codex-fixture','antigravity':'gemini-fixture'}[provider])
+    await dialog.get_by_role('button', name='Create terminal', exact=True).click()
+    await expect(dialog).not_to_be_visible()
     await page.locator('.ds-node').last.get_by_role('button', name='Terminal tools for ', exact=False).click()
+
+
+async def sync(page):
+    await page.get_by_role('button', name='Workspace menu', exact=True).click()
+    await page.get_by_role('button', name='Sync workspace', exact=True).click()
+    await expect(page.get_by_role('button', name='Sync workspace', exact=True)).to_be_enabled()
+    await page.get_by_role('button', name='Close workspace menu', exact=True).click()
 
 
 async def test_real_terminal_auth_input_prompt_and_independent_login(board_page):
@@ -169,8 +195,8 @@ async def test_workflow_output_follows_tail_but_keeps_intentional_scrollback(boa
     await parsed('New result 11')
     assert await page.evaluate('fixtureTerminals[0].buffer.active.viewportY') == anchor
     # Reconciliation and resize keep the user in history; no reconnect or replay.
-    await page.get_by_role('button', name='Refresh workspace').click()
-    await expect(page.get_by_role('button', name='Refresh workspace')).to_be_enabled()
+    await sync(page)
+    await expect(page.get_by_role('button', name='Sync workspace', include_hidden=True)).to_be_enabled()
     await card.get_by_role('button', name='Resize Claude; use arrow keys').press('ArrowDown')
     await expect(latest).to_be_visible()
     assert not await page.evaluate(bottom)
@@ -214,8 +240,8 @@ async def test_fit_does_not_repeat_unchanged_sizes_or_send_hidden_dimensions(boa
     before = [message for _, message in api.socket_messages if message.get('type') == 'resize']
     assert before
     for _ in range(3):
-        await page.get_by_role('button', name='Refresh workspace').click()
-        await expect(page.get_by_role('button', name='Refresh workspace')).to_be_enabled()
+        await sync(page)
+        await expect(page.get_by_role('button', name='Sync workspace', include_hidden=True)).to_be_enabled()
     await page.wait_for_timeout(100)
     assert [message for _, message in api.socket_messages if message.get('type') == 'resize'] == before
     await page.evaluate("document.documentElement.dataset.dreamView='chat'")
@@ -231,154 +257,6 @@ async def test_fit_does_not_repeat_unchanged_sizes_or_send_hidden_dimensions(boa
     viewport = await page.locator('.ds-viewport').bounding_box()
     assert bounds['y'] + bounds['height'] <= viewport['y'] + viewport['height'] + 1
     assert all(message['cols'] >= 2 and message['rows'] >= 1 for _, message in api.socket_messages if message.get('type') == 'resize')
-    assert not errors
-
-
-async def test_character_skin_preserves_terminal_socket_draft_selection_and_scrollback(board_page):
-    import json
-    page, api, errors = board_page
-    await add(page)
-    card = page.locator('[data-node="node-1"]')
-    await card.get_by_role('button',name='Place character for Claude').click()
-    await page.locator('#ds-character-toggle').click()
-    await page.evaluate('window.originalTerminal=fixtureTerminals[0]')
-    api.sockets['node-1'].send(json.dumps({'type':'output','data':''.join(f'\r\nTranscript line {i:03}' for i in range(180))}))
-    await page.wait_for_function('fixtureTerminals[0].buffer.active.baseY > 100')
-    await card.locator('.xterm-screen').hover()
-    await page.mouse.wheel(0,-600)
-    await expect(card.get_by_role('button',name='Follow latest output in Claude')).to_be_visible()
-    await page.evaluate('fixtureTerminals[0].select(0,fixtureTerminals[0].buffer.active.viewportY,10)')
-    before = await page.evaluate('''() => ({top:originalTerminal.buffer.active.viewportY,rows:originalTerminal.rows,cols:originalTerminal.cols,selection:originalTerminal.getSelection()})''')
-    calls = deepcopy(api.calls)
-    socket = api.sockets['node-1']
-    toggle = page.locator('#ds-character-toggle')
-    await expect(toggle).to_have_attribute('data-action','character-skin')
-    await toggle.focus()
-    await toggle.press('Enter')
-    await expect(toggle).to_have_attribute('aria-pressed','true')
-    await expect(page.locator('.ds-avatar-slot').nth(await card.evaluate('(n)=>Array.from(document.querySelectorAll(".ds-node")).indexOf(n)'))).to_be_visible()
-    await page.wait_for_function('document.querySelector(".ds-avatar-slot img").naturalWidth > 0')
-    after = await page.evaluate('''() => ({top:originalTerminal.buffer.active.viewportY,rows:originalTerminal.rows,cols:originalTerminal.cols,selection:originalTerminal.getSelection()})''')
-    assert before == after
-    assert await page.evaluate('fixtureTerminals.length===1 && fixtureTerminals[0]===originalTerminal')
-    assert api.calls == calls and api.sockets['node-1'] is socket
-    assert sum('token' in message for _, message in api.socket_messages) == 1
-    await toggle.press('Enter')
-    await expect(toggle).to_have_attribute('aria-pressed','false')
-    await expect(page.locator('.ds-avatar-slot').nth(await card.evaluate('(n)=>Array.from(document.querySelectorAll(".ds-node")).indexOf(n)'))).to_be_hidden()
-    assert await page.evaluate('fixtureTerminals[0].buffer.active.viewportY') == before['top']
-    assert not errors
-
-
-async def test_character_preferences_persist_and_survive_blocked_storage(board_page):
-    page, api, errors = board_page
-    api.state['workspace'] = '/work/first'
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(page.get_by_role('button',name='Refresh workspace')).to_be_enabled()
-    await add(page)
-    await page.get_by_label('Character for Claude',exact=True).select_option('wolf')
-    await page.locator('#ds-character-toggle').click()
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(page.locator('.ds-node')).to_have_attribute('data-character','wolf')
-    await page.reload()
-    terminal_js, fit_js, terminal_css = xterm_assets()
-    for path in [terminal_css,STATIC/'deepsleep.css',STATIC/'deepsleep-drawer.css']:
-        await page.add_style_tag(path=str(path))
-    for path in [terminal_js,fit_js,STATIC/'deepsleep-drawer.js',STATIC/'deepsleep-activity.js',STATIC/'deepsleep-flow.js',STATIC/'deepsleep.js']:
-        await page.add_script_tag(path=str(path))
-    await expect(page.locator('#ds-character-toggle')).to_have_attribute('aria-pressed','true')
-    await expect(page.locator('.ds-node')).to_have_attribute('data-character','wolf')
-    await page.wait_for_function('document.querySelector(".ds-avatar-slot img").naturalWidth > 0')
-    # Same node id in another workspace gets its own preference.
-    api.state['workspace'] = '/work/second'
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(page.locator('#ds-character-toggle')).to_have_attribute('aria-pressed','false')
-    await expect(page.locator('.ds-node')).to_have_attribute('data-character','robot')
-    await page.get_by_role('button',name='Terminal tools for Claude').click()
-    await page.get_by_label('Character for Claude',exact=True).select_option('rabbit')
-    api.state['workspace'] = '/work/first'
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(page.locator('.ds-node')).to_have_attribute('data-character','wolf')
-    await expect(page.locator('#ds-character-toggle')).to_have_attribute('aria-pressed','true')
-    await page.evaluate('''() => {Storage.prototype.setItem=function(){throw new DOMException('Blocked','SecurityError')};Storage.prototype.getItem=function(){throw new DOMException('Blocked','SecurityError')};}''')
-    await page.get_by_label('Character for Claude',exact=True).select_option('fox')
-    await expect(page.locator('.ds-node')).to_have_attribute('data-character','fox')
-    await expect(page.locator('.ds-feedback')).to_contain_text('Browser storage is unavailable')
-    await page.locator('#ds-character-toggle').click()
-    await expect(page.locator('#ds-character-toggle')).to_have_attribute('aria-pressed','false')
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(page.locator('.ds-node')).to_have_attribute('data-character','fox')
-    assert not errors
-
-
-async def test_unknown_character_falls_back_to_rabbit_and_missing_asset_is_bounded(board_page):
-    page, api, errors = board_page
-    api.state['providers'].append({'key':'future-provider','label':'Future provider','models':[]})
-    await page.route('**/assets/avatars/rabbit.png', lambda route: route.fulfill(status=404,body='missing'))
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(page.get_by_role('button',name='Refresh workspace')).to_be_enabled()
-    await add(page,'future-provider')
-    card=page.locator('.ds-node')
-    await expect(card).to_have_attribute('data-character','rabbit')
-    await page.locator('#ds-character-toggle').click()
-    await card.get_by_role('button',name='Place character for Future provider').click()
-    await expect(page.locator('.ds-avatar-fallback')).to_have_attribute('aria-label','rabbit character image unavailable')
-    await expect(page.locator('.ds-avatar-fallback')).to_be_visible()
-    await expect(card.locator('.xterm')).to_be_visible()
-    await card.get_by_label('Character for Future provider',exact=True).select_option('penguin')
-    await page.wait_for_function('document.querySelector(".ds-avatar-slot img").naturalWidth>0')
-    await expect(page.locator('.ds-avatar-fallback')).to_be_hidden()
-    assert not errors
-
-
-@pytest.mark.parametrize('viewport_size', [(1500,980),(390,844)])
-async def test_three_character_nodes_render_without_avatar_or_wire_overlap(board_page, viewport_size):
-    import json
-    page, api, errors = board_page
-    await page.set_viewport_size({'width':viewport_size[0],'height':viewport_size[1]})
-    for provider in ['codex','anthropic','antigravity']:
-        await add(page,provider)
-        await page.locator('.ds-node').last.get_by_role('button',name='Terminal tools for ',exact=False).click()
-    await page.get_by_role('button',name='Tile terminals',exact=True).click()
-    await expect(page.get_by_role('button',name='Tile terminals',exact=True)).to_be_enabled()
-    await page.get_by_role('button',name='Link from Codex').click()
-    await page.get_by_role('button',name='Link to Claude').click()
-    await page.get_by_role('button',name='Show connections and delivery activity').click()
-    for i in range(3):
-        api.sockets[f'node-{i+1}'].send(json.dumps({'type':'output','data':'\r\n\x1b[33mSame terminal, quieter frame\x1b[0m\r\n\r\nReadable monospace output.\r\nThe existing session stays here.\r\n'}))
-    await page.wait_for_timeout(100)
-    await page.screenshot(path=f'/tmp/dream271-terminal-three-{viewport_size[0]}.png')
-    await page.locator('#ds-character-toggle').click()
-    await page.wait_for_function('Array.from(document.querySelectorAll(".ds-avatar-slot img")).every(img=>img.complete&&img.naturalWidth>0)')
-    for index,character in enumerate(['penguin','robot','fox'],1):
-        card = page.locator(f'[data-node="node-{index}"]')
-        await expect(card).to_have_attribute('data-character',character)
-        avatar, terminal, head, pane = await page.locator('.ds-avatar-slot').nth(await card.evaluate('(n)=>Array.from(document.querySelectorAll(".ds-node")).indexOf(n)')).bounding_box(), await card.locator('.ds-terminal').bounding_box(), await card.locator('.ds-node-head').bounding_box(), await card.bounding_box()
-        assert abs(terminal['x']-pane['x']) <= 2, 'No reserved avatar gutter'
-        anchor=page.locator(f'.ds-avatar-anchor[data-avatar-node="node-{index}"]')
-        if avatar:
-            wrapper=await anchor.bounding_box()
-            assert avatar['height']==104, 'Medium is the larger default'
-            assert wrapper['x'] >= pane['x'] and wrapper['x']+wrapper['width'] <= pane['x']+pane['width']
-            assert wrapper['y']+wrapper['height'] <= head['y']+head['height']
-            assert wrapper['y']+wrapper['height'] <= terminal['y'], 'Default character cannot cover terminal text'
-            title_end=await card.locator('h2').evaluate('(e)=>{const r=document.createRange();r.selectNodeContents(e);return r.getBoundingClientRect().right;}')
-            assert wrapper['x'] >= title_end, 'Character ports cannot cover the pane title'
-            for control in await card.locator('.ds-node-head button').all():
-                box=await control.bounding_box()
-                if box: assert wrapper['x']+wrapper['width']<=box['x'] or wrapper['x']>=box['x']+box['width']
-        else:
-            await expect(anchor).to_be_hidden()
-            for port in await card.locator('.ds-header-port').all():
-                await expect(port).to_be_visible()
-                await expect(port).to_be_enabled()
-        assert await card.evaluate('(n)=>n.scrollWidth<=n.clientWidth')
-        if index > 1 and viewport_size[0] < 700:
-            previous = await page.locator(f'[data-node="node-{index-1}"]').bounding_box()
-            assert previous['y']+previous['height'] <= pane['y'], 'Wrapped footer rows must not overlap the next pane'
-    await page.screenshot(path=f'/tmp/dream271-characters-three-{viewport_size[0]}.png')
-    await page.get_by_role('button',name='Refresh workspace').click()
-    assert [await page.locator(f'[data-node="node-{i}"]').get_attribute('data-character') for i in range(1,4)] == ['penguin','robot','fox']
     assert not errors
 
 
@@ -419,11 +297,11 @@ async def test_move_resize_link_unlink_and_close(board_page):
     await expect(page.locator('.ds-wire')).to_have_count(1)
     assert api.state['links'][0]['source'] == 'node-1'
     assert api.state['links'][0]['target'] == 'node-2'
-    await page.get_by_role('button', name='Show connections and delivery activity').click()
+    await page.get_by_role('button', name='Message Board: show connections and delivery activity').click()
     await page.locator('.ds-channel-connections>summary').click()
     await page.get_by_role('button', name='Unlink link-1').click()
     await expect(page.locator('.ds-wire')).to_have_count(0)
-    await page.get_by_role('button', name='Show connections and delivery activity').click()
+    await page.get_by_role('button', name='Message Board: show connections and delivery activity').click()
     await page.get_by_role('button', name='Close Gemini', exact=True).click()
     await expect(page.locator('.ds-node')).to_have_count(1)
     assert not errors
@@ -433,15 +311,17 @@ async def test_group_task_and_rendered_viewports(board_page):
     page, api, errors = board_page
     await add(page)
     await add(page, 'codex')
+    await page.get_by_label('Link from Claude', exact=True).click()
+    await page.get_by_label('Link to Codex', exact=True).click()
     await page.get_by_role('button', name='Plan a group task').click()
-    await page.get_by_label('Research terminals').select_option(['node-1'])
+    await page.get_by_label('Synthesis terminal').select_option('node-2')
+    await page.get_by_role('checkbox', name='Claude', exact=True).check()
     await page.get_by_label('Synthesis terminal').select_option('node-2')
     await page.get_by_label('Group task prompt').fill('Compare approaches with evidence')
     await page.get_by_role('button', name='Run group task', exact=True).click()
-    await expect(page.get_by_label('Group task prompt')).to_have_value('')
+    await expect(page.get_by_role('dialog', name='Group task')).not_to_be_visible()
     assert api.calls[-1] == {'action': 'group', 'targets': ['node-1'], 'synthesis_target': 'node-2', 'prompt': 'Compare approaches with evidence'}
-    await page.get_by_role('button', name='Close group task').click()
-    await page.get_by_role('button', name='Show connections and delivery activity').click()
+    await expect(page.locator('.ds-activity')).to_be_visible()
     await page.screenshot(path='/tmp/dream-deepsleep-1500.png')
     await page.set_viewport_size({'width': 390, 'height': 844})
     await page.screenshot(path='/tmp/dream-deepsleep-390.png')
@@ -472,8 +352,10 @@ async def test_unknown_result_locks_changes_until_refresh(board_page):
             await api.route(route)
     await page.route('**/api/deepsleep', lost_reply)
     await page.get_by_role('button', name='Add terminal', exact=True).click()
+    await page.get_by_role('button', name='Create terminal', exact=True).click()
+    await page.get_by_role('button', name='Cancel add terminal', exact=True).click()
     await expect(page.get_by_role('button', name='Add terminal', exact=True)).to_be_disabled()
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync(page)
     await expect(page.get_by_role('button', name='Add terminal', exact=True)).to_be_enabled()
     assert not errors
 
@@ -506,8 +388,8 @@ async def test_pending_layout_reply_cannot_reset_new_pointer_drag(board_page):
     # The earlier save finishes while the pointer is still held down.
     await expect(page.get_by_role('button', name='Add terminal', exact=True)).to_be_enabled()
     await expect(card).to_have_css('left', '80px')
-    await page.get_by_role('button', name='Refresh workspace').evaluate('(button) => button.click()')
-    await expect(page.get_by_role('button', name='Refresh workspace')).to_be_enabled()
+    await page.get_by_role('button', name='Sync workspace', include_hidden=True).evaluate('(button) => button.click()')
+    await expect(page.get_by_role('button', name='Sync workspace', include_hidden=True)).to_be_enabled()
     await expect(card).to_have_css('left', '80px')
     await page.mouse.up()
     await expect(page.get_by_role('button', name='Add terminal', exact=True)).to_be_enabled()

@@ -78,7 +78,9 @@
     else if(e.target.id==='nd-pane-latest'&&typeof openCard==='function') openCard(e.target.dataset.k,false);
   });
   // The column's own tabs (Agents | Workflows) choose what the Workers pane shows: a click on either returns to it.
-  page.addEventListener('click',e=>{ if(e.target.closest&&e.target.closest('#nd-tab-agents,#nd-tab-workflows')&&pane!=='workers') set('workers',false); });
+  page.addEventListener('click',e=>{ if(e.target.closest&&e.target.closest('#nd-tab-agents,#nd-tab-workflows,#nd-tab-evaluations,#nd-tab-train')&&pane!=='workers') set('workers',false); });
+
+  page.addEventListener('nd:subview',()=>{ if(pane!=='workers') set('workers',false); });
 
   // --- where the pane is: the workers' area, measured (the orchestrator column is resizable and can change sides) -----
   let raf=0;

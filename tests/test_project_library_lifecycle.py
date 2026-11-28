@@ -13,8 +13,12 @@ from dream.tui.app import App
 
 @pytest.fixture
 def app(tmp_path, monkeypatch):
+    from dream import config
+    from dream.core.checkpoints import default_store
+    monkeypatch.setattr(config, 'VAR_DIR', tmp_path / 'var')
     obj = App.__new__(App)
     obj.workspace = tmp_path
+    obj.checkpoints = default_store(workspace=tmp_path)
     obj.provider = 'machx'
     obj.model = 'kept-model'
     obj.provider_label = obj.provider_kind = 'machx'
@@ -56,7 +60,9 @@ async def test_open_runs_on_owner_preserves_selection_and_clears_grants(app, tmp
     target.mkdir()
     project = ProjectLibrary().create('Second', str(target), 'Project instructions')
     reset = []
-    app.studio = SimpleNamespace(reset_project_view=lambda: reset.append(app.engine.session_id))
+    bindings = []
+    app.studio = SimpleNamespace(pages=SimpleNamespace(bind_workspace=lambda ws: bindings.append((ws, app.workspace))),
+                                 reset_project_view=lambda: reset.append(app.engine.session_id))
     waiter = asyncio.create_task(app._runtime_control({'action':'project_open', 'project_id':project['id']}))
     request = await asyncio.wait_for(app._gui_prompts.get(), 1)
     assert app.events == []
@@ -68,6 +74,7 @@ async def test_open_runs_on_owner_preserves_selection_and_clears_grants(app, tmp
     assert app.engine.model == 'kept-model' and app.engine.effort == 'high'
     assert app.mode == 'auto' and app._always_allow == set()
     assert reset == ['new-session']
+    assert bindings == [(None, tmp_path), (target, target)]
     assert result['restoration'] == 'new_chat'
     assert result['session']['session_id'] == 'new-session'
     assert not any(e['kind'] == 'user' for e in app.bus.conversation.snapshot()['events'])
@@ -143,10 +150,31 @@ async def test_project_start_failure_is_reported_and_blocks_work_until_reopened(
     target = tmp_path / 'second'
     target.mkdir()
     project = ProjectLibrary().create('Second', str(target))
+    import httpx
+    from dream.gui.page_server import PageServer
+    pages = (PageServer() if hasattr(PageServer, 'bind_workspace')
+             else PageServer(lambda: app.workspace))
+    pages.port = 8123
+    pages._task = SimpleNamespace(done=lambda: False)
+    if hasattr(pages, 'bind_workspace'):
+        pages.bind_workspace(tmp_path)
+    page = tmp_path / 'sample.txt'
+    page.write_text('original fixture')
+    old_url = pages.url_for(page)
+    emitted = []
+    publish = app.bus.publish
+    def record(event):
+        emitted.append(event)
+        publish(event)
+    monkeypatch.setattr(app.bus, 'publish', record)
+    app.studio = SimpleNamespace(pages=pages)
     original_boot = app._boot_engine
     def broken_boot():
         candidate = original_boot()
         async def fail_start():
+            assert pages.base_url is None
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=pages.app)) as client:
+                assert (await client.get(old_url)).status_code == 404
             raise RuntimeError('fixture connection failed')
         candidate.start = fail_start
         return candidate
@@ -159,6 +187,12 @@ async def test_project_start_failure_is_reported_and_blocks_work_until_reopened(
         await waiter
     assert app.workspace == tmp_path
     assert app.engine.session_id == 'original'
+    fresh_url = pages.url_for(page)
+    assert fresh_url and fresh_url != old_url
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=pages.app)) as client:
+        assert (await client.get(old_url)).status_code == 404
+        assert (await client.get(fresh_url)).text == 'original fixture'
+    assert [e.kind for e in emitted].count('preview_links_changed') == 1
     with pytest.raises(ValueError, match='prior connection may be closed'):
         await app._project_prompt('Do not send this')
 

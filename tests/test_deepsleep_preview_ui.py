@@ -38,7 +38,7 @@ async def settled(page, opened=True):
 
 
 async def to_deepsleep(page):
-    await page.get_by_role("button", name="Go to DeepSleep", exact=True).click()
+    await page.get_by_role("button", name="Go to Factory", exact=True).click()
     await expect(page.locator("#dream-deepsleep")).to_be_visible()
 
 
@@ -53,7 +53,7 @@ def files(ws: Path):
     (ws / "node_modules" / "skip.html").write_text("<h1>never listed</h1>")
     (ws / ".hidden").mkdir()
     (ws / ".hidden" / "secret.md").write_text("never listed")
-    (ws / "code.py").write_text("print('not previewable')")
+    (ws / "tool.bin").write_bytes(b"\0\1 not previewable")                         # code.py is, since DREAM-431
 
 
 async def test_preview_slides_in_beside_the_terminals_and_lists_what_can_be_shown(build):
@@ -79,7 +79,7 @@ async def test_preview_slides_in_beside_the_terminals_and_lists_what_can_be_show
     listed = " ".join(await page.locator(ROWS).all_inner_texts())
     for path in ("notes/summary.md", "shots/board.png", "site/index.html"):
         assert path in listed, listed
-    assert "skip.html" not in listed and "secret.md" not in listed and "code.py" not in listed
+    assert "skip.html" not in listed and "secret.md" not in listed and "tool.bin" not in listed
     await shot(page, "deepsleep-preview-list-1500x900.png")
 
 
@@ -189,6 +189,63 @@ async def test_what_dream_shows_while_preview_is_open_lands_beside_the_terminals
     await expect(page.locator(PICK)).to_be_hidden()
     await settled(page)
     assert (await page.evaluate(GEOMETRY))["view"] == "deepsleep"
+
+
+async def test_code_a_csv_table_and_a_pdf_open_from_the_list(build, monkeypatch):
+    """DREAM-431: the owner opens a text or code file (its text), a CSV (a table; Code has the raw text), a PDF (its
+    pages, drawn by Dream) and a text file over the cap (the card, Download only: a text file may be a script)."""
+    import shutil
+
+    from dream.gui import document_preview
+    from test_document_preview import pdf_bytes
+
+    scripted, page, _, _ = build
+    monkeypatch.setattr(document_preview, "cache_dir", lambda: scripted.ws.parent / "page-cache")
+    ws = scripted.ws
+    (ws / "tool.py").write_text("def main():\n    return '<b>not markup</b>'\n")
+    (ws / "sales.csv").write_text('region,sales,note\nNorth,10,"says ""hi"", twice"\nSouth,12,"two\nlines"\n')
+    (ws / "huge.log").write_text("x" * (2 * 1024 * 1024 + 10))
+    if shutil.which("pdfinfo") and shutil.which("pdftoppm"):
+        (ws / "brief.pdf").write_bytes(pdf_bytes((600, 800), (600, 800)))
+    await page.set_viewport_size({"width": 1500, "height": 900})
+    await to_deepsleep(page)
+    await page.locator("button[aria-label='Preview artifacts']").click()
+    await expect(page.locator(ROWS, has_text="tool.py")).to_contain_text("Text")
+    await page.locator(ROWS, has_text="tool.py").click()
+    await expect(page.locator("#artbody pre")).to_have_text("def main():\n    return '<b>not markup</b>'\n")
+    await expect(page.locator("#artbody b")).to_have_count(0)                          # shown as text, never parsed
+    await expect(page.locator("#artnote")).to_contain_text("text · tool.py · 2 lines")
+    assert await page.evaluate("$('artapp').style.display") == "none"                 # no Open in app for a script
+    await page.locator("#artclose").click()
+
+    await page.locator(ROWS, has_text="sales.csv").click()
+    table = page.locator("#artbody table.artsheet")
+    await expect(table.locator("thead th")).to_have_text(["#", "region", "sales", "note"])
+    await expect(table.locator("tbody tr")).to_have_count(2)
+    await expect(table.locator("tbody tr").nth(0).locator("td").nth(3)).to_have_text('says "hi", twice')
+    await expect(table.locator("tbody tr").nth(1).locator("td").nth(3)).to_have_text("two\nlines")
+    await expect(page.locator("#artnote")).to_contain_text("table · sales.csv · 2 rows × 3 columns")
+    await shot(page, "deepsleep-preview-csv-1500x900.png")
+    await page.locator("#artcode").click()                                             # Code: the raw text
+    await expect(page.locator("#artbody pre")).to_contain_text('North,10,"says ""hi"", twice"')
+    await page.locator("#artprev").click()
+    await expect(table.locator("tbody tr")).to_have_count(2)
+    await page.locator("#artclose").click()
+
+    await page.locator(ROWS, has_text="huge.log").click()
+    card = page.locator("#artbody .artfile")
+    await expect(card.locator(".why")).to_have_text("This file is 2.0 MB: the preview shows text files up to 2 MB.")
+    await expect(card.get_by_role("link", name="Download")).to_be_visible()
+    await expect(card.get_by_role("button", name="Open in app")).to_have_count(0)
+    await page.locator("#artclose").click()
+
+    if (ws / "brief.pdf").exists():
+        await page.locator(ROWS, has_text="brief.pdf").click()
+        await expect(page.locator("#artbody .artpages figure")).to_have_count(2)
+        await page.wait_for_function("""() => { const i = document.querySelector('#artbody .artpages img');
+            return i && i.complete && i.naturalWidth > 0; }""")
+        assert await page.evaluate("$('artapp').style.display") == ""                  # offered (under More when narrow)
+        await shot(page, "deepsleep-preview-pdf-1500x900.png")
 
 
 def test_the_file_list_route_needs_the_token_and_skips_hidden_and_dependency_folders(tmp_path):

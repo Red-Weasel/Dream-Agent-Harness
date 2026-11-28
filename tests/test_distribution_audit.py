@@ -1,5 +1,6 @@
 """Exercise the standalone audit with disposable ZIP wheels, without Dream imports."""
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import stat
@@ -12,6 +13,10 @@ import zipfile
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "audit_distribution.py"
+_spec = importlib.util.spec_from_file_location("wheel_audit", SCRIPT)
+_audit = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_audit)
+_asset_sources = {wheel: source for source, wheel in _audit.required_runtime_assets(SCRIPT.parents[1]).items()}
 ASSETS = {
     "dream/gui/static/controls.js", "dream/gui/static/companion.js",
     "dream/gui/static/media.js", "dream/gui/static/media.css",
@@ -20,7 +25,10 @@ ASSETS = {
     "dream/gui/static/prompt_optimizer.js", "dream/gui/static/prompt_optimizer.css",
     "dream/gui/static/projects.js", "dream/gui/static/projects.css",
     "dream/gui/static/turn-timing.js", "dream/gui/static/turn-timing.css",
+    "dream/resources/skills/thinking-out-loud/SKILL.md",
+    "dream/resources/skills/thinking-out-loud/references/example.md",
 }
+ASSETS.update(_asset_sources)
 
 
 class DistributionAuditTests(unittest.TestCase):
@@ -29,7 +37,8 @@ class DistributionAuditTests(unittest.TestCase):
             wheel = Path(directory) / "dream-0.1.0-py3-none-any.whl"
             with zipfile.ZipFile(wheel, "w") as archive:
                 for name in sorted(ASSETS - set(missing)):
-                    archive.writestr(name, "fixture")
+                    content = (SCRIPT.parents[1] / _asset_sources[name]).read_bytes()
+                    archive.writestr(name, content)
                 archive.writestr("dream-0.1.0.dist-info/METADATA", "Name: dream\nVersion: 0.1.0\n")
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", UserWarning)
@@ -40,7 +49,7 @@ class DistributionAuditTests(unittest.TestCase):
             return result, wheel.read_bytes()
 
     def test_valid_package_and_json_report(self):
-        result, data = self.audit(["dream/memory/store.py", "dream/resources/skills/coding/SKILL.md"])
+        result, data = self.audit(["dream/memory/store.py", "dream/resources/skills/coding/audit-fixture.md"])
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report, {
@@ -51,10 +60,15 @@ class DistributionAuditTests(unittest.TestCase):
 
     def test_rejects_nested_private_directories(self):
         for part in (".codex", ".agents", ".codebase-memory", ".claude", ".remember",
-                     ".dream", ".git", "data", "var", "artifacts", "__pycache__"):
+                     ".dream", ".git", ".superpowers", "data", "var", "artifacts", "__pycache__"):
             with self.subTest(part=part):
                 result, _ = self.audit([f"dream/resources/{part}/canary.json"])
                 self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_allows_ordinary_certificate_assets(self):
+        result, _ = self.audit(["dream/resources/synthetic-public.crt",
+                                "dream/resources/synthetic-public.cer"])
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_rejects_foreign_metadata_namespaces(self):
         for name in ("foreign.dist-info/canary.json", "outside/foreign.dist-info/canary.json",
@@ -102,7 +116,8 @@ class DistributionAuditTests(unittest.TestCase):
 
     def test_rejects_runtime_file_types(self):
         for name in ("state.db", "state.sqlite", "state.sqlite3", "model.gguf",
-                     "model.safetensors", "model.onnx", "debug.log", "code.pyc", ".env.local"):
+                     "model.safetensors", "model.onnx", "debug.log", "code.pyc", ".env.local",
+                     "private.pem", "private.key"):
             with self.subTest(name=name):
                 result, _ = self.audit([f"dream/{name}"])
                 self.assertNotEqual(result.returncode, 0, result.stdout)

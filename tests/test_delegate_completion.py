@@ -147,10 +147,13 @@ async def test_later_bad_completion_retains_prior_effect_and_usage(tmp_path, mon
                          'usage': {'prompt_tokens': 20, 'completion_tokens': 7}})
     del b._client._p[1]
     text, failed = await b._run_subagent('worker', 'Do the fixture')
-    # 2026-10-02: the reply cut inside a tool call is asked once for its final report; that reply is cut the same
-    # way, so the run comes back marked incomplete after three requests (two of them with usage).
-    assert failed and len(effects) == 1 and len(b._client.posted) == 3
+    # 2026-10-02: the reply cut inside a tool call is asked for its final report. DREAM-556: before that it is
+    # asked once to make the call again in smaller pieces. Every reply here is cut the same way, so the run
+    # comes back marked incomplete after four requests (three of them with usage).
+    assert failed and len(effects) == 1 and len(b._client.posted) == 4
+    assert 'Make it again in smaller pieces' in str(b._client.posted[2]['messages'][-1]['content'])
+    assert 'Give your final report now' in str(b._client.posted[3]['messages'][-1]['content'])
     assert text.startswith('(incomplete: cut off again when asked for its final report)')
     assert 'no tools from a cut reply ran' in text
-    assert b._delegated_usage == {'prompt_tokens': 40, 'completion_tokens': 14}
+    assert b._delegated_usage == {'prompt_tokens': 60, 'completion_tokens': 21}
     assert events[-1].data['status'] == 'failed'

@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
+from . import longterm
 from .store import MemoryStore, ScopeError
 
 # The progressive-disclosure budget: N skills cost N short lines, nothing more.
@@ -162,8 +163,7 @@ def save_skill(
     slug: str | None = None,
     source_session: str | None = None,
 ) -> dict[str, Any]:
-    """Write a skill as a procedural memory. Returns the memory row, so the caller
-    can mirror it to markdown the same way ``remember`` does."""
+    """Publish the skill file and searchable row together; return the saved row."""
     skill = Skill(
         slug=slug or "",
         title=title,
@@ -173,13 +173,17 @@ def save_skill(
         verification=(verification or "").strip(),
         last_verified=_today(),
     )
-    return store.upsert_memory(
+    mem = store.upsert_memory(
         kind="procedural",
         title=title,
         body=render_body(skill),
         slug=slug,
         source_session=source_session,
+        persist_markdown=True,
     )
+
+    longterm.write_index()
+    return mem
 
 
 def patch_skill(
@@ -196,32 +200,41 @@ def patch_skill(
     salience included. ``None`` means "leave this section alone" — passing nothing
     but the slug is a re-verification, which just moves the last-verified marker.
     Returns None if there's no such memory."""
-    mem = store.get_memory(slug)
-    if mem is None:
-        return None
-    if not _in_scope(store, mem):
-        raise ScopeError(f"skill {slug!r}", mem.get("project") or "")
-    if mem["kind"] != "procedural":
-        raise ValueError(f"'{slug}' is a {mem['kind']} memory, not a skill.")
-    skill = parse_skill(slug, title or mem["title"], mem["body"])
-    if when_to_use is not None:
-        skill.when_to_use = when_to_use.strip()
-    if steps is not None:
-        skill.steps = _clean(steps)
-    if pitfalls is not None:
-        skill.pitfalls = _clean(pitfalls)
-    if verification is not None:
-        skill.verification = verification.strip()
-    # Amending a skill means someone just met it against reality again.
-    skill.last_verified = _today()
-    return store.upsert_memory(
-        kind="procedural",
-        title=skill.title,
-        body=render_body(skill),
-        slug=slug,
-        tags=mem.get("tags", ""),
-        salience=mem.get("salience", 1.0),
-    )
+    # Lock order is memory edit lock, then store/SQLite. No inference in this block.
+    with longterm.memory_edit_lock():
+        mem = store.get_memory(slug)
+        if mem is None:
+            return None
+        if not _in_scope(store, mem):
+            raise ScopeError(f"skill {slug!r}", mem.get("project") or "")
+        if mem["kind"] != "procedural":
+            raise ValueError(f"'{slug}' is a {mem['kind']} memory, not a skill.")
+        skill = parse_skill(slug, title or mem["title"], mem["body"])
+        if when_to_use is not None:
+            skill.when_to_use = when_to_use.strip()
+        if steps is not None:
+            skill.steps = _clean(steps)
+        if pitfalls is not None:
+            skill.pitfalls = _clean(pitfalls)
+        if verification is not None:
+            skill.verification = verification.strip()
+        # Amending a skill means someone just met it against reality again.
+        skill.last_verified = _today()
+        mem = store.upsert_memory(
+            kind="procedural",
+            title=skill.title,
+            body=render_body(skill),
+            slug=slug,
+            tags=mem.get("tags", ""),
+            salience=mem.get("salience", 1.0),
+            persist_markdown=True,
+            embed=False,
+        )
+
+    # Source-conditional embedding discards results if another writer has won.
+    store._store_embedding(mem["slug"], mem["title"], mem["body"], body_changed=False)
+    longterm.write_index()
+    return mem
 
 
 def _one_line(text: str, width: int) -> str:

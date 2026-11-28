@@ -5,8 +5,8 @@ in Chromium: the panel to the right of the chat with the page painted (a pixel o
 right, Preview | Code, close and the card, and that nothing took the focus.
 
 The driver process and its protocol are tests/test_chat_webkit.py's (`--driver` runs that module's driver here);
-this file adds the session with a registry. Skips without the GI bindings or `broadwayd`; run with the system
-Python (`run-sys.sh`). No model, no engine."""
+this file adds the session with a registry. Run with system Python and GI bindings on private Broadway
+or a configured X11 display. No model, no engine."""
 from __future__ import annotations
 
 import asyncio
@@ -20,7 +20,10 @@ import tempfile
 
 if __name__ == '__main__' and sys.argv[1:] == ['--driver']:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from dream.desktop import engine_controls
     from test_chat_webkit import driver
+    engine_controls.served_model = lambda: None
     sys.exit(driver())
 
 import pytest  # noqa: E402
@@ -30,18 +33,18 @@ from dream.gui.artifacts import ArtifactRegistry  # noqa: E402
 from dream.gui.bus import EventBus  # noqa: E402
 from dream.gui.server import StudioServer  # noqa: E402
 from dream.tools import context as tool_context  # noqa: E402
-from dream.tools.context import ToolContext, set_context, set_studio  # noqa: E402
+from dream.tools.context import ToolContext  # noqa: E402
 from test_chat_artifact_panel import COFFEE, Scripted  # noqa: E402
 from test_chat_webkit import WebKit  # noqa: E402
 
-pytestmark = pytest.mark.skipif(importlib.util.find_spec('gi') is None or shutil.which('broadwayd') is None,
-                                reason='System GTK/WebKit bindings and broadwayd required')
 SHOTS = Path(os.environ.get('DREAM_A1_SHOTS') or '/nonexistent')
 X11 = os.environ.get('DREAM_CHAT_WEBKIT_X11')
 
 
 @pytest.fixture
 async def desktop_build(tmp_path, monkeypatch):
+    if importlib.util.find_spec('gi') is None or (not X11 and shutil.which('broadwayd') is None):
+        pytest.skip('Requires system GTK/WebKit bindings and Broadway or a configured X11 display')
     monkeypatch.delenv('DREAM_DESKTOP_SESSION_FILE', raising=False)
     monkeypatch.setattr(preview_mod, 'display_render_node', lambda: None)
     ws = tmp_path / 'ws'
@@ -52,14 +55,16 @@ async def desktop_build(tmp_path, monkeypatch):
     srv = StudioServer(bus, on_prompt=prompts.append, session={'workspace': str(ws), 'provider': 'test', 'model': 'fixture',
                        'session_id': 'chat-test'}, artifacts=registry, follow_model_view=False)
     scripted = Scripted(srv, registry, ws)
-    set_context(ToolContext(store=None, working=None, browser=None,  # type: ignore[arg-type]
-                            session_id='s1', workspace=ws, emit=scripted.funnel))
-    preview_mod._PREVIEW = None
+    monkeypatch.setattr(tool_context, '_CTX', ToolContext(
+        store=None, working=None, browser=None,  # type: ignore[arg-type]
+        session_id='s1', workspace=ws, emit=scripted.funnel,
+    ))
+    monkeypatch.setattr(preview_mod, '_PREVIEW', None)
     url = await srv.start()
-    set_studio(srv)
+    monkeypatch.setattr(tool_context, '_STUDIO', srv)
     runtime = tempfile.mkdtemp(prefix='dream-wk-')
     os.chmod(runtime, 0o700)
-    env = {'HOME': os.environ.get('HOME', runtime), 'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LANG': 'C.UTF-8',
+    env = {'HOME': runtime, 'TMPDIR': runtime, 'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LANG': 'C.UTF-8',
            'XDG_RUNTIME_DIR': runtime, 'GDK_BACKEND': 'broadway', 'BROADWAY_DISPLAY': ':6', 'NO_AT_BRIDGE': '1',
            'PYTHONPATH': os.environ.get('PYTHONPATH', ''), 'PYTHONDONTWRITEBYTECODE': '1'}
     log = open(Path(runtime) / 'driver.log', 'wb')
@@ -67,15 +72,25 @@ async def desktop_build(tmp_path, monkeypatch):
     try:
         if X11:
             env.update(GDK_BACKEND='x11', DISPLAY=X11)
+            authority = os.environ.get('XAUTHORITY')
+            if authority is None:
+                default_authority = Path.home() / '.Xauthority'
+                if default_authority.is_file():
+                    authority = str(default_authority)
+            if authority:
+                env['XAUTHORITY'] = authority
         else:
-            display = subprocess.Popen(['broadwayd', '--unixsocket', str(Path(runtime) / 'http.socket'), ':6'],
+            # A helper display must not outlive the run that started it: a stopped or killed test run used to leave
+            # one behind every time (56 were found on 2026-11-19). setpriv has the kernel end it with its parent.
+            bound = [shutil.which('setpriv'), '--pdeathsig', 'TERM'] if shutil.which('setpriv') else []
+            display = subprocess.Popen(bound + ['broadwayd', '--unixsocket', str(Path(runtime) / 'http.socket'), ':6'],
                                        env=env, stdout=log, stderr=log)
             for _ in range(100):
                 if b'Listening on' in Path(log.name).read_bytes():
                     break
                 await asyncio.sleep(0.05)
             else:
-                pytest.skip('broadwayd did not start')
+                pytest.fail(Path(log.name).read_text(errors='replace') or 'broadwayd did not become ready')
         process = await asyncio.create_subprocess_exec(sys.executable, str(Path(__file__).resolve()), '--driver',
                                                        env=env, stdin=asyncio.subprocess.PIPE,
                                                        stdout=asyncio.subprocess.PIPE, stderr=log)
@@ -84,7 +99,13 @@ async def desktop_build(tmp_path, monkeypatch):
         base, _, token = url.partition('/#token=')
         await wk.call('connect', base=base, token=token, session_id='chat-test')
         await wk.call('focus')
-        await wk.wait("document.getElementById('stat')?.textContent === 'Ready' && document.documentElement.classList.contains('dream-native')")
+        await wk.wait(
+            "document.getElementById('stat')?.textContent === 'Ready'"
+            " && document.documentElement.classList.contains('dream-native')"
+            " && window.DREAM_SESSION?.session_id === 'chat-test'"
+        )
+        await wk.js("(document.getElementById('dream-nav-chat').click(), true)")
+        await wk.wait("document.documentElement.dataset.dreamView === 'chat'")
         yield srv, wk, scripted, prompts
     except BaseException:
         log.flush()
@@ -96,17 +117,19 @@ async def desktop_build(tmp_path, monkeypatch):
                 await asyncio.wait_for(wk.call('quit'), 5)
                 await asyncio.wait_for(process.wait(), 5)
             except Exception:
-                process.kill()
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                await process.wait()
         if display is not None:
             display.terminate(); display.wait(5)
         log.close()
-        set_studio(None)
-        tool_context._CTX = None
         await srv.stop()
         pv = preview_mod._PREVIEW
         if pv is not None:
             await pv.aclose()
-        preview_mod._PREVIEW = None
         shutil.rmtree(runtime, ignore_errors=True)
 
 
@@ -128,7 +151,7 @@ async def test_the_build_opens_the_panel_beside_the_chat_in_the_real_window(desk
     g0 = await wk.js(GEOMETRY)
     assert g0['view'] == 'chat' and not g0['panelShown'] and g0['inner'][0] >= 1000, g0
     await wk.js("""(() => { window.__slide = []; const p = document.getElementById('artpanel');
-      for(const k of ['transitionstart', 'transitionend']) p.addEventListener(k, e => { if(e.target === p && e.propertyName === 'transform') __slide.push([k, getComputedStyle(p).transform]); });
+      for(const k of ['transitionstart', 'transitionend']) p.addEventListener(k, e => { if(e.target === p && e.propertyName === 'opacity') __slide.push([k, getComputedStyle(p).opacity]); });
       return true; })()""")
     await scripted.turn('build a landing page for a coffee shop',
                         [('write_file', {'path': 'coffee-shop/index.html', 'content': COFFEE})])
@@ -143,8 +166,10 @@ async def test_the_build_opens_the_panel_beside_the_chat_in_the_real_window(desk
     assert g['title'] == 'Coffee Shop' and g['vn'] == 'v1', g
     assert g['active'] in ('input', 'BODY', None), g                                            # nothing took the focus
     slide = await wk.wait('__slide.length >= 2 && __slide')
-    assert slide[0][0] == 'transitionstart' and slide[0][1] not in ('none', 'matrix(1, 0, 0, 1, 0, 0)'), slide   # it came from the right
-    assert slide[-1][0] == 'transitionend' and g['transition'] == '0.2s', (slide, g)
+    # it fades in (the earlier slide from the right was replaced by the chat's later design) and ends fully shown
+    assert slide[0][0] == 'transitionstart' and float(slide[0][1]) < 1, slide
+    assert slide[-1][0] == 'transitionend' and float(slide[-1][1]) == 1, slide
+    assert g['transition'] == '0.18s' and g['transform'] == 'none', g
     # What was painted: the page's header (#6b3e26) inside the frame, and the chat's own surface left of the panel.
     fx, fy = g['frame']['x'] + 24, g['frame']['y'] + 24
     painted = (await wk.call('snapshot', path=str(Path(SHOTS if SHOTS.is_dir() else tmp_path) / 'webkit-chat-panel.png'),
@@ -283,3 +308,97 @@ async def test_the_nested_views_right_hand_pane_in_the_real_window(desktop_build
         await wk.call('snapshot', path=str(SHOTS / 'webkit-nested-map.png'))
     await wk.click('#nd-pane-workers')
     await wk.wait("document.documentElement.dataset.ndPane === 'workers' && !document.documentElement.classList.contains('understand-open')")
+
+
+async def frame_point(srv, wk, element_id):
+    """Where a real click lands on an element inside the panel's frame: the frame's box plus the element's in it."""
+    box = await wk.js("(() => { const r = document.querySelector('#artbody iframe').getBoundingClientRect(); return [r.x, r.y]; })()")
+    inner = await srv.ask_frame('eval', {'code': f"(() => {{ const r = document.getElementById('{element_id}').getBoundingClientRect();"
+                                                 " return [r.x + r.width / 2, r.y + r.height / 2]; })()"}, timeout=10)
+    return box[0] + inner[0], box[1] + inner[1]
+
+
+async def open_page(srv, wk, scripted, path, content):
+    await scripted.turn('write the report', [('write_file', {'path': path, 'content': content})])
+    await wk.wait("!!document.querySelector('#artbody iframe') && document.body.classList.contains('chat-art')")
+    await wk.wait("['none', 'matrix(1, 0, 0, 1, 0, 0)'].includes(getComputedStyle(document.getElementById('artpanel')).transform)")
+    await asyncio.sleep(0.3)
+
+
+REPORT = ("<!doctype html><html><head><meta charset='utf-8'><title>Status Report</title></head><body style='margin:24px'>"
+          "<h1 id='h'>Status Report</h1><p><a id='toc' href='#results'>Results</a> <a id='rel' href='details.html'>Details</a></p>"
+          "<div style='height:2000px'></div><h2 id='results'>Results</h2></body></html>")
+
+
+async def test_a_reports_own_links_keep_it_open_in_the_real_window(desktop_build, tmp_path):
+    """DREAM-297 in the engine the owner sees, with real clicks: a srcdoc page's links resolve against Studio's own
+    address, so "#results" or "details.html" loaded Studio's server into the frame and it went white, then closed.
+    An in-page link now moves within the page and a relative one goes nowhere; the report stays open."""
+    srv, wk, scripted, prompts = desktop_build
+    await open_page(srv, wk, scripted, 'status/index.html', REPORT)
+    await wk.call('click', **dict(zip('xy', await frame_point(srv, wk, 'toc'))))
+    await asyncio.sleep(0.5)
+    assert await srv.ask_frame('eval', {'code': '[location.href, scrollY > 0]'}, timeout=10) == ['about:srcdoc#results', True]
+    await srv.ask_frame('eval', {'code': '(scrollTo(0, 0), true)'}, timeout=10)
+    await wk.call('click', **dict(zip('xy', await frame_point(srv, wk, 'rel'))))
+    await asyncio.sleep(4)        # past the 3 s a document that left is given before its frame closes
+    assert await srv.ask_frame('eval', {'code': "[location.href, document.getElementById('h').textContent]"},
+                               timeout=10) == ['about:srcdoc#results', 'Status Report']
+    assert 'closed' not in await wk.js("document.getElementById('artnote').textContent")
+
+
+BUSY = ("<!doctype html><html><head><meta charset='utf-8'><title>Busy Report</title></head><body style='margin:24px'>"
+        "<h1>Busy Report</h1><p id='busy' onclick='for (const t = Date.now(); Date.now() - t < 60000;);'>Busy for a minute</p>"
+        "</body></html>")
+
+
+async def test_a_page_that_never_answers_is_closed_and_studio_comes_back(desktop_build, tmp_path):
+    """DREAM-297: a previewed page's script runs in Studio's own web process, so one that never returns froze all of
+    Studio and no click brought it back; the owner had to close Dream. After STUDIO_HANG_S without an answer the
+    window ends that process: the reconnect screen says why, and Reconnect brings Studio back."""
+    srv, wk, scripted, prompts = desktop_build
+    await open_page(srv, wk, scripted, 'busy/index.html', BUSY)
+    await wk.call('click', **dict(zip('xy', await frame_point(srv, wk, 'busy'))))
+    for _ in range(100):          # WebKit notices in about 3 s, then STUDIO_HANG_S
+        state = await wk.call('studio')
+        if state['stack'] == 'welcome':
+            break
+        await asyncio.sleep(0.25)
+    assert state['stack'] == 'welcome' and 'stopped responding' in state['welcome'], state
+    await wk.call('reconnect')
+    await wk.wait("document.getElementById('stat')?.textContent === 'Ready' && document.documentElement.classList.contains('dream-native')",
+                  timeout=15)
+    state = await wk.call('studio')
+    assert state['stack'] == 'web' and state['responsive'] and state['trusted'], state
+
+
+async def test_a_pdfs_pages_paint_in_the_real_window(desktop_build, monkeypatch, tmp_path):
+    """DREAM-431: WebKitGTK puts no PDF viewer in the panel, which is why a document showed only a card; the pages
+    Dream draws paint in the engine the owner sees, a portrait page and a landscape one each in its own shape."""
+    if not (shutil.which('pdfinfo') and shutil.which('pdftoppm')):
+        pytest.skip("Poppler's pdfinfo and pdftoppm are not installed")
+    from dream.gui import document_preview
+    from test_chat_artifact_kinds import shell
+    from test_document_preview import pdf_bytes
+
+    srv, wk, scripted, prompts = desktop_build
+    monkeypatch.setattr(document_preview, 'cache_dir', lambda: tmp_path / 'page-cache')
+    # The window opens on Home now; the panel beside the chat is the Chat view's.
+    await wk.js("(document.getElementById('dream-nav-chat')?.click(), true)")
+    await wk.wait("document.documentElement.dataset.dreamView === 'chat'")
+    await scripted.turn('write the brief', [], end=False)
+    await shell(scripted, {'papers/brief.pdf': pdf_bytes((600, 800), (800, 600), (600, 800))})
+    await wk.wait("document.querySelectorAll('#artbody .artpages img').length === 3", timeout=20)
+    await wk.wait("(() => { const i = document.querySelectorAll('#artbody .artpages img');"
+                  " return i[0].complete && i[0].naturalWidth >= 800 && i[1].complete && i[1].naturalWidth >= 800; })()",
+                  timeout=20)
+    boxes = await wk.js("[...document.querySelectorAll('#artbody .artpages img')].map(i => {"
+                        " const r = i.getBoundingClientRect(); return [r.width, r.height]; })")
+    print('WEBKIT PAGES:', boxes)
+    assert boxes[0][1] > boxes[0][0] > 0 and boxes[1][0] > boxes[1][1] > 0, boxes
+    assert await wk.js("document.querySelectorAll('#artbody .artfile, #artbody iframe').length") == 0
+    note = await wk.js("document.getElementById('artnote').textContent")
+    assert 'papers/brief.pdf' in note and '3 pages' in note, note
+    if SHOTS.is_dir():
+        await wk.call('snapshot', path=str(SHOTS / 'webkit-pdf-pages.png'))
+    scripted.end()

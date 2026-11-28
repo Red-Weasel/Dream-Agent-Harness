@@ -118,10 +118,13 @@ def test_catalog_keeps_duplicate_models_separate_and_never_queries_engine_per_fi
     monkeypatch.setattr(models, '_base_roots', lambda: [tmp_path])
     monkeypatch.setattr(picker, 'detect_providers', lambda: [])
     data = startup.catalog()
-    assert len(data['choices']) == 2 and len(data['auxiliary']) == 1
-    assert data['choices'][0]['display_name'] == data['choices'][1]['display_name']
-    assert data['choices'][0]['id'] != data['choices'][1]['id']
-    assert all(row['vision'] is None for row in data['choices'])
+    # The catalog always lists the subscription and API providers now (signed in or not); the local models are the
+    # rows with a file path.
+    local = [row for row in data['choices'] if row.get('path')]
+    assert len(local) == 2 and len(data['auxiliary']) == 1
+    assert local[0]['display_name'] == local[1]['display_name']
+    assert local[0]['id'] != local[1]['id']
+    assert all(row['vision'] is None for row in local)
     assert data['discovery']['roots'] == [str(tmp_path)]
 
 
@@ -198,7 +201,7 @@ async def test_explicit_browse_launch_rechecks_identity_and_guards(tmp_path, mon
         await startup.run(request, tmp_path / 'status.json')
     if defect is None:
         preflight.assert_called_once()
-        serve.assert_called_once_with(path, gpus=1, ctx=4096, options={})
+        serve.assert_called_once_with(path, gpus=1, ctx=4096, options={}, keep_hot=True)   # a model the owner loads stays loaded
         proc.terminate.assert_called_once()
     else:
         preflight.assert_not_called()
@@ -273,7 +276,8 @@ def test_stale_checkpoint_does_not_abort_provider_catalog(tmp_path, monkeypatch)
     monkeypatch.setattr(models, '_base_roots', lambda: [tmp_path])
     monkeypatch.setattr(picker, 'detect_providers', lambda: [SimpleNamespace(key='codex', label='ChatGPT', ready=True)])
     result = startup.catalog()
-    assert [row['id'] for row in result['choices']] == ['codex']
+    ids = [row['id'] for row in result['choices']]
+    assert 'codex' in ids and not any(row.get('path') for row in result['choices'])   # the providers are listed; the removed model is not
     assert result['unavailable'][0]['path'] == str(root)
     assert result['discovery']['unavailable_count'] == 1
 

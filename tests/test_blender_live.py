@@ -17,6 +17,7 @@ import stat
 import sys
 import time
 import uuid
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -72,7 +73,7 @@ def _never_touch_the_host_display():
 def _live_config(workspace: Path, *, env: dict | None = None) -> dict:
     entries, warnings = blender_live.managed_servers(workspace)
     assert entries and not warnings, warnings
-    cfg = dict(entries[0])
+    cfg = copy(entries[0])        # Dream's own entry, still of its own type: a plain dict with this name is refused
     assert cfg["args"][:3] == ["-I", "-m", "dream.media.blender_live"]
     # tests: the real launcher with the fake nested server, and Blender in background mode
     cfg["args"] = ["-I", str(FAKE_LAUNCHER), *cfg["args"][3:], "--background"]
@@ -99,10 +100,31 @@ async def _text(tool, args=None) -> tuple[str, bool]:
     return "".join(b.get("text", "") for b in result["content"]), bool(result["is_error"])
 
 
+_BEFORE: set[int] = set()       # every process that was already running when the current test began
+
+
+@pytest.fixture(autouse=True)
+def _only_this_tests_processes():
+    """Other Dream sessions on this machine have a Blender bridge of their own (the owner's open conversations had
+    five on 2026-11-20). What was running before a test started is not that test's and is not counted."""
+    _BEFORE.clear()
+    _BEFORE.update(int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit())
+    yield
+    # DREAM-680: and what this test started must be gone when it ends, or the leak would hide in the next test's
+    # "already running" set
+    deadline = time.monotonic() + 10
+    left = _bridges() + _blenders() + _nested_servers()
+    while left and time.monotonic() < deadline:
+        time.sleep(0.1)
+        left = _bridges() + _blenders() + _nested_servers()
+    _BEFORE.clear()
+    assert not left, f'processes this test started are still running: {left}'
+
+
 def _processes(marker: str) -> list[int]:
     found = []
     for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
+        if not entry.name.isdigit() or int(entry.name) in _BEFORE:
             continue
         try:
             if marker in (entry / "cmdline").read_bytes().decode("utf-8", "replace"):
@@ -723,7 +745,12 @@ async def test_when_the_bridge_dies_blender_and_the_display_die_with_it(workspac
             await asyncio.sleep(0.1)
         assert _blenders() == [] and _nested_servers() == [] and _private_folders() - folders == set()
         text, error = await _text({t.name: t for t in tools}["blender__get_scene_info"])
-        assert error and "failed" in text  # a clear error for the model, no silent host fallback
+        # Dream restarts a stopped server and says so; what it restarts is the sandboxed Blender again, never
+        # one on the host, and the model is told that what the old one held is gone.
+        assert not error and "Dream restarted the 'blender' MCP server before this call" in text
+        assert "is gone and must be set up again" in text and "confined to the workspace" in text
+        assert len(_bridges()) == 1 and len(_blenders()) == 1
+        assert any("had stopped; Dream restarted it" in w for w in clients.warnings)
     finally:
         await clients.stop()
 
@@ -922,7 +949,9 @@ async def test_a_real_session_start_opens_no_blender_and_no_display(tmp_path, mo
 
     def live(workspace):
         entries, warnings = real(workspace)
-        return [{**e, "args": ["-I", str(FAKE_LAUNCHER), *e["args"][3:], "--background"]} for e in entries], warnings
+        for e in entries:        # Dream's own entries, still of their own type, launched with the fake server
+            e["args"] = ["-I", str(FAKE_LAUNCHER), *e["args"][3:], "--background"]
+        return entries, warnings
 
     instance, ws, captured = await _start_engine_until_backend(tmp_path, monkeypatch, live=live, real_mcp=True)
     assert len(captured["bridges"]) == 1 and captured["blenders"] == [] and captured["nested"] == []

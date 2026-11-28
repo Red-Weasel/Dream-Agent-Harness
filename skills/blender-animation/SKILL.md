@@ -25,7 +25,7 @@ description: Create, animate, render or polish Blender scenes and existing .blen
    [scene and render checks](references/scene-checks.md) for motion, camera,
    material, lighting and recovery decisions. Keep existing IDs, collections,
    keyframes and assets that still serve the brief.
-5. Check a cheap still or short draft with `see` when available; verify timing
+5. Check a cheap still or short draft with `view_image` when available; verify timing
    through playback or sampled frames before expanding the render. Reuse valid
    frames when only encoding or delivery failed.
 6. Deliver the editable source and requested media with verified paths, format,

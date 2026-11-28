@@ -1,9 +1,9 @@
 /* Desktop Studio: a graphite work surface, cyan focus, violet identity.
    All rules are opt-in; the external Studio keeps its three-column layout. */
 .companion {
-  --bg:#141923; --bg2:#191f2b; --panel:#202838; --line:#323d50;
-  --fg:#edf2f7; --dim:#a5b0bf; --faint:#a5b0bf;
-  --cyan:#5ee7f2; --violet:#a995ff; --ok:#76dbba;
+  --bg:#000000; --bg2:#050505; --panel:#050505; --line:#303030;
+  --fg:#f2f2f2; --dim:#b8b8b8; --faint:#b8b8b8;
+  --cyan:#5ee7f2; --violet:#f0609e; --ok:#76dbba;
   --sans:"Adwaita Sans",Cantarell,"Noto Sans",system-ui,sans-serif;
   color-scheme:dark;
 }
@@ -26,7 +26,7 @@
 .companion .studio-nav button { background:none; border-color:transparent; color:var(--dim); }
 .companion .studio-nav button.selected { color:var(--fg); background:var(--line); border-color:var(--line); }
 .companion .nav-space { flex:1; }
-.companion #studio-count { display:inline-block; min-width:18px; margin-left:3px; padding:0 4px; border-radius:4px; background:var(--line); color:#e0d8ff; font-size:10px; }
+.companion #studio-count { display:inline-block; min-width:18px; margin-left:3px; padding:0 4px; border-radius:4px; background:var(--line); color:#f2f2f2; font-size:10px; }
 .companion .split { position:relative; flex-direction:column; min-width:0; overflow:hidden; }
 .companion #artpanel { position:relative; display:flex; width:100%; flex:1; min-height:0; border:0; background:var(--bg); overflow:hidden; }
 .companion .artbar { flex-wrap:wrap; gap:6px; padding:10px 12px; background:var(--bg); }
@@ -35,9 +35,9 @@
 .companion #artver { max-width:100px; padding:6px; min-height:32px; }
 .companion .seg { border-radius:6px; background:var(--bg2); }
 .companion .seg button { min-height:28px; padding:5px 10px; border:0; border-radius:0; color:var(--dim); }
-.companion .seg button.on { color:var(--cyan); background:#243a46; }
+.companion .seg button.on { color:var(--cyan); background:#101010; }
 .companion .artmode { box-sizing:border-box; margin:0; padding:5px 9px; opacity:1; }
-.companion .artmode.on { color:#e0d8ff; background:#383151; border-color:#8673ba; }
+.companion .artmode.on { color:#f2f2f2; background:#101010; border-color:#505050; }
 .companion .artclose { margin-left:auto; min-width:30px; background:none; border-color:transparent; font-size:18px; line-height:1; }
 .companion #artbody { margin:0 12px; border:1px solid var(--line); border-radius:7px; min-height:0; background:#fff; color-scheme:light; }
 .companion #artbody.code { background:var(--bg); color-scheme:dark; }
@@ -50,7 +50,7 @@
 .companion .studio-empty p { max-width:32ch; color:var(--dim); font-size:13px; line-height:1.7; margin:0; }
 .companion .empty-canvas { width:170px; max-height:130px; flex-shrink:0; stroke:var(--line-strong); stroke-width:1.5; }
 .companion .canvas-detail { stroke:var(--line); }
-.companion .canvas-accent { stroke:var(--violet); fill:#a995ff0d; }
+.companion .canvas-accent { stroke:var(--violet); fill:#f0609e0d; }
 .companion .canvas-cursor { stroke:var(--cyan); fill:var(--bg); }
 .companion .empty-formats { display:flex; gap:20px; margin-top:25px; color:var(--dim); font-size:11px; }
 .companion .empty-formats span::before { content:""; display:inline-block; width:4px; height:4px; background:var(--line-strong); border-radius:50%; margin:0 6px 2px 0; }
@@ -76,7 +76,7 @@
 .companion #rail.hide { display:none; }
 .companion #rail .tabs { gap:6px; padding-bottom:10px; border-bottom:1px solid var(--line); }
 .companion #rail .tabs button { min-height:32px; padding:6px 12px; font:12px var(--sans); }
-.companion #rail .tabs button.on { border-color:#8173a8; background:var(--raised); }
+.companion #rail .tabs button.on { border-color:#505050; background:var(--raised); }
 .companion .rail-h { font:600 12px var(--sans); text-transform:none; letter-spacing:0; color:var(--dim); padding-top:8px; }
 .companion .cp,.companion .card { padding:12px; border-radius:7px; }
 .companion .cp .lbl { font-size:12px; }.companion .cp .when { font-size:11px; }
@@ -88,7 +88,7 @@
 .companion .studio-notice > div { flex:1; min-width:0; }
 .companion .studio-notice strong { display:block; font-size:12px; font-weight:600; }
 .companion .studio-notice span { display:block; font-size:12px; line-height:1.5; color:var(--dim); overflow-wrap:anywhere; max-height:80px; overflow:auto; }
-.companion .error-notice { background:#36292f; border-color:#64424b; }
+.companion .error-notice { background:#131313; border-color:#232323; }
 .companion .error-notice strong { color:#ffc3c6; }
 .companion .studio-foot { display:flex; align-items:center; gap:12px; padding:7px 13px; border-top:1px solid var(--line); background:var(--bg2); }
 .companion .studio-foot > span { flex:1; color:var(--dim); font-size:11px; }
@@ -98,7 +98,7 @@
 .companion .composer { padding:8px 9px; gap:8px; border-radius:7px; }
 .companion .composer:focus-within { border-color:var(--cyan); }
 .companion #input { font:15px/1.6 var(--sans); min-width:0; max-height:110px; }
-.companion #send { color:#10242b; background:var(--cyan); border-color:var(--cyan); }
+.companion #send { color:#070707; background:var(--cyan); border-color:var(--cyan); }
 .companion footer .hint { font:10px var(--sans); color:var(--dim); }
 .companion #counts { display:none; }
 .companion .mention { font:11px/1.5 var(--sans); background:var(--raised); }
@@ -109,7 +109,7 @@
 .companion .qform :is(input[type=text],input[type=file],textarea) { max-width:100%; width:100%; padding:8px; background:var(--bg); border:1px solid var(--line-strong); border-radius:5px; color:var(--fg); font:13px var(--sans); }
 .companion .qform input[type=range] { width:75%; }
 .companion .qform .qsub { opacity:1; color:var(--dim); }
-.companion .qform .qacts button,.companion .dlcard a.go { display:inline-block; border:1px solid #8c7bb5; background:#44395e; color:var(--fg); font:500 12px var(--sans); padding:8px 12px; border-radius:5px; }
+.companion .qform .qacts button,.companion .dlcard a.go { display:inline-block; border:1px solid #505050; background:#101010; color:var(--fg); font:500 12px var(--sans); padding:8px 12px; border-radius:5px; }
 .companion .qform .qsvg { position:relative; }
 .companion .qform .qsvg input { position:absolute; width:1px; height:1px; opacity:0; }
 .companion .qform .qsvg input:focus-visible + .qsvgbox { outline:2px solid var(--cyan); outline-offset:3px; }
@@ -121,7 +121,7 @@
 .companion .vcard .ogrid { grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); }
 .companion .vcard pre { white-space:pre-wrap; overflow-wrap:anywhere; }
 .companion .vcard .hint { margin:5px 0; font:12px var(--sans); }
-.companion .vcard .rs button { background:#44395e; color:var(--fg); }
+.companion .vcard .rs button { background:#101010; color:var(--fg); }
 .companion .vcard button:focus-visible { outline:2px solid var(--cyan); outline-offset:3px; }
 .companion :is(#rail,#main,#artbody) { scrollbar-color:var(--line-strong) transparent; scrollbar-width:thin; }
 @media (max-width:540px) {
@@ -177,8 +177,8 @@
 #chat-mode { background:none; border:1px solid var(--line); color:var(--fg); font:inherit; }
 .companion footer .hint { align-items:center; flex-wrap:wrap; }
 .companion .studio-foot { display:none; }
-.companion #stop { border-color:#a995ff; color:#e4dcff; }
-.companion .permission-card { padding:16px; margin:16px 0; background:var(--raised); border:1px solid #8d80b8; border-radius:10px; }
+.companion #stop { border-color:#f0609e; color:#f2f2f2; }
+.companion .permission-card { padding:16px; margin:16px 0; background:var(--raised); border:1px solid #505050; border-radius:10px; }
 .companion .permission-card h3 { margin:0 0 8px; font-size:15px; }
 .companion .permission-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }
 @media (min-width:1000px) {
@@ -216,4 +216,4 @@
 #new-chat-ask div { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
 #new-chat-ask button { background:none; border:1px solid var(--line, var(--raised)); color:var(--fg); border-radius:8px;
   padding:6px 10px; font:inherit; cursor:pointer; }
-#new-chat-ask button[data-new="save"] { border-color:var(--violet, #8b5cf6); }
+#new-chat-ask button[data-new="save"] { border-color:var(--violet, #f0609e); }

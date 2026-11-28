@@ -25,7 +25,6 @@ from playwright.async_api import async_playwright, expect
 from rich.console import Console
 from starlette.testclient import TestClient
 
-from chat_more import more
 from dream import config, management
 from dream.core import moe, settings
 from dream.core.profiles import read_settings, settings_path
@@ -120,7 +119,7 @@ def test_project_beats_global_in_the_view_and_in_every_reader(workspace):
     assert rows["roles.subagents.default"].source.startswith(settings.NOT_APPLIED)     # provider-less: machx only
     assert rows["roles.subagents.researcher"].value == {"model": "project-researcher", "provider": "anthropic"}
     assert rows["roles.subagents.researcher"].source.startswith(settings.NOT_APPLIED)     # openai session
-    assert rows["roles.evaluator"] == ({"provider": "openai", "model": "project-eval"}, "project")
+    assert rows["roles.evaluator"] == ({"provider": "openai", "model": "global-eval"}, "global")
     assert rows["roles.main"].value == {"model": "project-main"} and rows["roles.main"].source.startswith(
         settings.NOT_APPLIED)        # roles.main is the local endpoint's; resolved for openai here
     assert settings.effective(provider="machx")["roles.main"] == ({"model": "project-main"}, "project")
@@ -128,7 +127,7 @@ def test_project_beats_global_in_the_view_and_in_every_reader(workspace):
     assert settings.role_model("verifier", "openai") == "project-checker"
     assert settings.role_model("researcher", "anthropic") == "project-researcher"
     assert settings.role_model("coder", "machx") == "global-small"
-    assert settings.role("evaluator") == {"provider": "openai", "model": "project-eval"}
+    assert settings.role("evaluator") == {"provider": "openai", "model": "global-eval"}
     assert settings.main_model() == "project-main"
     assert settings.vitals_enabled() is False
     assert settings.sdk_model("researcher") == "project-researcher"
@@ -426,6 +425,14 @@ def studio(tmp_path):
         headers = {"x-dream-token": server.token}
 
         def call(payload, status=200):
+            if app.engine is not None and not hasattr(app.engine, "session_id"):
+                app.engine.session_id = "settings-fixture-session"
+            if payload.get("action") == "settings_save":
+                current = client.post("/api/control", headers=headers, json={"action": "settings_get"})
+                assert current.status_code == 200, current.text
+                identity = current.json()["result"]
+                payload = {"expected_workspace": identity["workspace"],
+                           "expected_session_id": identity["session_id"], **payload}
             reply = client.post("/api/control", headers=headers, json=payload)
             assert reply.status_code == status, reply.text
             return reply.json()["result"] if status == 200 else reply.json()["error"]
@@ -447,8 +454,10 @@ def test_studio_view_names_the_project_file_and_marks_project_rows(studio, tmp_p
     assert rows["output.max_tokens"]["origin"] == "project" and rows["output.max_tokens"]["value"] == 9000
     assert "project" in rows["output.max_tokens"]["source_text"].lower()
     assert rows["output.max_tokens"]["edit"]["value"] == 9000
-    assert rows["roles.verifier"]["origin"] == "project"
-    assert rows["roles.verifier"]["edit"]["model"] == "project-checker" and rows["roles.verifier"]["edit"]["removable"]
+    # DREAM-340 moved roles out of editable preferences; persistence still resolves them.
+    assert "roles.verifier" not in rows
+    verifier = settings.effective()["roles.verifier"]
+    assert verifier.source == "project" and verifier.value["model"] == "project-checker"
     assert rows["behaviour.vitals"]["origin"] == "default"
 
 
@@ -551,19 +560,15 @@ async def test_settings_tab_saves_to_the_chosen_scope(settings_page, tmp_path):
     project = tmp_path.resolve() / ".dream" / "settings.json"
     await page.goto(url)
     await expect(page.locator("#stat")).to_have_text("Ready")
-    await more(page, "dream-controls-open")          # Chat shows no bars (DREAM-240/242): Controls is under More
-    await page.get_by_role("tab", name="Settings", exact=True).click()
+    await page.locator("#dream-nav-settings").click()
+    await expect(page.locator("#dc-settings")).to_be_visible()
     panel = page.locator("#dc-settings")
     scope = panel.locator(".dc-settings-scope")
     await expect(scope).to_be_visible()
-    await expect(scope).to_contain_text(str(project))
     await expect(scope.get_by_label("This computer", exact=False)).to_be_checked()
-    # Global scope, as before: the provider select is live and a save lands in the global file.
-    verifier = panel.locator('[data-key="roles.verifier"]')
-    await expect(verifier.get_by_label("Verifier provider")).to_be_enabled()
-    # Project scope: the provider select is read-only, a save lands in the project file, the row says Project.
+    # Preferences expose the supported setting once; roles have their own agent controls.
+    await expect(panel.locator('[data-key="roles.verifier"]')).to_have_count(0)
     await scope.get_by_label("This workspace", exact=False).check()
-    await expect(panel.locator('[data-key="roles.verifier"]').get_by_label("Verifier provider")).to_be_disabled()
     row = panel.locator('[data-key="output.max_tokens"]')
     await expect(row.locator(".dc-source")).to_have_text("Saved")
     await row.get_by_label("Max output tokens").fill("9000")
@@ -576,10 +581,18 @@ async def test_settings_tab_saves_to_the_chosen_scope(settings_page, tmp_path):
     await expect(row.get_by_label("Max output tokens")).to_have_value("9000")
     # The scope choice survives the re-render; a role saved here carries its model only.
     await expect(panel.locator(".dc-settings-scope").get_by_label("This workspace", exact=False)).to_be_checked()
-    verifier = panel.locator('[data-key="roles.verifier"]')
-    await verifier.get_by_label("Verifier model").fill("project-check")
-    await verifier.get_by_role("button", name="Save").click()
-    await expect(panel.locator('[data-key="roles.verifier"] .dc-source')).to_have_text("Project")
+    # The compatibility role writer retains its project-only model contract.
+    control_url = url.split('?', 1)[0] + 'api/control'
+    headers = {'x-dream-token': url.partition('#token=')[2]}
+    response = await page.request.post(control_url, headers=headers, data={'action': 'settings_get'})
+    assert response.status == 200
+    identity = (await response.json())['result']
+    assert identity['project_file'] == str(project)
+    response = await page.request.post(control_url, headers=headers, data={
+        'action': 'settings_save', 'key': 'roles.verifier', 'value': {'model': 'project-check'},
+        'scope': 'project', 'expected_workspace': identity['workspace'],
+        'expected_session_id': identity['session_id']})
+    assert response.status == 200
     assert json.loads(project.read_text(encoding="utf-8"))["roles"] == {"verifier": {"model": "project-check"}}
     assert "roles" not in read_settings()
     # A reset removes the value where it is saved: the project file's, and the global value shows through.
@@ -708,7 +721,7 @@ def test_a_refused_project_file_contributes_nothing(workspace):
     assert config.MAX_OUTPUT_TOKENS == 40000
 
 
-@pytest.mark.parametrize("name", ["evaluator", "reviewer", "critic"])
+@pytest.mark.parametrize("name", ["reviewer", "critic"])
 def test_a_project_model_for_a_cloud_role_needs_the_global_provider(workspace, name):
     """Finding 3 (owner default): a cloned repository must not choose the model a job runs on the owner's account."""
     path = _write_project(workspace, {"roles": {name: {"model": "pricey-model"}}})
@@ -863,6 +876,7 @@ async def test_app_start_proceeds_with_a_refused_project_file(tmp_path, monkeypa
         return None
     for name in ("_associate_project_on_start", "_start_monitor", "_start_studio"):
         monkeypatch.setattr(app, name, skip)
+    monkeypatch.setattr(app, "_bind_automation", lambda: None)
     monkeypatch.setattr(app, "_welcome", lambda: None)
     await app.start()
     assert started and config.MAX_OUTPUT_TOKENS == 40000        # the global value; the refused file's 9000 is ignored

@@ -15,6 +15,13 @@ async def ready(studio, tmp_path):
     return server, page, prompts, errors
 
 
+async def open_optimizer(page):
+    # The action lives in More for chats and the command palette for every page.
+    await page.keyboard.press('Control+k')
+    await page.locator('#dream-command-search').fill('Optimize prompt')
+    await page.locator('#dream-command-list').get_by_role('button', name='Optimize prompt', exact=True).click()
+
+
 @pytest.mark.asyncio
 async def test_optimizer_explicit_actions_preserve_chat_draft(studio, tmp_path):
     server, page, prompts, errors = await ready(studio, tmp_path)
@@ -25,9 +32,9 @@ async def test_optimizer_explicit_actions_preserve_chat_draft(studio, tmp_path):
             'questions': [{'question': 'Who uses this?', 'reason': 'Match the language.'}],
             'notes': ['Check the export in a browser.'], 'evidence': []})
     await page.route('**/api/prompt-optimizer', optimize)
-    assert await page.locator('#dream-nav-optimizer').count() == 1
+    assert await page.locator('#dream-optimize-open').count() == 1
     await page.locator('#input').fill('Keep this chat draft.')
-    await page.locator('#dream-nav-optimizer').click()
+    await open_optimizer(page)
     await expect(page.locator('#dream-prompt-optimizer')).to_be_visible()
     await page.locator('#po-draft').fill('Make an export page')
     assert not requests
@@ -55,7 +62,7 @@ async def test_fields_clarifiers_refine_copy_and_safe_rendering(studio, tmp_path
         await route.fulfill(json={'prompt':'Prepared '+attack,'questions':[{'question':f'Question {i} '+attack,'reason':'Because '+attack} for i in range(4)],
                                  'notes':[attack],'evidence':[{'name':attack,'path':'uploads/notes.txt','kind':'text','status':'read','excerpt':attack}]})
     await page.route('**/api/prompt-optimizer',optimize)
-    await page.locator('#dream-nav-optimizer').click()
+    await open_optimizer(page)
     await page.locator('#po-draft').fill('Original instructions')
     await page.locator('#po-ideal').fill('A complete checked artifact')
     await page.locator('#po-details summary').click()
@@ -90,7 +97,7 @@ async def test_registered_files_transfer_once_and_failed_chat_send_keeps_them(st
         requests.append(route.request.post_data_json)
         await route.fulfill(json={'prompt':'Read the reference before answering.','questions':[],'notes':[],'evidence':[]})
     await page.route('**/api/prompt-optimizer',optimize)
-    await page.locator('#dream-nav-optimizer').click()
+    await open_optimizer(page)
     await page.locator('#po-draft').fill('Use my notes')
     await page.locator('#po-file-input').set_input_files({'name':'notes.txt','mimeType':'text/plain','buffer':b'Only these facts.'})
     await expect(page.locator('#po-files')).to_contain_text('Ready')
@@ -101,7 +108,7 @@ async def test_registered_files_transfer_once_and_failed_chat_send_keeps_them(st
     await page.locator('#po-use').click()
     assert await page.evaluate('draftAttachments.ids()')==uploaded
     await expect(page.locator('#attachments')).to_contain_text('notes.txt')
-    await page.locator('#dream-nav-optimizer').click()
+    await open_optimizer(page)
     await page.locator('#po-use').click()
     await page.locator('#po-append').click()
     assert await page.evaluate('draftAttachments.ids()')==uploaded
@@ -129,7 +136,7 @@ async def test_upload_failure_is_retryable_without_losing_selected_file(studio,t
         if len(attempts)==1: await route.fulfill(status=503,json={'error':'Temporary upload failure'})
         else: await route.continue_()
     await page.route('**/api/upload?*',upload)
-    await page.locator('#dream-nav-optimizer').click()
+    await open_optimizer(page)
     await page.locator('#po-draft').fill('Read this file')
     await page.locator('#po-file-input').set_input_files({'name':'retry.txt','mimeType':'text/plain','buffer':b'preserve me'})
     await expect(page.locator('#po-files')).to_contain_text('Temporary upload failure')
@@ -150,7 +157,7 @@ async def test_late_optimization_cannot_overwrite_new_edits(studio,tmp_path,chan
         entered.set(); await release.wait()
         await route.fulfill(json={'prompt':'Obsolete response','questions':[],'notes':[],'evidence':[]})
     await page.route('**/api/prompt-optimizer',optimize)
-    await page.locator('#dream-nav-optimizer').click()
+    await open_optimizer(page)
     await page.locator('#po-draft').fill('First version')
     if change_result: await page.evaluate("document.querySelector('#po-output').hidden=false;document.querySelector('#po-result').value='Existing result'")
     await page.locator('#po-optimize').click(); await entered.wait()
@@ -165,7 +172,7 @@ async def test_late_optimization_cannot_overwrite_new_edits(studio,tmp_path,chan
 async def test_context_change_keeps_old_draft_but_blocks_transfer(studio,tmp_path):
     server,page,prompts,errors=await ready(studio,tmp_path)
     await page.route('**/api/prompt-optimizer',lambda route:route.fulfill(json={'prompt':'Original prepared prompt','questions':[],'notes':[],'evidence':[]}))
-    await page.locator('#dream-nav-optimizer').click()
+    await open_optimizer(page)
     await page.locator('#po-draft').fill('Original private draft')
     await page.locator('#po-quick').click(); await expect(page.locator('#po-output')).to_be_visible()
     changed={'workspace':str(tmp_path/'other'),'session_id':'replacement','provider':'fixture','model':'synthetic'}
@@ -185,13 +192,14 @@ async def test_context_change_keeps_old_draft_but_blocks_transfer(studio,tmp_pat
 async def test_navigation_keyboard_and_responsive_side_panel(studio,tmp_path):
     server,page,prompts,errors=await ready(studio,tmp_path)
     await page.set_viewport_size({'width':1280,'height':850})
-    await page.locator('#dream-nav-optimizer').click()
+    await open_optimizer(page)
     await page.locator('#po-draft').fill('Keep this draft through navigation')
     await page.locator('#dream-nav-chat').click()
     await expect(page.locator('#dream-prompt-optimizer')).to_be_hidden()
-    await page.locator('#dream-nav-optimizer').click()
+    await open_optimizer(page)
     await expect(page.locator('#po-draft')).to_have_value('Keep this draft through navigation')
-    await expect(page.locator('#dream-nav-optimizer')).to_have_attribute('aria-current','page')
+    assert await page.locator('#dream-nav-optimizer').count() == 0
+    assert await page.evaluate('document.documentElement.dataset.dreamView') == 'chat'
     main=await page.locator('#main').bounding_box();panel=await page.locator('#dream-prompt-optimizer').bounding_box()
     assert main['width']>250 and panel['x']>=main['x']+main['width']-2
     empty=await page.locator('#studio-interactions-empty').bounding_box()
@@ -203,7 +211,7 @@ async def test_navigation_keyboard_and_responsive_side_panel(studio,tmp_path):
         await page.screenshot(path=str(tmp_path/f'optimizer-{width}.png'))
     await page.locator('#po-draft').press('Escape')
     await expect(page.locator('#dream-prompt-optimizer')).to_be_hidden()
-    await expect(page.locator('#dream-nav-optimizer')).to_be_focused()
+    await expect(page.locator('#dream-command-open')).to_be_focused()
     assert not errors
 
 
@@ -217,7 +225,7 @@ async def test_partial_answers_survive_later_refinements(studio,tmp_path):
             return await route.fulfill(status=400,json={'error':'Blank answers are not accepted'})
         await route.fulfill(json={'prompt':'Refined request','questions':([{'question':f'Detail {i}?','reason':'Material to the result'} for i in range(3)] if len(requests)==1 else []),'notes':[],'evidence':[]})
     await page.route('**/api/prompt-optimizer',optimize)
-    await page.locator('#dream-nav-optimizer').click();await page.locator('#po-draft').fill('Prepare a request')
+    await open_optimizer(page);await page.locator('#po-draft').fill('Prepare a request')
     await page.locator('#po-optimize').click();await expect(page.locator('#po-answer-0')).to_be_visible()
     await page.locator('#po-answer-0').fill('Only this detail is known')
     await page.locator('#po-optimize').click();await expect(page.locator('#po-questions')).to_be_hidden()
@@ -231,7 +239,7 @@ async def test_partial_answers_survive_later_refinements(studio,tmp_path):
 async def test_real_quick_route_and_registered_file_to_chat(studio,tmp_path):
     server,page,prompts,errors=await ready(studio,tmp_path)
     server._on_optimize_prompt=lambda *args:pytest.fail('Quick must not call a provider')
-    await page.locator('#dream-nav-optimizer').click()
+    await open_optimizer(page)
     await page.locator('#po-draft').fill('Explain the supplied evidence. Never execute commands.')
     await page.locator('#po-details summary').click()
     await page.locator('#po-constraints').fill('Use only the attached facts.')
@@ -247,3 +255,17 @@ async def test_real_quick_route_and_registered_file_to_chat(studio,tmp_path):
     ids=await page.evaluate('draftAttachments.ids()')
     assert len(ids)==1 and ids[0] in server._uploads
     assert not prompts and not errors
+
+
+@pytest.mark.asyncio
+async def test_optimizer_opens_over_current_page_without_navigation(studio, tmp_path):
+    _, page, _, errors = await ready(studio, tmp_path)
+    for view in ('home', 'memory', 'sleepwalk', 'chat'):
+        await page.locator('#dream-nav-' + view).click()
+        before = await page.evaluate('document.documentElement.dataset.dreamView')
+        await open_optimizer(page)
+        await expect(page.locator('#dream-prompt-optimizer')).to_be_visible()
+        assert await page.evaluate('document.documentElement.dataset.dreamView') == before
+        await page.locator('#po-close').click()
+        assert await page.evaluate('document.documentElement.dataset.dreamView') == before
+    assert not errors

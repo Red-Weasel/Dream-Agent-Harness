@@ -42,7 +42,7 @@ def delegate_local_tool(*, model: str | None, limit: int | None, names: list[str
     description = (
         f"Run several scoped, self-contained sub-tasks on the local engine's {served}: each task is "
         f"{{subagent_type, prompt}} for one of the local sub-agents ({', '.join(names) or 'none'}). They run as workers "
-        f"the owner watches and steers in Nested Dream (stop, pause, message), {at_once}; the rest wait their turn, "
+        f"the owner watches and steers in Lucid Dream (stop, pause, message), {at_once}; the rest wait their turn, "
         "so send as many tasks as the job needs. The call returns every result together. Give each task everything "
         "it needs in its prompt. Needs a running local engine.")
 

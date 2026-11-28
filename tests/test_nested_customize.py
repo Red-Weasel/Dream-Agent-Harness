@@ -180,7 +180,7 @@ async def test_escape_closes_the_panel_wherever_the_focus_is_on_the_view(studio)
         await expect(btn).to_have_attribute('aria-expanded', 'false')
         # typing to the orchestrator: Escape closes the panel and leaves the words and the focus where they are
         await open_panel(page)
-        compose = page.locator('#nd-compose')
+        compose = page.locator('#input')
         await compose.click()
         await s.page.keyboard.type('draft')
         await s.page.keyboard.press('Escape')
@@ -287,7 +287,7 @@ async def test_a_stays_out_of_the_panel_and_toggles_the_drawer_from_inside_it(st
 # --- moved here from the P10 control's tests (gate P10 r1 #6) when Max agents replaced its segmented group: the
 #     segments it shared with Customize still keep their fill under the keyboard's focus and meet non-text contrast -------
 
-LOOK = """e => { const c = getComputedStyle(e); return {bg: c.backgroundColor, fg: c.color, offset: c.outlineOffset, style: c.outlineStyle}; }"""
+LOOK = """e => { const c = getComputedStyle(e); return {bg: c.backgroundColor, fg: c.color, offset: c.outlineOffset, style: c.outlineStyle, outline: c.outlineColor, outlineWidth: c.outlineWidth}; }"""
 
 
 def rgb(css):
@@ -295,9 +295,9 @@ def rgb(css):
     return {'r': r, 'g': g, 'b': b}
 
 
-async def test_a_pressed_segment_keeps_its_fill_under_focus_and_meets_non_text_contrast(studio):
-    """Keyboard focus must not repaint the pressed segment, nothing clips its focus ring, its fill stands at 3:1 or more
-    against the panel and the page, its text at 4.5:1, and the group keeps its rounded ends."""
+async def test_a_pressed_segment_keeps_its_selection_under_focus_and_meets_contrast(studio):
+    """Keyboard focus preserves the selected pink label on a neutral fill. Its visible state indicator has
+    3:1 contrast against the panel/page, text has 4.5:1 against its fill, and the focus ring stays unclipped."""
     from test_nested_contrast import _ratio
     async with studio() as s:
         page = await open_nested(s)
@@ -318,8 +318,14 @@ async def test_a_pressed_segment_keeps_its_fill_under_focus_and_meets_non_text_c
         assert await group.evaluate('g => getComputedStyle(g).overflow') == 'visible'           # nothing clips the ring
         panel_bg = await panel.evaluate('p => getComputedStyle(p).backgroundColor')
         page_bg = await s.page.evaluate("getComputedStyle(document.getElementById('dream-nested-page')).backgroundColor")
-        assert _ratio(rgb(rest['bg']), rgb(panel_bg)) >= 3 and _ratio(rgb(rest['bg']), rgb(page_bg)) >= 3, (rest, panel_bg, page_bg)
+        # The approved theme uses a pink label, not a solid accent fill, to identify the selected segment.
+        assert rest['fg'] == 'rgb(240, 96, 158)', rest
+        off = await group.locator('button[aria-pressed=false]').first.evaluate(LOOK)
+        assert off['fg'] != rest['fg'], (rest, off)
+        assert _ratio(rgb(rest['fg']), rgb(panel_bg)) >= 4.5 and _ratio(rgb(rest['fg']), rgb(page_bg)) >= 4.5, (rest, panel_bg, page_bg)
         assert _ratio(rgb(rest['fg']), rgb(rest['bg'])) >= 4.5, rest
+        assert focused['outline'] == 'rgb(240, 96, 158)' and float(focused['outlineWidth'].removesuffix('px')) >= 2, focused
+        assert _ratio(rgb(focused['outline']), rgb(panel_bg)) >= 3 and _ratio(rgb(focused['outline']), rgb(page_bg)) >= 3, (focused, panel_bg, page_bg)
         corners = await group.evaluate("""g => [...g.querySelectorAll('button')].map(b => { const c = getComputedStyle(b);
             return [c.borderTopLeftRadius, c.borderTopRightRadius]; })""")
         assert corners[0][0] != '0px' and corners[-1][1] != '0px' and corners[1] == ['0px', '0px'], corners   # the group's rounded ends

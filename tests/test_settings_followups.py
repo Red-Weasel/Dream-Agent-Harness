@@ -2,8 +2,8 @@
 
 1. An unusable Council file (var/moe.json) was silent: moe.load_config() returns None for it, so the saved Council
    was simply off. It stays off and the file is never rewritten, but Dream now says so, naming the file and the
-   offending entry: a note at session start (the terminal and Studio's bus, on every backend), a warning in
-   `dream settings check` and `/settings check`, and the Settings tab's Council section.
+   offending entry in explicit `dream settings check` and `/settings check` diagnostics and retained Council
+   helpers. DREAM-340 retired unsolicited Council startup/Preferences reads; these tests also protect that boundary.
 4. `dream settings check` and `/settings check` ask the local engine's /v1/models (settings design 3.5) whether the
    model each role runs on the engine is served -- a listed id, or the `root` (the model file's id) of exactly one
    listed server. An engine that does not answer is one line, never an error; a model it does not serve is a
@@ -31,9 +31,13 @@ from dream import config, management
 from dream.core import moe, settings
 from dream.core.profiles import settings_path
 from dream.core.providers import get_provider
+from dream.gui import settings_panel
 from dream.local import machx
 from dream.tui.app import App
-from test_settings_hardening import HOSTILE, _raw, _started_app, _system_texts, studio  # noqa: F401
+import test_settings_hardening
+from test_settings_hardening import HOSTILE, _raw, _started_app, _system_texts
+
+studio = test_settings_hardening.studio
 
 LEAD = "lead-model"
 UNROUTABLE = "http://127.0.0.1:1/v1"
@@ -91,6 +95,14 @@ def _app(provider="machx"):
 
 
 # --- 1. an unusable Council file is said, not silent ----------------------------------------------------------
+
+async def _start_without_council_read(app, monkeypatch):
+    # DREAM-340 parks the legacy Council UI and keeps startup independent of its
+    # saved roster. Diagnostics remain available when explicitly requested.
+    with monkeypatch.context() as patch:
+        patch.setattr(moe, "config_note", lambda *a, **kw: pytest.fail("Startup read the legacy Council"))
+        await app.start()
+    assert not any("Council" in text for text in _system_texts(app))
 
 # (what the file holds, the entry the report must name)
 BAD_COUNCILS = [
@@ -155,25 +167,25 @@ def test_a_hostile_unknown_key_is_shown_safely_and_bounded(council_file):
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "codex", "gemini", "grok"])
-async def test_the_start_note_names_the_file_and_the_entry_on_every_backend(tmp_path, monkeypatch, council_file,
+async def test_explicit_check_names_the_file_and_entry_after_quiet_start_on_every_backend(tmp_path, monkeypatch, council_file,
                                                                            provider):
     before = _council(council_file, {"orchestrator": "machx", "advisors": ["codex", "codex"]})
     app = _started_app(monkeypatch, tmp_path, provider, SimpleNamespace())
-    await app.start()
+    await _start_without_council_read(app, monkeypatch)
+    await app._command("/settings check")
     out = _flat(app.renderer.console.file.getvalue())
     assert str(council_file) in out and "advisors" in out and "Council is off" in out
-    assert any(str(council_file) in text and "advisors" in text for text in _system_texts(app))
     _untouched(council_file, before)
 
 
-async def test_the_openai_compatible_backend_gets_the_council_note_at_start_too(tmp_path, monkeypatch, council_file):
+async def test_openai_compatible_backend_reports_council_only_on_explicit_check(tmp_path, monkeypatch, council_file):
     from test_cache_friendly_head import FakeEngine, backend
     before = _council(council_file, {"orchestrator": "machx", "advisors": [], "legal_review": "no"})
     app = _started_app(monkeypatch, tmp_path, "machx", backend(FakeEngine(lead=[{"text": "ok"}]), model=LEAD))
-    await app.start()
+    await _start_without_council_read(app, monkeypatch)
+    await app._command("/settings check")
     out = app.renderer.console.file.getvalue()
     assert out.count(str(council_file)) == 1 and "legal_review" in out
-    assert sum(str(council_file) in text for text in _system_texts(app)) == 1
     _untouched(council_file, before)
 
 
@@ -191,7 +203,8 @@ async def test_no_start_note_for_an_absent_or_usable_council_file(tmp_path, monk
 async def test_a_hostile_council_file_cannot_reach_the_console_raw(tmp_path, monkeypatch, council_file):
     _council(council_file, {"orchestrator": "machx", "advisors": [], "k" + HOSTILE: 1})
     app = _started_app(monkeypatch, tmp_path, "anthropic", SimpleNamespace())
-    await app.start()
+    await _start_without_council_read(app, monkeypatch)
+    await app._command("/settings check")
     out = app.renderer.console.file.getvalue()
     assert "PWNED" in out and not _raw(out)
     assert all(not _raw(text) for text in _system_texts(app))
@@ -229,22 +242,17 @@ def test_the_tui_check_says_it_too(council_file):
     _untouched(council_file, before)
 
 
-def test_the_settings_tab_council_section_names_the_file_and_the_entry(studio, council_file):
+def test_preferences_omit_the_legacy_council_section_and_refuse_its_keys_with_an_unusable_file(studio, council_file):
     _, _, _, call = studio
     before = _council(council_file, {"orchestrator": "machx", "advisors": ["codex"],
                                      "advisor_efforts": {"codex": "invented"}})
     view = call({"action": "settings_get"})
-    section = next(s for s in view["sections"] if s["id"] == "council")
-    assert section["rows"] == []
-    assert str(council_file) in section["intro"] and "advisor_efforts.codex" in section["intro"]
-    assert "Council is off" in section["intro"] and "never rewrites" in section["intro"]
-    assert any(str(council_file) in w and "advisor_efforts.codex" in w for w in view["warnings"])
-    # The tab names the entry, never a value from the file (its rule since DREAM-143).
-    assert "invented" not in section["intro"] and not any("invented" in w for w in view["warnings"])
-    # A save aimed at the Council (a page loaded before the file broke) names the problem and writes nothing.
+    assert not any(s["id"] == "council" for s in view["sections"])
+    assert not any(str(council_file) in w for w in view["warnings"])
+    # A save aimed at the Council (a page loaded before DREAM-740) is refused by its key and writes nothing.
     error = call({"action": "settings_save", "key": "council.advisor.codex", "value": {"model": "m", "effort": ""}},
                  status=400)
-    assert "council.advisor.codex" in error and "advisor_efforts.codex" in error and "nothing was saved" in error
+    assert "council.advisor.codex" in error
     assert "invented" not in error
     _untouched(council_file, before)
 
@@ -252,8 +260,7 @@ def test_the_settings_tab_council_section_names_the_file_and_the_entry(studio, c
 def test_the_settings_tab_without_a_council_file_is_unchanged(studio, council_file):
     _, _, _, call = studio
     view = call({"action": "settings_get"})
-    section = next(s for s in view["sections"] if s["id"] == "council")
-    assert "no Council is saved yet" in section["intro"] and "Council panel" in section["intro"]
+    assert not any(s["id"] == "council" for s in view["sections"])
     assert not any("moe.json" in w for w in view["warnings"])
     assert not council_file.exists()
 
@@ -434,12 +441,15 @@ def _special(path, kind):
 
 
 @pytest.mark.parametrize("kind, what", [("fifo", "a FIFO"), ("directory", "a directory")])
-def test_a_special_council_file_is_a_note_and_never_hangs_the_start(tmp_path, monkeypatch, council_file, kind, what):
+def test_special_council_file_never_hangs_start_or_explicit_check(tmp_path, monkeypatch, council_file, kind, what):
     """Gate round 1, finding 1: a FIFO at var/moe.json hung every session start (the note's read blocked)."""
     _special(council_file, kind)
     app = _started_app(monkeypatch, tmp_path, "anthropic", SimpleNamespace())
+    async def start_and_check():
+        await _start_without_council_read(app, monkeypatch)
+        await app._command("/settings check")
     try:
-        finished, box = _in_thread(lambda: asyncio.run(app.start()), 10)
+        finished, box = _in_thread(lambda: asyncio.run(start_and_check()), 10)
     finally:
         _release(council_file)
     assert finished and "error" not in box, box
@@ -485,23 +495,24 @@ def test_the_settings_tab_survives_a_deeply_nested_council_file(studio, council_
     _, _, _, call = studio
     before = _council(council_file, "[" * 20000 + "]" * 20000)
     view = call({"action": "settings_get"})
-    section = next(s for s in view["sections"] if s["id"] == "council")
-    assert "nested too deeply" in section["intro"] and str(council_file) in section["intro"]
+    assert not any(s["id"] == "council" for s in view["sections"])
     error = call({"action": "settings_save", "key": "council.advisor.codex", "value": {"model": "m", "effort": ""}},
                  status=400)
-    assert "council.advisor.codex" in error and "nothing was saved" in error
+    assert "council.advisor.codex" in error
     _untouched(council_file, before)
 
 
-def test_the_settings_tab_names_the_council_file_when_the_settings_file_is_unusable_too(studio, council_file):
-    """Gate round 1, note 5: with runtime-settings.json unusable the tab shows only its error; the Council note is
-    part of it now."""
+def test_explicit_check_names_both_broken_files_while_preferences_show_their_own_error(studio, council_file):
     _, _, _, call = studio
     _write_global({"roles": {"verifier": {"model": ""}}})
     _council(council_file, {"orchestrator": "machx", "advisors": ["codex", "codex"]})
     view = call({"action": "settings_get"})
     assert view["ok"] is False and "roles.verifier" in view["error"]
-    assert str(council_file) in view["error"] and "the advisors entry is not valid" in view["error"]
+    assert str(council_file) not in view["error"]
+    report = settings.check()
+    assert not report["ok"] and any("roles.verifier" in error for error in report["errors"])
+    assert any(str(council_file) in warning and "advisors" in warning and "Council is off" in warning
+               for warning in report["warnings"])
 
 
 class _RawEngine:

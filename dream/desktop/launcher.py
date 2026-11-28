@@ -27,6 +27,74 @@ def gtk_python() -> str | None:
     return None
 
 
+def _silent_for(alive) -> float | None:
+    """Seconds since the window's main loop last wrote the time (DREAM-454); None when that is not known."""
+    import time
+    try:
+        return max(0.0, time.time() - float(Path(alive).read_text(encoding='utf-8')))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _reopen_after(code: int) -> bool:
+    """Whether the window is opened again after ending this way (DREAM-456)."""
+    import signal
+    from .crash_log import EXIT_FROZEN
+    crashed = {-int(s) for s in (signal.SIGSEGV, signal.SIGBUS, signal.SIGABRT, signal.SIGILL, signal.SIGFPE)}
+    return code == EXIT_FROZEN or code in crashed
+
+
+def _note_reopen() -> None:
+    import time
+    line = f"[dream desktop {time.strftime('%Y-%m-%d %H:%M:%S')}] opening the window again"
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except OSError:
+        pass
+    try:
+        from .. import config
+        with open(config.LOG_DIR / 'desktop-window.log', 'a', encoding='utf-8') as handle:
+            handle.write(line + '\n')
+    except Exception:
+        pass
+
+
+def _record_end(code: int, alive=None) -> None:
+    """DREAM-444: say how the window ended when it did not close normally. A window that is killed cannot log its
+    own end (twice by 2026-11-14 15:23 it vanished leaving neither its "main loop ended" line nor a crash trace in
+    the journal); the launcher always sees the exit status. One dated line on stderr (the journal, from the desktop
+    menu) and in var/logs/desktop-window.log."""
+    if code == 0:
+        return
+    import signal
+    import time
+    if code < 0:
+        try:
+            how = f'was killed by {signal.Signals(-code).name}'
+        except ValueError:
+            how = f'was killed by signal {-code}'
+    else:
+        how = f'exited with code {code}'
+    silent = _silent_for(alive) if alive is not None else None
+    if silent is not None:
+        # DREAM-454: a frozen window is what the desktop offers to "Force Quit"; one that was answering was ended
+        # from outside while healthy.
+        how += (f'; it had not answered for {silent:.0f} s (frozen: desktop-window-hang.log has where)'
+                if silent > 5 else '; it was answering until then')
+    line = f"[dream desktop {time.strftime('%Y-%m-%d %H:%M:%S')}] window {how}"
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except OSError:
+        pass
+    try:
+        from .. import config
+        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(config.LOG_DIR / 'desktop-window.log', 'a', encoding='utf-8') as handle:
+            handle.write(line + '\n')
+    except Exception:   # evidence only: never the reason a launch reports failure
+        pass
+
+
 def launch(args: list[str] | None = None) -> int:
     args = list(args or [])
     if args == ['--help']:
@@ -55,11 +123,36 @@ def launch(args: list[str] | None = None) -> int:
     env['PYTHONPATH'] = os.pathsep.join(filter(None, [root, env.get('PYTHONPATH')]))
     command = [interpreter, '-m', 'dream.desktop.window', '--python', sys.executable,
                '--cwd', os.getcwd(), '--', *args]
+    alive = None
+    try:   # DREAM-454: where the window's main loop writes the time; evidence only, never a reason not to start
+        from .. import config
+        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        alive = config.LOG_DIR / f'desktop-window-{os.getpid()}.alive'
+        env['DREAM_WINDOW_ALIVE'] = str(alive)
+    except Exception:
+        alive = None
     try:
-        # Ctrl+C in the launching terminal must not tear down a live PTY and
-        # bypass Dream's save/unload lifecycle. The GUI owns its own lifetime.
-        process = subprocess.Popen(command, env=env, start_new_session=True)
-        return process.wait()
+        import time
+        reopened = []
+        while True:
+            # Ctrl+C in the launching terminal must not tear down a live PTY and
+            # bypass Dream's save/unload lifecycle. The GUI owns its own lifetime.
+            process = subprocess.Popen(command, env=env, start_new_session=True)
+            code = process.wait()
+            _record_end(code, alive)
+            if alive is not None:
+                try:
+                    alive.unlink()
+                except OSError:
+                    pass
+            # DREAM-456: a window that ended itself because it was stuck, or that a fault in native code ended, is
+            # opened again: its conversations are still running in the background service. Not after a kill or a
+            # normal close, and at most three times in ten minutes.
+            reopened = [at for at in reopened if time.monotonic() - at < 600]
+            if not _reopen_after(code) or len(reopened) >= 3:
+                return code
+            reopened.append(time.monotonic())
+            _note_reopen()
     except KeyboardInterrupt:
         print('Dream Desktop is still open. Close its window to finish the session cleanly.', file=sys.stderr)
         return 130

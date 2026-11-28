@@ -41,7 +41,8 @@ MODELS = {   # (architecture, header identity, extra load controls, efforts, thi
     'mimo': ('mimo2', {'general.name': 'MiMo-V2.6-Flash-RL'}, ['prompt_cache'], (), True),
     'plain': ('llama', {'general.name': 'Some Llama'}, [], (), True),
 }
-NOTES = ['Context is a starting recommendation, not a calculated memory-fit maximum. Advanced can increase it; live '
+NOTES = ["No tested settings for this model on this machine yet; these are Dream's defaults.",      # DREAM-698
+         'Context is a starting recommendation, not a calculated memory-fit maximum. Advanced can increase it; live '
          'preflight and the engine still validate allocation.']
 
 
@@ -283,6 +284,77 @@ def test_use_recommendations_still_restores_the_cards_values(tmp_path):
     panel.reset_settings()
     assert panel.fields['temperature'][0].get_text() == '1.0' and panel.fields['parallel'][0].get_text() == '1'
     assert panel.card.get_visible() and panel.message.get_text().startswith('Recommendations restored.')
+    window.destroy()
+
+
+def test_a_field_changed_by_hand_is_marked_and_has_a_one_click_way_back(tmp_path):
+    """DREAM-698: as recommended, no row is marked; a changed row shows its way back; one click restores it."""
+    Gtk = _gtk()
+    window, panel = _render(Gtk, settings_for(tmp_path, 'qwen27'), width=1800)
+    assert set(panel.back_buttons) == set(panel.fields)
+    assert not any(button.get_visible() for button in panel.back_buttons.values())
+    panel.fields['parallel'][0].set_text('4')
+    back = panel.back_buttons['parallel']
+    assert back.get_visible() and 'Changed from the recommendation (1)' in back.get_tooltip_text()
+    assert back.get_accessible().get_name().startswith('Back to the recommendation: ')
+    panel.fields['temperature'][0].set_text('1.00')                      # the same setting, written differently
+    assert not panel.back_buttons['temperature'].get_visible()
+    panel.fields['temperature'][0].set_text('0.2')
+    assert panel.back_buttons['temperature'].get_visible()
+    back.clicked()
+    assert panel.fields['parallel'][0].get_text() == '1' and not back.get_visible()
+    assert panel.fields['temperature'][0].get_text() == '0.2'             # only the row that was clicked
+    cache = panel.fields['prompt_cache'][0]                               # a choice field goes back the same way
+    cache.set_active([row[0] for row in cache.get_model()].index('off'))
+    assert panel.back_buttons['prompt_cache'].get_visible()
+    panel.back_buttons['prompt_cache'].clicked()
+    assert cache.get_active_text() == 'on' and not panel.back_buttons['prompt_cache'].get_visible()
+    panel.reset_settings()                                                # Use recommendations: every row at once
+    assert not any(button.get_visible() for button in panel.back_buttons.values())
+    window.destroy()
+
+
+def test_a_saved_setting_that_differs_is_marked_from_the_start_and_the_reason_is_on_hover(tmp_path):
+    Gtk = _gtk()
+    settings = settings_for(tmp_path, 'qwen27')
+    reason = 'Engine: Request lanes decode together (docs/MODEL_SETTINGS.md, tested launch 2026-10-18)'
+    settings['sources'] = {**settings['sources'], 'parallel': reason}
+    settings['selection'] = {**settings['selection'], 'options': {**settings['selection']['options'], 'parallel': 3}}
+    window, panel = _render(Gtk, settings, width=1800)
+    assert reason in panel.fields['parallel'][0].get_tooltip_text()      # the why, without looking anything up
+    assert panel.back_buttons['parallel'].get_visible()                   # saved 3, recommended 1
+    assert [name for name, button in panel.back_buttons.items() if button.get_visible()] == ['parallel']
+    window.destroy()
+
+
+def test_lanes_that_hold_more_context_than_the_tested_launch_are_said_and_never_refused(tmp_path):
+    """DREAM-701: the owner's 27B with Parallel requests 3 and Sub-agent context 256,000 filled both cards. The screen
+    says so in one line before the load; inside the tested launch, and with no tested launch, it says nothing."""
+    Gtk = _gtk()
+    settings = settings_for(tmp_path, 'qwen27')
+    window, panel = _render(Gtk, settings, width=1800)
+    panel.fields['parallel'][0].set_text('3')
+    panel.fields['slot_ctx'][0].set_text('256000')
+    assert 'Heavy on card memory' not in panel.summary.get_text()        # no tested launch for this model: nothing said
+    window.destroy()
+    tested = settings_for(tmp_path, 'qwen27')
+    why = 'Engine: Tested (docs/MODEL_SETTINGS.md, tested launch 2026-10-18)'
+    options = {**tested['recommended']['options'], 'parallel': 8, 'slot_ctx': 60000}
+    tested['recommended'] = {**tested['recommended'], 'ctx': 222222, 'options': options}
+    tested['recommended_sources'] = {**tested['recommended_sources'], 'ctx': why, 'parallel': why, 'slot_ctx': why}
+    tested['selection'] = {'gpus': tested['selection']['gpus'], 'ctx': 256000,       # as he had saved it
+                           'options': {**tested['selection']['options'], 'parallel': 3, 'slot_ctx': 256000}}
+    window, panel = _render(Gtk, tested, width=1800)
+    said = panel.summary.get_text()                                         # said at open, before any field is touched
+    assert 'Heavy on card memory: 3 lanes hold 768,000 tokens of context in all (256,000 + 2 × 256,000).' in said
+    assert 'The tested launch for this model holds 642,222.' in said and 'It will load' in said
+    assert panel.start.get_sensitive()                                      # a warning, never a block
+    panel.back_buttons['slot_ctx'].clicked()                                # one click back to the tested 60,000
+    assert panel.fields['slot_ctx'][0].get_text() == '60000' and 'Heavy on card memory' not in panel.summary.get_text()
+    panel.fields['parallel'][0].set_text('16')                              # 256,000 + 15 x 60,000 is past it again
+    assert '16 lanes hold 1,156,000 tokens' in panel.summary.get_text()
+    panel.fields['parallel'][0].set_text('1')                               # one lane: its context is the whole of it
+    assert 'Heavy on card memory' not in panel.summary.get_text()
     window.destroy()
 
 

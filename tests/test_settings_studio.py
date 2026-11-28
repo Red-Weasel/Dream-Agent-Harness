@@ -1,9 +1,8 @@
 """DREAM-143 S2 (settings design P3, sections 3.2, 3.4, 3.5): the Settings tab of Studio's Controls dialog and its
 two actions, `settings_get` and `settings_save`, on the authenticated /api/control route beside `profile`.
 
-Every row the resolver (dream/core/settings.py effective()) reports appears once with a plain label, a one-line
-explanation, its value and its source; only settings `set_value`/`unset_value` can change are editable, a row the
-environment sets is read-only, a refused value names its key and writes nothing, and no secret reaches the page.
+DREAM-340 exposes editable preferences only; relocated roles and diagnostics remain in
+core effective settings, while validation, persistence and secret masking stay covered.
 No Engine, provider request, model or GPU: an App without a session and a real StudioServer on a free port.
 """
 from __future__ import annotations
@@ -21,6 +20,7 @@ from dream.core import moe, settings
 from dream.core.profiles import read_settings, settings_path
 from dream.core.providers import PROVIDERS
 from dream.environment import NUMERIC_SETTINGS
+from dream.gui import settings_panel
 from dream.gui.bus import EventBus
 from dream.gui.server import StudioServer
 from dream.local import machx
@@ -31,6 +31,9 @@ EDITABLE = {"output.max_tokens", "behaviour.vitals", "roles.subagents.default", 
             "roles.critic", "roles.evaluator", "roles.reviewer",      # the last three: S4 (DREAM-145)
             "behaviour.context_overflow", "behaviour.subagent_overflow",  # context management (DREAM-175)
             "behaviour.context_trigger", "behaviour.context_warning",
+            "behaviour.context_self_edit",
+            "behaviour.context_manager", "behaviour.context_schedule", "behaviour.context_target",
+            "behaviour.context_rewrite_at", "behaviour.context_rewrite_tokens", "behaviour.context_companion_model",
             "behaviour.response_style",                                   # response styles (DREAM-181)
             "nested.max_agents",                     # max agents (2026-10-01; the engine lanes are the load screen's)
             # owner 2026-10-13: every DREAM_* number and the profile's limits are saved from the tab too
@@ -75,6 +78,14 @@ def studio(tmp_path):
         headers = {"x-dream-token": server.token}
 
         def call(payload, status=200):
+            if app.engine is not None and not hasattr(app.engine, "session_id"):
+                app.engine.session_id = "settings-fixture-session"
+            if payload.get("action") == "settings_save":
+                current = client.post("/api/control", headers=headers, json={"action": "settings_get"})
+                assert current.status_code == 200, current.text
+                identity = current.json()["result"]
+                payload = {"expected_workspace": identity["workspace"],
+                           "expected_session_id": identity["session_id"], **payload}
             reply = client.post("/api/control", headers=headers, json=payload)
             assert reply.status_code == status, reply.text
             return reply.json()["result"] if status == 200 else reply.json()["error"]
@@ -100,58 +111,44 @@ def test_settings_actions_need_the_studio_token_and_this_origin(studio):
     assert view["ok"] is True and view["provider"] == "machx" and view["file"] == str(settings_path())
 
 
-def test_every_effective_row_appears_once_with_label_help_value_and_source(studio):
+def test_editable_preferences_appear_once_with_label_help_value_and_source(studio):
     _, _, _, call = studio
-    view = call({"action": "settings_get"})
-    keys = [row["key"] for section in view["sections"] for row in section["rows"]]
-    assert len(keys) == len(set(keys))
-    session = {"roles.main": {"provider": "machx", "model": None}}
-    for key in settings.effective(provider="machx", model=None, session=session):
-        assert key in keys, key
-    titles = [section["title"] for section in view["sections"]]
-    for title in ("Models & providers", "Roles", "Local engine layout", "Permissions & sandbox", "Media",
-                  "Output & reasoning", "Vitals", "Memory", "Privacy"):
-        assert title in titles, title
-    for section in view["sections"]:
-        assert section["id"] and section["intro"]
-        for row in section["rows"]:
-            assert row["label"] and row["help"] and row["label"] != row["key"], row
-            assert isinstance(row["display"], str) and row["display"], row
-            assert row["origin"] in ORIGINS and row["source"], row
-            assert isinstance(row["restart"], bool) and row["applies"], row
-            assert (row["edit"] is None) == bool(row["locked"]), row
+    view = call({'action': 'settings_get'})
     rows = _rows(view)
-    assert rows["output.max_tokens"]["origin"] == "default" and rows["output.max_tokens"]["value"] == 131072
-    assert rows["behaviour.vitals"]["display"] == "On" and rows["behaviour.vitals"]["restart"] is False
-    assert rows["output.max_tokens"]["restart"] is True
-    # The layout section renders dream.core.engine_layout.layout_view() read-only (DREAM-144): here the endpoint
-    # does not answer, and the view says so instead of offering a control that does nothing.
-    engine = next(s for s in view["sections"] if s["title"] == "Local engine layout")
-    assert engine["intro"].startswith("Which model runs on which card, read from the engine layout")
-    engine_rows = {row["key"]: row for row in engine["rows"]}
-    assert {"engine.endpoint", "engine.reachable", "engine.servers", "engine.main", "engine.notes"} <= set(engine_rows)
-    assert engine_rows["engine.reachable"]["display"] == "Off" and engine_rows["engine.servers"]["display"] == "[]"
-    assert all(row["edit"] is None and row["locked"] for row in engine["rows"])
+    assert sum(len(s['rows']) for s in view['sections']) == len(rows)
+    titles = {s['title'] for s in view['sections']}
+    assert {'Output & reasoning', 'Vitals'} <= titles
+    assert not titles & {'Models & providers', 'Roles', 'Council', 'Local engine layout', 'Permissions & sandbox', 'Media'}
+    for section in view['sections']:
+        assert section['id'] and section['intro']
+        for row in section['rows']:
+            assert row['label'] and row['help'] and row['label'] != row['key']
+            assert isinstance(row['display'], str) and row['display']
+            assert row['origin'] in ORIGINS and row['source']
+            assert isinstance(row['restart'], bool) and row['applies']
+            assert row['edit'] is not None and not row['locked']
+    assert rows['output.max_tokens']['origin'] == 'default'
+    assert rows['output.max_tokens']['value'] == 131072
+    assert rows['output.max_tokens']['restart'] is True
+    assert rows['behaviour.vitals']['display'] == 'On' and rows['behaviour.vitals']['restart'] is False
+    assert 'output.ceiling' not in rows and 'providers' not in view
 
 
-def test_only_settings_the_writer_accepts_are_editable(studio):
+def test_only_owned_editable_preferences_are_rendered(studio):
     _, _, _, call = studio
-    _write({"version": 1, "roles": {"subagents": {"researcher": {"model": "fixture-small"}}}})
-    rows = _rows(call({"action": "settings_get"}))
-    editable = {key for key, row in rows.items() if row["edit"] is not None}
-    assert editable == EDITABLE | {"roles.subagents.researcher"}
-    assert rows["behaviour.vitals"]["edit"] == {"kind": "switch"}
-    assert rows["output.max_tokens"]["edit"]["kind"] == "number"
-    assert rows["output.max_tokens"]["edit"]["min"] == settings.MIN_MAX_TOKENS
-    role = rows["roles.verifier"]["edit"]
-    assert role["kind"] == "role" and role["model"] == "" and role["provider"] == ""
-    assert set(role["providers"]) == {key for key, p in PROVIDERS.items() if p.kind == "openai"}
-    assert rows["roles.subagents.researcher"]["edit"]["model"] == "fixture-small"
-    assert rows["roles.subagents.researcher"]["edit"]["reset"] == "Use sub-agents default"
-    assert role["reset"] == "Use main model" and role["removable"] is False
-    assert rows["roles.main"]["edit"] is None and rows["profile"]["edit"] is None
-    view = call({"action": "settings_get"})
-    assert "researcher" in view["agents"] and not {"verifier", "filer"} & set(view["agents"])
+    _write({'version': 1, 'roles': {'subagents': {'researcher': {'model': 'fixture-small'}}}})
+    view = call({'action': 'settings_get'})
+    rows = _rows(view)
+    relocated = {'behaviour.response_style', 'nested.max_agents', 'overrides.context_limit',
+                 'overrides.output_tokens', 'overrides.idle_timeout_s'}
+    expected = {key for key in EDITABLE if not key.startswith('roles.') and key not in relocated}
+    assert set(rows) == expected
+    assert rows['behaviour.vitals']['edit'] == {'kind': 'switch'}
+    assert rows['output.max_tokens']['edit']['kind'] == 'number'
+    assert rows['output.max_tokens']['edit']['min'] == settings.MIN_MAX_TOKENS
+    assert view['relocated']['nested.max_agents']['edit']['kind'] == 'number'
+    assert settings.effective()['roles.subagents.researcher'].value == {'model': 'fixture-small'}
+    assert 'agents' not in view
 
 
 # --- round trip ---------------------------------------------------------------------------------------------
@@ -171,28 +168,33 @@ CHANGES = [
 ]
 
 
-def test_every_editable_control_round_trips_through_the_file(studio):
+def test_setting_and_compatibility_role_writers_round_trip_without_duplicate_ui(studio):
     _, _, _, call = studio
-    _write({"version": 1, "profile": "lean", "keep": {"unknown": "section"}})
+    _write({'version': 1, 'profile': 'lean', 'keep': {'unknown': 'section'}})
     for key, value, stored, shown in CHANGES:
-        result = call({"action": "settings_save", "key": key, "value": value})
-        assert result["key"] == key and result["applies"], result
+        result = call({'action': 'settings_save', 'key': key, 'value': value})
+        assert result['key'] == key and result['applies']
         assert stored(read_settings()), (key, read_settings())
-        row = _rows(result["settings"])[key]
-        assert row["origin"] == "global" and shown in row["display"], row
-        assert _rows(call({"action": "settings_get"}))[key]["display"] == row["display"]
-    saved = read_settings()
-    assert saved["profile"] == "lean" and saved["keep"] == {"unknown": "section"}
-    # A role's provider can be cleared again; the model stays.
-    call({"action": "settings_save", "key": "roles.filer", "value": {"model": "fixture-notes", "provider": ""}})
-    assert read_settings()["roles"]["filer"] == {"model": "fixture-notes"}
-    # Removing each one (value null) returns it to its default and empties its section.
+        effective = settings.effective()[key]
+        assert effective.source == 'global'
+        if key.startswith('roles.'):
+            assert key not in _rows(result['settings'])
+            assert shown in str(effective.value)
+        else:
+            row = _rows(result['settings'])[key]
+            assert row['origin'] == 'global' and shown in row['display']
+            assert _rows(call({'action': 'settings_get'}))[key]['display'] == row['display']
+    assert read_settings()['profile'] == 'lean' and read_settings()['keep'] == {'unknown': 'section'}
+    call({'action': 'settings_save', 'key': 'roles.filer', 'value': {'model': 'fixture-notes', 'provider': ''}})
+    assert read_settings()['roles']['filer'] == {'model': 'fixture-notes'}
     for key, *_ in CHANGES:
-        result = call({"action": "settings_save", "key": key, "value": None})
-        assert _rows(result["settings"])[key]["origin"] == "default" if key in EDITABLE else \
-            key not in _rows(result["settings"])
+        result = call({'action': 'settings_save', 'key': key, 'value': None})
+        effective = settings.effective()
+        assert key not in effective or effective[key].source == 'default'
+        if key.startswith('roles.'):
+            assert key not in _rows(result['settings'])
     saved = read_settings()
-    assert not {"output", "behaviour", "roles"} & set(saved) and saved["keep"] == {"unknown": "section"}
+    assert not {'output', 'behaviour', 'roles'} & set(saved) and saved['keep'] == {'unknown': 'section'}
 
 
 def test_a_vitals_change_reaches_the_running_backend(studio):
@@ -203,9 +205,24 @@ def test_a_vitals_change_reaches_the_running_backend(studio):
     assert backend.vitals is False
     view = call({"action": "settings_get"})
     assert view["model"] == "fixture-model"
-    assert _rows(view)["roles.main"]["origin"] == "session" and "fixture-model" in _rows(view)["roles.main"]["display"]
+    assert "roles.main" not in _rows(view)
+    provider, model, session = app._settings_session()
+    main = settings.effective(provider=provider, model=model, session=session)["roles.main"]
+    assert main.source == "session" and main.value["model"] == "fixture-model"
     call({"action": "settings_save", "key": "behaviour.vitals", "value": None})
     assert backend.vitals is True
+
+
+def test_context_self_edit_switch_reaches_the_live_backend_without_starting_a_model(studio):
+    from test_cache_friendly_head import FakeEngine, backend as make_backend
+    app, _, _, call = studio
+    backend = make_backend(FakeEngine())
+    app.engine = SimpleNamespace(provider=SimpleNamespace(key='machx'), model='fixture-model', backend=backend)
+    view = call({'action': 'settings_get'})
+    assert _rows(view)['behaviour.context_self_edit']['edit']['kind'] == 'switch'
+    for enabled in (True, False):
+        call({'action': 'settings_save', 'key': 'behaviour.context_self_edit', 'value': enabled})
+        assert backend._context_policy['context_self_edit'] is enabled
 
 
 def test_a_session_value_is_shown_as_the_session_s(studio, monkeypatch):
@@ -218,18 +235,18 @@ def test_a_session_value_is_shown_as_the_session_s(studio, monkeypatch):
 
 # --- read-only rows, validation, masking ---------------------------------------------------------------------
 
-def test_environment_rows_are_read_only_and_a_save_is_refused(studio, monkeypatch):
+def test_environment_locked_preferences_are_hidden_and_save_still_refused(studio, monkeypatch):
     _, _, _, call = studio
-    monkeypatch.setenv("DREAM_MAX_TOKENS", "9000")
-    monkeypatch.setenv("DREAM_SUBAGENT_ROUNDS", "40")
-    _write({"version": 1, "output": {"max_tokens": 50000}})
+    monkeypatch.setenv('DREAM_MAX_TOKENS', '9000')
+    monkeypatch.setenv('DREAM_SUBAGENT_ROUNDS', '40')
+    _write({'version': 1, 'output': {'max_tokens': 50000}})
     before = _file_bytes()
-    rows = _rows(call({"action": "settings_get"}))
-    for key, name in (("output.max_tokens", "DREAM_MAX_TOKENS"), ("numeric.subagent_rounds", "DREAM_SUBAGENT_ROUNDS")):
-        row = rows[key]
-        assert row["origin"] == "env" and row["edit"] is None and name in row["locked"], row
-    error = call({"action": "settings_save", "key": "output.max_tokens", "value": 30000}, status=400)
-    assert "output.max_tokens" in error and "DREAM_MAX_TOKENS" in error
+    rows = _rows(call({'action': 'settings_get'}))
+    effective = settings.effective()
+    for key, name in [('output.max_tokens', 'DREAM_MAX_TOKENS'), ('numeric.subagent_rounds', 'DREAM_SUBAGENT_ROUNDS')]:
+        assert key not in rows and name in effective[key].source
+    error = call({'action': 'settings_save', 'key': 'output.max_tokens', 'value': 30000}, status=400)
+    assert 'output.max_tokens' in error and 'DREAM_MAX_TOKENS' in error
     assert _file_bytes() == before
 
 
@@ -282,24 +299,21 @@ def test_secrets_never_reach_the_page(studio, monkeypatch):
     for secret in ("sk-fixture-value-0001", "fixture-pass-0002", "fixture-user", "fixture-value-0003",
                    "fixture-value-0004", server.token):
         assert secret not in text, secret
-    providers = {row["id"]: row for row in reply.json()["result"]["providers"]}
-    assert providers["openai"]["credential"] == "set in OPENAI_API_KEY (hidden)"
-    assert providers["xai"]["credential"] == "not set (XAI_API_KEY)"
-    assert providers["xai"]["endpoint"] == "https://api.example/v1"
-    assert providers["machx"]["credential"] == "not needed"
-    rows = _rows(reply.json()["result"])
-    assert rows["roles.summarizer"]["origin"] == "not-applied" and rows["roles.summarizer"]["edit"] is None
+    view = reply.json()['result']
+    assert 'providers' not in view
+    assert not any(key.startswith('roles.') for key in _rows(view))
+    assert 'roles.summarizer' in settings.effective()
 
 
-def test_roles_the_session_does_not_apply_say_so(studio):
+def test_nonapplicable_role_resolution_remains_available_outside_settings_page(studio):
     app, _, _, call = studio
-    app.provider = "openai"
-    _write({"version": 1, "roles": {"verifier": {"model": "fixture-check"}}})
-    view = call({"action": "settings_get"})
-    row = _rows(view)["roles.verifier"]
-    assert row["origin"] == "not-applied" and "machx only" in row["source"]
-    assert row["edit"] is not None       # still editable: the file is what it changes
-    assert any("roles.verifier" in warning for warning in view["warnings"])
+    app.provider = 'openai'
+    _write({'version': 1, 'roles': {'verifier': {'model': 'fixture-check'}}})
+    view = call({'action': 'settings_get'})
+    row = settings.effective(provider='openai')['roles.verifier']
+    assert 'machx only' in row.source and row.value == {'model': 'fixture-check'}
+    assert 'roles.verifier' not in _rows(view)
+    assert not any('roles.verifier' in warning for warning in view['warnings'])
 
 
 # --- the tab in a browser -------------------------------------------------------------------------------------
@@ -317,6 +331,7 @@ async def settings_page(tmp_path, monkeypatch):
             browser = await playwright.chromium.launch(headless=True, args=["--disable-gpu"])
             page = await browser.new_page(viewport={"width": 800, "height": 900}, reduced_motion="reduce")
             page.set_default_timeout(5000)
+            await page.route("**/api/accounts", lambda r: r.fulfill(json={"accounts": [], "api_keys": []}))
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             yield page, url.replace("/#", "/?companion=1#"), errors
@@ -335,22 +350,20 @@ async def test_settings_tab_renders_sources_edits_round_trip_and_errors_are_inli
     await page.goto(url)
     await expect(page.locator("#stat")).to_have_text("Ready")
     await more(page, "dream-controls-open")          # Chat shows no bars (DREAM-240/242): Controls is under More
-    await page.get_by_role("tab", name="Settings", exact=True).click()
+    await page.get_by_role("tab", name="General", exact=True).click()
     panel = page.locator("#dc-settings")
     await expect(panel.get_by_role("heading", name="Output & reasoning")).to_be_visible()
-    for title in ("Models & providers", "Roles", "Local engine layout", "Permissions & sandbox", "Vitals", "Privacy"):
-        await expect(panel.get_by_role("heading", name=title, exact=True)).to_be_visible()
+    for title in ("Models & providers", "Roles", "Local engine layout", "Permissions & sandbox", "Media"):
+        await expect(panel.get_by_role("heading", name=title, exact=True)).to_have_count(0)
 
     # Saved value, its source badge, and the restart badge.
     row = panel.locator('[data-key="output.max_tokens"]')
     await expect(row.locator(".dc-source")).to_have_text("Saved")
     await expect(row.locator(".dc-restart")).to_be_visible()
     await expect(row.get_by_label("Max output tokens")).to_have_value("50000")
-    # An environment row: read-only with the variable named.
-    env_row = panel.locator('[data-key="numeric.subagent_rounds"]')
-    await expect(env_row.locator(".dc-source")).to_have_text("Environment")
-    await expect(env_row).to_contain_text("DREAM_SUBAGENT_ROUNDS")
-    assert await env_row.locator("input,select,button").count() == 0
+    # Environment-owned values stay effective but do not create inactive editors.
+    await expect(panel.locator('[data-key="numeric.subagent_rounds"]')).to_have_count(0)
+    assert settings.effective()['numeric.subagent_rounds'].value == 40
 
     # Owner 2026-10-13: a DREAM_* number without its variable set is edited here, decimals included.
     penalty = panel.locator('[data-key="numeric.frequency_penalty"]')
@@ -379,37 +392,26 @@ async def test_settings_tab_renders_sources_edits_round_trip_and_errors_are_inli
     await expect(row.get_by_label("Max output tokens")).to_be_focused()
     assert read_settings()["output"]["max_tokens"] == 60000
 
-    # The vitals switch and a role save through the same path.
+    # The remaining vitals switch uses the validated writer.
+    await panel.locator('[data-section="vitals"] > summary').click()
     vitals = panel.locator('[data-key="behaviour.vitals"]').get_by_role("switch")
     await expect(vitals).to_have_attribute("aria-checked", "true")
     await vitals.click()
     await expect(panel.locator('[data-key="behaviour.vitals"]').get_by_role("switch")).to_have_attribute("aria-checked", "false")
     assert read_settings()["behaviour"]["vitals"] is False
-    verifier = panel.locator('[data-key="roles.verifier"]')
-    await verifier.get_by_label("Verifier model").fill("fixture-check")
-    await verifier.get_by_role("button", name="Save").click()
-    await expect(panel.locator('[data-key="roles.verifier"] .dc-source')).to_have_text("Saved")
-    assert read_settings()["roles"]["verifier"] == {"model": "fixture-check"}
-    await panel.locator('[data-key="roles.verifier"]').get_by_role("button", name="Use main model").click()
-    await expect(panel.locator('[data-key="roles.verifier"] .dc-source')).to_have_text("Default")
-    assert "roles" not in read_settings()
-    # One sub-agent type gets its own row.
-    await panel.get_by_label("Sub-agent type").select_option("researcher")
-    await panel.get_by_label("Sub-agent model").fill("fixture-small")
-    await panel.get_by_role("button", name="Add", exact=True).click()
-    await expect(panel.locator('[data-key="roles.subagents.researcher"] .dc-source')).to_have_text("Saved")
-    assert read_settings()["roles"]["subagents"]["researcher"] == {"model": "fixture-small"}
+    await expect(panel.locator('[data-key^="roles."]')).to_have_count(0)
+    assert 'roles' not in read_settings()
 
     await _no_overflow(page)
     await page.screenshot(path=str(tmp_path / "settings-tab-800.png"))
     await page.set_viewport_size({"width": 480, "height": 800})
     await _no_overflow(page)
-    # Keyboard: the tab strip reaches Settings with End and leaves it with ArrowLeft.
-    await page.get_by_role("tab", name="Runtime", exact=True).focus()
+    # Keyboard: End reaches Advanced; Home returns to General.
+    await page.get_by_role("tab", name="Advanced", exact=True).focus()
     await page.keyboard.press("End")
-    await expect(page.get_by_role("tab", name="Settings", exact=True)).to_be_focused()
-    await page.keyboard.press("ArrowLeft")
-    await expect(page.get_by_role("tab", name="Learn", exact=True)).to_be_focused()
+    await expect(page.get_by_role("tab", name="Advanced", exact=True)).to_be_focused()
+    await page.keyboard.press("Home")
+    await expect(page.get_by_role("tab", name="General", exact=True)).to_be_focused()
     assert errors == []
 
 
@@ -426,8 +428,9 @@ def test_secrets_are_masked_by_key_and_urls_lose_their_query(studio, monkeypatch
         assert secret not in reply.text, secret
     view = reply.json()["result"]
     rows = _rows(view)
-    assert rows["roles.api_key"]["display"] == "hidden" and rows["roles.api_key"]["value"] == "hidden"
-    assert {row["id"]: row for row in view["providers"]}["openai"]["endpoint"] == "https://api.example/v1"
+    assert 'roles.api_key' not in rows and 'providers' not in view
+    assert settings_panel._mask('fixture-value-0012', 'roles.api_key') == 'hidden'
+    assert settings_panel._mask('https://api.example/v1?api_key=fixture-value-0011#frag', 'endpoint') == 'https://api.example/v1'
     # A key that only looks like a secret word inside it is not masked.
     assert rows["output.max_tokens"]["display"] == "131,072"
 
@@ -460,34 +463,39 @@ def test_inline_errors_are_plain_words(studio, key, value):
     assert key in error and "'" not in error and "Traceback" not in error, error
 
 
-def test_saved_max_tokens_needs_a_restart_and_the_ceiling_shows_the_running_value(studio, monkeypatch):
-    _, _, _, call = studio
-    monkeypatch.setattr(config, "MAX_OUTPUT_TOKENS", 30000)
-    _write({"version": 1, "overrides": {"output_tokens": 200000}, "output": {"max_tokens": 50000}})
-    rows = _rows(call({"action": "settings_get"}))
-    assert rows["output.max_tokens"]["restart_label"] == "Restart Dream"
-    assert rows["output.max_tokens"]["applies"].startswith("When Dream starts")
-    assert rows["output.max_tokens"]["value"] == 50000                   # what is saved
-    assert rows["output.ceiling"]["value"] == 30000                      # what this running Dream uses
-    result = call({"action": "settings_save", "key": "output.max_tokens", "value": 60000})
-    assert "restart" in result["applies"].lower()
-    assert _rows(result["settings"])["output.ceiling"]["value"] == 30000
-    # A /maxtokens value is what runs.
-    monkeypatch.setattr(config, "MAX_OUTPUT_TOKENS_OVERRIDE", 20000)
-    assert _rows(call({"action": "settings_get"}))["output.ceiling"]["value"] == 20000
-
-
-def test_warnings_are_plain_words(studio):
+def test_saved_limit_restart_and_effective_ceiling_survive_hidden_diagnostics(studio, monkeypatch):
     app, _, _, call = studio
-    app.provider = "openai"
-    _write({"version": 1, "roles": {"verifier": {"model": "fixture-check"}, "summarizer": {"model": "fixture-small"}}})
-    warnings = call({"action": "settings_get"})["warnings"]
-    assert warnings and not any(word in " ".join(warnings) for word in ("#71", "/v1/models", "backend", "machx only"))
-    assert any("Verifier" in w and "MachX" in w for w in warnings)
-    assert any("roles.summarizer" in w for w in warnings)
+    monkeypatch.setattr(config, 'MAX_OUTPUT_TOKENS', 30000)
+    _write({'version': 1, 'overrides': {'output_tokens': 200000}, 'output': {'max_tokens': 50000}})
+    rows = _rows(call({'action': 'settings_get'}))
+    assert rows['output.max_tokens']['restart_label'] == 'Restart Dream'
+    assert rows['output.max_tokens']['applies'].startswith('When Dream starts')
+    assert rows['output.max_tokens']['value'] == 50000 and 'output.ceiling' not in rows
+    def effective():
+        provider, model, session = app._settings_session()
+        session.setdefault('output.max_tokens', config.MAX_OUTPUT_TOKENS)
+        return settings.effective(provider=provider, model=model, session=session)
+    assert effective()['output.ceiling'].value == 30000
+    result = call({'action': 'settings_save', 'key': 'output.max_tokens', 'value': 60000})
+    assert 'restart' in result['applies'].lower() and effective()['output.ceiling'].value == 30000
+    monkeypatch.setattr(config, 'MAX_OUTPUT_TOKENS_OVERRIDE', 20000)
+    assert effective()['output.ceiling'].value == 20000
 
 
-def test_the_main_model_row_matches_model_command(studio):
-    _, _, _, call = studio
-    row = _rows(call({"action": "settings_get"}))["roles.main"]
-    assert row["restart"] is False and "/model" in row["applies"] and "/model" in row["locked"]
+def test_retired_role_warnings_do_not_duplicate_role_configuration_in_settings(studio):
+    app, _, _, call = studio
+    app.provider = 'openai'
+    _write({'version': 1, 'roles': {'verifier': {'model': 'fixture-check'}, 'summarizer': {'model': 'fixture-small'}}})
+    view = call({'action': 'settings_get'})
+    assert not view['warnings']
+    effective = settings.effective(provider='openai')
+    assert 'not applied' in effective['roles.summarizer'].source
+    assert 'machx only' in effective['roles.verifier'].source
+
+
+def test_main_model_is_resolved_for_commands_and_hidden_from_preferences(studio):
+    app, _, _, call = studio
+    assert 'roles.main' not in _rows(call({'action': 'settings_get'}))
+    provider, model, session = app._settings_session()
+    row = settings.effective(provider=provider, model=model, session=session)['roles.main']
+    assert row.source == 'session' and row.value == {'provider': 'machx', 'model': None}

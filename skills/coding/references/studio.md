@@ -14,7 +14,7 @@ an interview, design-system project or extra controls unless the task benefits.
 For the Babel JSX starters, components loaded by separate scripts must export with
 `Object.assign(window, {ComponentName})`; give module-level variables unique names.
 Use `show_html` and `get_webview_logs` to check startup, then `eval_js` to exercise
-important transitions. `save_screenshot` captures a state; `see` inspects that image
+important transitions. `save_screenshot` captures a state; `view_image` inspects that image
 only when the model supports vision. Inspect narrow/wide layouts and keyboard use.
 Deliver through `done` or `show_to_user`; report unperformed visual checks.
 

@@ -39,8 +39,12 @@ Known gaps to verify live (see ``open_questions`` in the returned schema):
     takes ``latest`` or an index, ``--session-id`` *starts* a session with a chosen
     UUID, and ``--session-file`` loads a JSON file. We pass the captured id through
     ``--resume`` (its ``coerce`` accepts an arbitrary string), which is the natural
-    analogue of codex's ``resume <thread_id>`` but is UNVERIFIED — ``--resume latest``
-    or full re-priming may be needed instead.
+    analogue of codex's ``resume <thread_id>`` but is UNVERIFIED against a live CLI.
+    DREAM-514: it is no longer taken on trust. ``init`` opens the stream with the session
+    id actually in use, before any assistant text, and ``CliAgentBackend`` compares it
+    with the id it asked for: a different one is reported to the owner and the turn is
+    sent again once as a first turn (system prompt + prompt). Should ``--resume <id>``
+    never continue a session, every later turn is re-primed that way and says so.
   * MCP is registered by the orchestrator under a unique user-scoped server name,
     then removed in the same scope on cleanup. Each invocation allows only that
     name; it cannot discover other sessions' configured bridges. This does not
@@ -92,10 +96,21 @@ class GeminiAdapter(CliAdapter):
 
     # --- invocation -----------------------------------------------------------
 
+    # DREAM-578: one command-line argument may hold 128 KB (E2BIG past that). A longer prompt goes in on standard
+    # input, which the tool appends -p to; -p is then one short closing line.
+    _ARGV_PROMPT_BYTES = 100_000
+    _STDIN_CLOSE = "(The message above is the whole request; respond to it.)"
+
+    def stdin_payload(self, prompt: str) -> bytes | None:
+        encoded = prompt.encode("utf-8")
+        return encoded if len(encoded) > self._ARGV_PROMPT_BYTES else None
+
     def argv(
         self, prompt: str, *, cwd: str, resume_id: str | None, sandbox: str,
         mcp_config: dict | None = None,
     ) -> list[str]:
+        if self.stdin_payload(prompt) is not None:
+            prompt = self._STDIN_CLOSE
         # -p/--prompt forces headless (non-interactive) mode; stream-json gives the
         # JSONL event stream the backend reads. Gemini reads shared user settings;
         # constrain discovery to this session's bridge instead of every entry.
@@ -121,6 +136,8 @@ class GeminiAdapter(CliAdapter):
         return "plan" if sandbox == "read-only" else "yolo"
 
     def capture_session(self, obj: dict) -> str | None:
+        # DREAM-514: init comes before any assistant text. The backend relies on that to stop and re-prime a
+        # turn that came back in a session other than the one it asked to continue.
         if obj.get("type") == "init":
             sid = obj.get("session_id")
             return sid if isinstance(sid, str) and sid else None

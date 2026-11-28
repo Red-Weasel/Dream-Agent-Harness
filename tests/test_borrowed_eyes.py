@@ -1,8 +1,8 @@
 """DREAM-098: borrowed eyes -- a vision helper describes images for a model that cannot see.
 
 A session on a text-only local model (MachX serving a model without a vision tower, or with it disabled) refuses
-`see`. When the owner has opted in with the `vision_helper` profile setting (env DREAM_VISION_HELPER=<provider key>),
-because the image leaves the machine, `see` sends the image(s) and the model's optional question to that provider as
+`view_image`. When the owner has opted in with the `vision_helper` profile setting (env DREAM_VISION_HELPER=<provider key>),
+because the image leaves the machine, `view_image` sends the image(s) and the model's optional question to that provider as
 ONE single-turn request (no session, no tools, no memory) and returns "Described by <label>: ..."; the header chip
 reads "Vision · borrowed (<label>)" and the Runtime note tells the model its images are described, not seen. Nothing
 changes when the setting is unset. No network: every helper call here answers through an httpx.MockTransport.
@@ -173,8 +173,10 @@ def test_the_owner_setting_still_decides_the_models_own_image_input(monkeypatch)
     monkeypatch.setenv("DREAM_VISION_HELPER", "openai")
     monkeypatch.setenv("DREAM_VISION", "1")
     with session_options({}, "fixture", capabilities=caps(False)):
-        assert session_vision(machx, resolve_profile(machx, None, model="fixture"), "fixture") == {
-            "state": "on", "enabled": True, "source": "Profile setting"}
+        # An On setting cannot make a MachX model see when its engine says it cannot (profiles.session_vision): the
+        # model's own answer stays off, so the helper describes the image.
+        assert session_vision(machx, resolve_profile(machx, None, model="fixture"), "fixture") == borrowed_state(
+            "MachX capability report")
     monkeypatch.setenv("DREAM_VISION", "0")
     with session_options({}, "fixture", capabilities=caps(True)):
         assert session_vision(machx, resolve_profile(machx, None, model="fixture"), "fixture") == borrowed_state("Profile setting")
@@ -208,7 +210,7 @@ def test_the_runtime_note_names_the_describing_provider(monkeypatch):
         decision = session_vision(machx, profile, "fixture")
     note = guidance(replace(machx, multimodal=False), profile, "fixture", vision=decision)
     assert "Image input is off in this session" in note
-    assert "`see`" in note and "OpenAI" in note
+    assert "`view_image`" in note and "OpenAI" in note
     assert "description by OpenAI" in note and "not as your own sight" in note
     assert "leaves this machine" in note
     assert "Reason:" not in note                      # the borrowed sentence replaces the off reason
@@ -372,7 +374,7 @@ async def test_the_env_model_reaches_the_request(monkeypatch):
     assert seen["body"]["model"] == "gpt-4.1"
 
 
-# ---- `see` in a borrowed session: the tool sends the pixels to the helper, never to the model ----------------------
+# ---- `view_image` in a borrowed session: the tool sends the pixels to the helper, never to the model ----------------------
 
 @pytest.fixture
 def borrowed(tmp_path, monkeypatch):
@@ -395,7 +397,7 @@ def borrowed(tmp_path, monkeypatch):
 async def test_see_returns_the_helpers_description_and_no_pixels(borrowed, monkeypatch):
     seen = {}
     monkeypatch.setattr(vision_helper, "TRANSPORT", answering(200, openai_reply("A one-pixel square."), seen))
-    result = await vision.see.handler({"path": str(borrowed[0]), "question": "What is it?"})
+    result = await vision.view_image.handler({"path": str(borrowed[0]), "question": "What is it?"})
     assert not result.get("is_error")
     assert [block["type"] for block in result["content"]] == ["text"]
     assert result["content"][0]["text"] == "Described by OpenAI: A one-pixel square."
@@ -413,7 +415,7 @@ async def test_see_sends_several_images_in_one_request(borrowed, monkeypatch):
         calls.append(json.loads(request.content))
         return httpx.Response(200, json=openai_reply("Two squares."))
     monkeypatch.setattr(vision_helper, "TRANSPORT", httpx.MockTransport(handler))
-    result = await vision.see.handler({"paths": [str(borrowed[0]), str(borrowed[1])]})
+    result = await vision.view_image.handler({"paths": [str(borrowed[0]), str(borrowed[1])]})
     assert result["content"][0]["text"] == "Described by OpenAI: Two squares."
     assert len(calls) == 1
     assert [part["type"] for part in calls[0]["messages"][0]["content"]] == ["text", "image_url", "image_url"]
@@ -423,13 +425,13 @@ async def test_see_sends_several_images_in_one_request(borrowed, monkeypatch):
 @pytest.mark.asyncio
 async def test_a_helper_failure_is_a_tool_error_the_session_survives(borrowed, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY")
-    result = await vision.see.handler({"path": str(borrowed[0])})
+    result = await vision.view_image.handler({"path": str(borrowed[0])})
     assert result.get("is_error")
     text = result["content"][0]["text"]
     assert "OpenAI" in text and "OPENAI_API_KEY" in text and "unverified" in text and "visual_check" in text
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(vision_helper, "TRANSPORT", answering(500, {"error": {"message": "server exploded"}}))
-    result = await vision.see.handler({"path": str(borrowed[0])})
+    result = await vision.view_image.handler({"path": str(borrowed[0])})
     assert result.get("is_error") and "HTTP 500" in result["content"][0]["text"]
     assert "server exploded" in result["content"][0]["text"]
     # The helper answered 500 after the request carried the pixels: it is not known that nobody saw the image
@@ -440,12 +442,12 @@ async def test_a_helper_failure_is_a_tool_error_the_session_survives(borrowed, m
 
 @pytest.mark.asyncio
 async def test_an_unexpected_transport_exception_is_the_same_tool_error(borrowed, monkeypatch):
-    # The DREAM-098 gate's note: a transport exception that is not an httpx.HTTPError escaped `see` without the
+    # The DREAM-098 gate's note: a transport exception that is not an httpx.HTTPError escaped `view_image` without the
     # "unverified" wording (DREAM-099).
     def handler(request):
         raise RuntimeError("socket vanished")
     monkeypatch.setattr(vision_helper, "TRANSPORT", httpx.MockTransport(handler))
-    result = await vision.see.handler({"path": str(borrowed[0])})
+    result = await vision.view_image.handler({"path": str(borrowed[0])})
     assert result.get("is_error")
     text = result["content"][0]["text"]
     assert "Vision helper OpenAI could not describe shot.png" in text
@@ -457,7 +459,7 @@ async def test_see_still_checks_the_files_before_asking_the_helper(borrowed, mon
     def handler(request):
         raise AssertionError("no request may leave for a missing file")
     monkeypatch.setattr(vision_helper, "TRANSPORT", httpx.MockTransport(handler))
-    result = await vision.see.handler({"path": str(tmp_path / "nope.png")})
+    result = await vision.view_image.handler({"path": str(tmp_path / "nope.png")})
     assert result.get("is_error") and "nope.png" in result["content"][0]["text"]
 
 
@@ -470,7 +472,7 @@ async def test_without_a_helper_see_refuses_as_before(tmp_path, monkeypatch):
         multimodal = False
         vision_helper = None
     monkeypatch.setattr(vision, "ctx", lambda: Ctx())
-    result = await vision.see.handler({"path": str(shot)})
+    result = await vision.view_image.handler({"path": str(shot)})
     assert result.get("is_error") and "Image input is disabled for this session" in result["content"][0]["text"]
 
 
@@ -487,18 +489,18 @@ async def test_a_seeing_session_ignores_the_helper(tmp_path, monkeypatch):
     def handler(request):
         raise AssertionError("a model that sees gets the pixels itself")
     monkeypatch.setattr(vision_helper, "TRANSPORT", httpx.MockTransport(handler))
-    result = await vision.see.handler({"path": str(shot), "question": "ignored"})
+    result = await vision.view_image.handler({"path": str(shot), "question": "ignored"})
     assert [block["type"] for block in result["content"]] == ["image", "text"]
 
 
 def test_the_schema_offers_a_question():
-    props = vision.see.input_schema["properties"]
+    props = vision.view_image.input_schema["properties"]
     assert props["question"]["type"] == "string"
     assert "paths" in props and "path" in props
-    assert "required" not in vision.see.input_schema or vision.see.input_schema["required"] == []
+    assert "required" not in vision.view_image.input_schema or vision.view_image.input_schema["required"] == []
 
 
-# ---- the session wiring: engine decision, HTTP backend offers `see`, tool context carries the helper ---------------
+# ---- the session wiring: engine decision, HTTP backend offers `view_image`, tool context carries the helper ---------------
 
 def test_an_engine_session_reports_borrowed_and_keeps_images_off(tmp_path, monkeypatch):
     monkeypatch.setenv("DREAM_VISION_HELPER", "openai")
@@ -518,23 +520,23 @@ def test_the_http_backend_offers_see_when_a_helper_answers():
 
     async def handler(args):
         raise AssertionError("not called here")
-    see = SimpleNamespace(name="see", description="fixture", input_schema={"type": "object", "properties": {}}, handler=handler)
+    view_image = SimpleNamespace(name="view_image", description="fixture", input_schema={"type": "object", "properties": {}}, handler=handler)
     other = SimpleNamespace(name="read_file", description="fixture", input_schema={"type": "object", "properties": {}}, handler=handler)
     provider = SimpleNamespace(key="machx", label="fixture", base_url="http://fixture.invalid/v1", multimodal=False)
     base = resolve_profile(get_provider("machx"), None, model="m")
-    with_helper = OpenAICompatBackend(provider=provider, model="m", system_prompt="s", tools=[see, other], permission_cb=None,
+    with_helper = OpenAICompatBackend(provider=provider, model="m", system_prompt="s", tools=[view_image, other], permission_cb=None,
                                       profile=replace(base, vision_helper="openai"))
-    assert "see" in with_helper.tools_by_name and with_helper.provider.multimodal is False
-    assert any(schema["function"]["name"] == "see" for schema in with_helper.tool_schemas)
-    with_helper._configure_tool_images()   # the lifecycle switch keeps `see` and keeps images off
-    assert "see" in with_helper.tools_by_name and with_helper.provider.multimodal is False
+    assert "view_image" in with_helper.tools_by_name and with_helper.provider.multimodal is False
+    assert any(schema["function"]["name"] == "view_image" for schema in with_helper.tool_schemas)
+    with_helper._configure_tool_images()   # the lifecycle switch keeps `view_image` and keeps images off
+    assert "view_image" in with_helper.tools_by_name and with_helper.provider.multimodal is False
     # no engine report for model "m" in this test: the model's own state is "unreported", and the source keeps that reason
     assert with_helper.vision_status() == borrowed_state("MachX reported no vision capability for this model")
-    without = OpenAICompatBackend(provider=provider, model="m", system_prompt="s", tools=[see, other], permission_cb=None,
+    without = OpenAICompatBackend(provider=provider, model="m", system_prompt="s", tools=[view_image, other], permission_cb=None,
                                   profile=base)
-    assert "see" not in without.tools_by_name
+    assert "view_image" not in without.tools_by_name
     without._configure_tool_images()
-    assert "see" not in without.tools_by_name
+    assert "view_image" not in without.tools_by_name
 
 
 def test_the_tool_context_carries_the_helper():

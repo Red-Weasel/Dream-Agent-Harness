@@ -8,30 +8,37 @@
   const icon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14"/><path d="M7 2v6m6-1v6m-6-1v6" stroke-width="3"/></svg>';
   const opener = document.createElement('button');
   opener.id = 'dream-controls-open'; opener.innerHTML = icon + '<span>Controls</span>';
-  opener.setAttribute('aria-haspopup', 'dialog'); opener.setAttribute('aria-controls', 'dream-controls');
-  opener.title = 'Runtime, extensions, learning and settings';
+  opener.setAttribute('aria-controls', 'dream-controls');
+  opener.title = 'Settings';
   document.querySelector('header .status').before(opener);
   const recording = document.createElement('button');
   recording.id = 'dream-recording'; recording.hidden = true;
-  recording.setAttribute('aria-haspopup', 'dialog'); recording.setAttribute('aria-controls', 'dream-controls');
+  recording.setAttribute('aria-controls', 'dream-controls');
   opener.before(recording);
-  const dialog = document.createElement('dialog');
-  dialog.id = 'dream-controls'; dialog.className = 'dc-dialog';
+  const dialog = document.createElement('section');
+  dialog.id = 'dream-controls'; dialog.className = 'dc-dialog dc-settings-page'; dialog.hidden = true;
+  Object.defineProperty(dialog, 'open', {get: () => !dialog.hidden});
   dialog.setAttribute('aria-labelledby', 'dc-title');
   dialog.innerHTML = `
-    <div class="dc-top"><span class="dc-mark">${icon}</span><div class="dc-heading"><h2 id="dc-title">Studio controls</h2><span class="dc-subtitle">Runtime · capabilities · learning · settings</span></div><button id="dc-close" class="dc-quiet" aria-label="Close controls">×</button></div>
-    <div class="dc-tabs" role="tablist" aria-label="Studio controls">
-      <button id="dc-tab-runtime" role="tab" aria-controls="dc-runtime" aria-selected="true">Runtime</button>
+    <div class="dc-page-content"><div class="dc-top"><span class="dc-mark">${icon}</span><div class="dc-heading"><h1 id="dc-title">Settings</h1><span class="dc-subtitle">Preferences, accounts and connected tools</span></div><button id="dc-close" class="dc-quiet" aria-label="Close settings">×</button></div>
+    <div class="dc-tabs" role="tablist" aria-label="Settings sections">
+      <button id="dc-tab-settings" role="tab" aria-controls="dc-settings" aria-selected="true">General</button>
+      <button id="dc-tab-accounts" role="tab" aria-controls="dc-accounts" aria-selected="false" tabindex="-1">Accounts</button>
+      <button id="dc-tab-sandman" role="tab" aria-controls="dc-sandman" aria-selected="false" tabindex="-1">Sandman</button>
       <button id="dc-tab-extensions" role="tab" aria-controls="dc-extensions" aria-selected="false" tabindex="-1">Extensions</button>
-      <button id="dc-tab-learn" role="tab" aria-controls="dc-learn" aria-selected="false" tabindex="-1">Learn</button>
-      <button id="dc-tab-settings" role="tab" aria-controls="dc-settings" aria-selected="false" tabindex="-1">Settings</button>
+      <button id="dc-tab-learn" role="tab" aria-controls="dc-learn" aria-selected="false" tabindex="-1">Learning</button>
+      <button id="dc-tab-analytics" role="tab" aria-controls="dc-analytics" aria-selected="false" tabindex="-1">Analytics</button>
+      <button id="dc-tab-runtime" role="tab" aria-controls="dc-runtime" aria-selected="false" tabindex="-1">Advanced</button>
       <button id="dc-refresh" class="dc-refresh dc-quiet" aria-label="Refresh controls" title="Refresh current panel">↻</button>
     </div>
     <div id="dc-feedback" class="dc-feedback dc-notice" role="status" hidden><span></span><button id="dc-dismiss" class="dc-quiet" aria-label="Dismiss control message">×</button></div>
     <div class="dc-scroll">
-      <div id="dc-runtime" role="tabpanel" aria-labelledby="dc-tab-runtime">
+      <div id="dc-accounts" role="tabpanel" aria-labelledby="dc-tab-accounts" hidden></div>
+      <div id="dc-sandman" role="tabpanel" aria-labelledby="dc-tab-sandman" hidden></div>
+      <div id="dc-runtime" role="tabpanel" aria-labelledby="dc-tab-runtime" hidden>
         <div id="dc-runtime-state" class="dc-notice" role="status"><span>Loading session runtime…</span></div>
         <div id="dc-runtime-content" hidden>
+          <details id="dc-diagnostics"><summary>Session status and diagnostics</summary>
           <section class="dc-section" id="dc-session"></section>
           <section class="dc-section" id="dc-run-budget"></section>
           <section class="dc-section" id="dc-active-settings"><h3>Active settings</h3><p class="dc-help">Settings are not reported by this session.</p></section>
@@ -39,6 +46,7 @@
           <section class="dc-section" id="dc-coordination"><h3>Local request coordination</h3><p id="dc-coordination-status" class="dc-help" role="status"></p>
             <form id="dc-reconcile-form" hidden><fieldset id="dc-reconcile-fields"><p class="dc-help">A disconnected request may still be running on the server. Check the server before clearing its uncertain state.</p><label><input type="checkbox" id="dc-reconcile-confirm" required> I verified that this request is no longer running on the server.</label><button id="dc-reconcile-submit" type="submit" disabled>Clear reconciled request</button></fieldset></form>
           </section>
+          </details>
           <section class="dc-section" id="dc-performance">
             <div class="dc-row"><h3 class="dc-grow">Performance mode</h3><span id="dc-performance-current" class="dc-pill"></span></div>
             <p class="dc-help">Applies to your next user turn in this session. Shorter output limits can cut answers short. More reasoning can take longer; task quality depends on the model.</p>
@@ -49,25 +57,7 @@
               <button class="dc-primary" type="submit">Apply to next turn</button>
             </fieldset></form>
           </section>
-          <section class="dc-section">
-            <div class="dc-row"><h3 class="dc-grow">Next session</h3><span class="dc-pill">Profile</span></div>
-            <p class="dc-help">Saved preferences apply to new sessions. This session keeps its current profile; environment overrides still take precedence.</p>
-            <form id="dc-profile-form"><fieldset id="dc-profile-fields">
-              <label>Runtime profile<select id="dc-profile"><option value="auto">Auto · choose for the provider</option><option value="lean">Lean · compact, small context</option><option value="balanced">Balanced · compact, medium context</option><option value="frontier">Frontier · fuller context and tools</option></select></label>
-              <p id="dc-profile-note" class="dc-help"></p>
-              <label>Image input<select id="dc-vision"><option value="auto">Auto · provider default</option><option value="true">On · image-capable model</option><option value="false">Off · text only</option></select></label>
-              <p class="dc-help">Use On only for a model that accepts images. Exact model settings and DREAM_VISION can override this preference.</p>
-              <details><summary>Override limits</summary><p class="dc-help">Filled fields replace these limits; blanks remove their saved overrides. Other saved limits and exact model settings are preserved.</p>
-                <div class="dc-fields">
-                  <label>Context limit <span class="dc-muted">· tokens</span><input id="dc-context_limit" type="number" min="2048" step="1" placeholder="Profile default"></label>
-                  <label>Output reserve <span class="dc-muted">· tokens</span><input id="dc-output_tokens" type="number" min="1" step="1" placeholder="Profile default"></label>
-                  <label>Idle timeout <span class="dc-muted">· seconds</span><input id="dc-idle_timeout_s" type="number" min="0.1" step="any" placeholder="Profile default"></label>
-                </div>
-              </details>
-              <div class="dc-actions"><button class="dc-primary" type="submit">Save for next session</button></div>
-            </fieldset></form>
-          </section>
-          <section class="dc-section"><div class="dc-row"><h3 class="dc-grow">Execution scope</h3><span id="dc-scope-badge" class="dc-pill"></span></div><p id="dc-scope-status" class="dc-help"></p>
+                    <section class="dc-section"><div class="dc-row"><h3 class="dc-grow">Execution scope</h3><span id="dc-scope-badge" class="dc-pill"></span></div><p id="dc-scope-status" class="dc-help"></p>
             <details id="dc-scope-details"><summary>Local red-team exercise</summary><div class="dc-danger-zone">
               <p class="dc-help">Enable a bounded exercise in one local directory. The scope expires automatically; ordinary execution policy remains in force.</p>
               <form id="dc-scope-form"><fieldset id="dc-scope-fields"><label>Target directory<input id="dc-target" required placeholder="Workspace-relative or absolute directory" autocomplete="off" spellcheck="false"></label>
@@ -79,9 +69,9 @@
         </div>
       </div>
       <div id="dc-extensions" role="tabpanel" aria-labelledby="dc-tab-extensions" hidden>
-        <div class="dc-row"><div class="dc-grow"><h3>Dream catalog</h3><span class="dc-subtitle">Skills, plugins, MCP, hooks and tools</span></div></div>
+        <div class="dc-row"><div class="dc-grow"><h3>Dream catalog</h3><span class="dc-subtitle">Plugins, MCP, hooks and tools</span></div></div>
         <div id="dc-ext-counts" class="dc-counts"></div>
-        <div class="dc-toolbar"><input id="dc-ext-search" type="search" aria-label="Search extensions" placeholder="Find a capability…" autocomplete="off"><select id="dc-ext-kind" aria-label="Extension type"><option value="all">All types</option><option value="skill">Skills</option><option value="plugin">Plugins</option><option value="mcp">MCP</option><option value="hook">Hooks</option><option value="tool">Tools</option></select></div>
+        <div class="dc-toolbar"><input id="dc-ext-search" type="search" aria-label="Search extensions" placeholder="Find a capability…" autocomplete="off"><select id="dc-ext-kind" aria-label="Extension type"><option value="all">All types</option><option value="plugin">Plugins</option><option value="mcp">MCP</option><option value="hook">Hooks</option><option value="tool">Tools</option></select></div>
         <p class="dc-help">Disabling blocks future exposure and execution. Enabling a previously unloaded package or MCP server may require a new session.</p>
         <div id="dc-ext-state" class="dc-notice" role="status"><span>Loading Dream catalog…</span></div>
         <div id="dc-ext-warnings" hidden></div><div id="dc-ext-list"></div>
@@ -113,27 +103,132 @@
         </section>
       </div>
       <div id="dc-settings" role="tabpanel" aria-labelledby="dc-tab-settings" hidden>
+        <label class="dc-settings-search">Find a setting<input id="dc-settings-search" type="search" placeholder="Context, output, tools, memory…" autocomplete="off"></label>
+        <section id="dc-context-settings" class="dc-section" aria-labelledby="dc-context-title">
+          <h3 id="dc-context-title">Context</h3>
+          <p class="dc-help">Context is the space for instructions, conversation, tool results and the model's answer. Limits are measured in tokens.</p>
+          <dl class="dc-context-facts"><div><dt>Current chat window</dt><dd id="dc-context-window">Checking…</dd></div><div><dt>Model capacity</dt><dd id="dc-context-capacity">Checking…</dd></div></dl>
+          <p id="dc-context-source" class="dc-help"></p>
+          <form id="dc-context-form"><fieldset id="dc-context-fields">
+            <label for="dc-context-mode">Context limit</label><select id="dc-context-mode" aria-describedby="dc-context-help"><option value="auto">Automatic (model capacity)</option><option value="custom">Custom limit</option></select>
+            <label id="dc-context-custom" hidden>Custom context limit · tokens<input id="dc-context-limit" type="number" min="2048" max="2000000" step="1" inputmode="numeric" aria-describedby="dc-context-help"></label>
+            <p id="dc-context-help" class="dc-help">Automatic uses the capacity Dream can establish for the model. If it is unknown, Dream uses a fallback. A custom limit cannot increase the model's actual capacity.</p>
+            <div class="dc-actions"><button id="dc-context-save" type="submit" disabled>Save default</button><button id="dc-context-apply" type="button" disabled>Apply to current chat</button></div>
+          </fieldset></form>
+          <p id="dc-context-saved" class="dc-help">Loading saved default…</p><p id="dc-context-reason" class="dc-help"></p>
+          <p id="dc-context-message" class="dc-help" role="status" aria-live="polite"></p>
+        </section>
         <div id="dc-settings-state" class="dc-notice" role="status"><span>Loading settings…</span></div>
         <div id="dc-settings-content" hidden></div>
+<details class="dc-section dc-preferences" id="dc-profile-section"><summary>New chat defaults</summary>
+            <p class="dc-help">Saved preferences apply to new sessions. This session keeps its current profile; environment overrides still take precedence.</p>
+            <form id="dc-profile-form"><fieldset id="dc-profile-fields">
+              <label>Runtime profile<select id="dc-profile"><option value="auto">Auto · choose for the provider</option><option value="lean">Lean · concise instructions and output</option><option value="balanced">Balanced · moderate instructions and output</option><option value="frontier">Frontier · fuller instructions and tools</option></select></label>
+              <p id="dc-profile-note" class="dc-help"></p>
+              <label>Image input<select id="dc-vision"><option value="auto">Auto · provider default</option><option value="true">On · image-capable model</option><option value="false">Off · text only</option></select></label>
+              <p class="dc-help">Use On only for a model that accepts images. Exact model settings and DREAM_VISION can override this preference.</p>
+              <details><summary>Override limits</summary><p class="dc-help">Filled fields replace these limits; blanks remove their saved overrides. Other saved limits and exact model settings are preserved.</p>
+                <div class="dc-fields">
+                  <label>Output reserve <span class="dc-muted">· tokens</span><input id="dc-output_tokens" type="number" min="1" step="1" placeholder="Profile default"></label>
+                  <label>Idle timeout <span class="dc-muted">· seconds</span><input id="dc-idle_timeout_s" type="number" min="0.1" step="any" placeholder="Profile default"></label>
+                </div>
+              </details>
+              <div class="dc-actions"><button class="dc-primary" type="submit">Save for next session</button></div>
+            </fieldset></form>
+          </details>
+
       </div>
-    </div><div id="dc-pending" class="dc-pending" role="status" hidden></div>`;
-  document.body.appendChild(dialog);
+      <div id="dc-analytics" role="tabpanel" aria-labelledby="dc-tab-analytics" hidden>
+        <h2>Harness health</h2><p class="dc-help">Recorded tool activity across saved sessions. Refresh to check the latest observations.</p>
+        <div id="dc-analytics-state" class="dc-notice" role="status">Loading activity…</div>
+        <div id="dc-analytics-content" hidden></div>
+      </div>
+    </div><div id="dc-pending" class="dc-pending" role="status" hidden></div></div>`;
+  document.querySelector('.split').appendChild(dialog);
   // Recording controls stay visible while scrolling or visiting another tab.
   // The header badge remains available again as soon as the dialog is closed.
   byId('dc-feedback').after(byId('dc-active'));
 
-  let tab = 'runtime', returnFocus = opener, busy = false, runtime = null, extensions = null;
+  let tab = 'settings', returnFocus = opener, busy = false, runtime = null, extensions = null;
+  let extensionRuntime = null, extensionPresets = null, extensionRead = 0;
   let learning = null, learningKnown = false, profileEdited = false, profileSaved = false, settingsView = null;
   // Where the Settings tab saves (DREAM-146): the global file, or this workspace's .dream/settings.json.
   let settingsScope = 'global';
-  let performanceEdited = false;
+  let performanceEdited = false, profileDefaultKnown = false;
   let draftId = null, queued = new Set(), installed = new Map(), demoSignature = '', loading = {};
   let pollTimer, wasRecording = false, scopeDeadline = null, revision = 0, stopping = false;
-  const overrideKeys = ['context_limit','output_tokens','idle_timeout_s'];
-  const tabs = ['runtime','extensions','learn','settings'];
+  const overrideKeys = ['output_tokens','idle_timeout_s'];
+  const tabs = ['settings','accounts','sandman','extensions','learn','analytics','runtime'];
+  let analytics = null, settingsEdited = false, settingsQuery = '';
+  const expandedSettings = new Set(['output','context']);
+  const settingDrafts = new Map();
+  let contextStatus = null, contextEdited = false, contextDefaultKnown = false, contextDefault = null;
+  byId('dc-settings-content').addEventListener('input', event => {
+    const row = event.target.closest('[data-key]');
+    if(row && event.target.matches('[data-setting-input]')) settingDrafts.set(settingsScope + ':' + row.dataset.key, event.target.value);
+    settingsEdited = settingDrafts.size > 0;
+  });
+  // A form belongs to the server view that produced it, even during a project switch.
+  let settingsEpoch = 0;
+  const browserScope = () => JSON.stringify([window.DREAM_SESSION?.workspace ?? null, window.DREAM_SESSION?.session_id ?? null]);
+  let observedScope = browserScope();
+  const quarantinedSettings = new Map();
+  const settingsIdentity = view => view && (typeof view.workspace === 'string' || view.workspace === null) &&
+    typeof view.session_id === 'string' && view.session_id ? JSON.stringify([view.workspace,view.session_id]) : null;
+  function settingsFence(view) {
+    if(!currentSettings(view)) throw new Error('Refresh Settings before saving: the workspace or session identity changed or is unavailable.');
+    return {expected_workspace:view.workspace, expected_session_id:view.session_id};
+  }
+  function currentSettings(view) {
+    const session = window.DREAM_SESSION;
+    return settingsIdentity(view) && (!session || (view.workspace === (session.workspace ?? null) &&
+      (view.settings_session_kind === 'startup' || view.session_id === session.session_id)));
+  }
+  function preserveSettingsDraft() {
+    const key = settingsIdentity(settingsView);
+    if(!key) return;
+    if(!settingDrafts.size && !contextEdited && !profileEdited) { quarantinedSettings.delete(key); return; }
+    quarantinedSettings.set(key, {drafts:[...settingDrafts],scope:settingsScope,contextEdited,profileEdited,
+      fields:Object.fromEntries(['dc-context-mode','dc-context-limit','dc-profile','dc-output_tokens','dc-idle_timeout_s','dc-vision'].map(id => [id,byId(id).value]))});
+  }
+  function restoreSettingsDraft(view) {
+    const saved = quarantinedSettings.get(settingsIdentity(view));
+    if(!saved) return;
+    settingDrafts.clear(); saved.drafts.forEach(([key,value]) => settingDrafts.set(key,value));
+    settingsScope = saved.scope; contextEdited = saved.contextEdited; profileEdited = saved.profileEdited;
+    for(const [id,value] of Object.entries(saved.fields)) {
+      if((id.startsWith('dc-context-') && contextEdited) || (!id.startsWith('dc-context-') && profileEdited)) byId(id).value = value;
+    }
+    feedback('Restored unsaved settings for this workspace and session. Review them before saving.');
+  }
+  function invalidateSettings(force = false) {
+    const next = browserScope();
+    if(!force && next === observedScope) return;
+    preserveSettingsDraft(); observedScope = force ? null : next; settingsEpoch++; revision++;
+    settingDrafts.clear(); settingsScope = 'global'; settingsEdited = contextEdited = profileEdited = profileSaved = false;
+    settingsView = runtime = contextStatus = contextDefault = null;
+    contextDefaultKnown = profileDefaultKnown = false; busy = false;
+    delete loading.settings; delete loading.runtime; delete loading.extensions; extensionRead++;
+    extensions = extensionRuntime = extensionPresets = null;
+    byId('dc-ext-list').replaceChildren(); byId('dc-ext-counts').replaceChildren();
+    state('dc-ext-state', 'Loading availability for this session…');
+    byId('dc-pending').hidden = true; byId('dc-settings-content').replaceChildren();
+    byId('dc-runtime-content').hidden = true;
+    for(const id of ['dc-context-mode','dc-profile']) byId(id).value = 'auto';
+    for(const id of ['dc-context-limit','dc-output_tokens','dc-idle_timeout_s']) byId(id).value = '';
+    byId('dc-vision').value = 'auto';
+    contextMessage('Workspace changed. Refresh Settings for this conversation.');
+    renderContextStatus(); syncDisabled();
+    state('dc-settings-state','Loading settings for this workspace…');
+    if(quarantinedSettings.size) feedback('Unsaved settings are kept separately for their original workspace and session. Return there to resume editing.');
+    else byId('dc-feedback').hidden = true;
+    if(!force && dialog.open) { loadSettings(); loadRuntime(); if(tab === 'extensions') loadExtensions(); }
+  }
+  window.addEventListener('dream:project-reset', () => invalidateSettings(true));
+  window.addEventListener('dream:session', () => invalidateSettings());
   const isRecording = () => learning?.active?.status === 'recording';
 
-  async function api(path, payload) {
+  async function api(path, payload, raw = false) {
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), payload ? 120000 : 12000);
     try {
@@ -147,8 +242,8 @@
           response.status === 404 ? 'This feature is unavailable in this Studio session.' : data.error || `Studio request failed (${response.status}).`;
         throw new Error(String(message));
       }
-      if(payload && data.ok !== true) throw new Error('Studio did not confirm this action. Refresh to check the current state.');
-      return payload ? data.result : data;
+      if(payload && !raw && data.ok !== true) throw new Error('Studio did not confirm this action. Refresh to check the current state.');
+      return payload && !raw ? data.result : data;
     } catch(error) {
       if(error.name === 'AbortError') throw new Error('Studio took too long to respond. The action may still finish; refresh its status before trying again.');
       if(error instanceof TypeError) throw new Error('Cannot reach Studio. Keep the terminal running, then refresh to reconnect.');
@@ -169,10 +264,17 @@
   }
   async function change(payload, label, done) {
     if(busy) return;
+    let focusAfter = null;
+    const epoch = settingsEpoch, scope = browserScope(), origin = settingsView;
+    if(payload.action === 'settings_save') {
+      try { payload = {...payload,...settingsFence(origin)}; } catch(error) { feedback(error.message,true); return; }
+    }
     busy = true; revision++; byId('dc-pending').hidden = false; byId('dc-pending').textContent = label + '…';
     byId('dc-feedback').hidden = true; syncDisabled();
     try {
       const result = await api('/api/control', payload);
+      if(epoch !== settingsEpoch || scope !== browserScope()) return;
+      if(payload.action === 'settings_save' && settingsIdentity(result?.settings) !== settingsIdentity(origin)) throw new Error('Settings response belongs to another workspace or session. Refresh Settings.');
       revision++;
       if(payload.action === 'learn_start' && result?.status === 'recording') {
         // A confirmed Start gets a visible Stop immediately, even when an old
@@ -182,13 +284,15 @@
       // A poll begun before this action must not overwrite its confirmed state.
       const key = payload.action.startsWith('learn_') ? 'learning' : ['extension','module_trust'].includes(payload.action) ? 'extensions' : 'runtime';
       if(loading[key]) await loading[key];
-      await done(result);
+      if(epoch !== settingsEpoch || scope !== browserScope()) return;
+      focusAfter = await done(result);
     }
-    catch(error) { feedback(error.message, true); }
-    finally { busy = false; byId('dc-pending').hidden = true; syncDisabled(); schedulePoll(); }
+    catch(error) { if(epoch === settingsEpoch && scope === browserScope()) feedback(error.message, true); }
+    finally { if(epoch !== settingsEpoch || scope !== browserScope()) return; busy = false; byId('dc-pending').hidden = true; syncDisabled(); if(focusAfter?.isConnected && !focusAfter.disabled) focusAfter.focus(); schedulePoll(); }
   }
   function syncDisabled() {
-    for(const id of ['dc-profile-fields','dc-scope-fields','dc-import-fields']) byId(id).disabled = busy;
+    byId('dc-profile-fields').disabled = busy || !profileDefaultKnown;
+    for(const id of ['dc-scope-fields','dc-import-fields']) byId(id).disabled = busy;
     byId('dc-performance-fields').disabled = busy || runtime?.performance?.supported !== true;
     byId('dc-reconcile-fields').disabled = busy || runtime?.coordination?.can_reconcile !== true;
     byId('dc-reconcile-submit').disabled = busy || runtime?.coordination?.can_reconcile !== true || !byId('dc-reconcile-confirm').checked;
@@ -199,6 +303,7 @@
     byId('dc-record-stop').disabled = stopping;
     dialog.querySelectorAll('[data-mutate]').forEach(button => { button.disabled = busy || button.dataset.blocked === 'true'; });
     dialog.querySelectorAll('#dc-settings-content :is(input,select,button)').forEach(control => { control.disabled = busy || control.dataset.keepDisabled === 'true'; });
+    syncContextControls();
     const install = byId('dc-draft-install');
     if(install) install.disabled = busy || !byId('dc-draft-agree').checked || installed.has(draftId);
   }
@@ -215,43 +320,86 @@
   }
   function open(name = tab, source = opener) {
     returnFocus = source;
-    if(!dialog.open) dialog.showModal();
+    dialog.hidden = false; dialog.setAttribute('open', '');
+    window.dispatchEvent(new CustomEvent('dream:settings-visible'));
     selectTab(name, true);
     if(name !== 'runtime' && !runtime) loadRuntime();
     schedulePoll();
   }
-  function refresh() { return tab === 'runtime' ? loadRuntime() : tab === 'extensions' ? loadExtensions() : tab === 'settings' ? loadSettings() : loadLearning(); }
+  function refresh() { return tab === 'accounts' ? window.dispatchEvent(new CustomEvent('dream:accounts-open')) : tab === 'sandman' ? window.dispatchEvent(new CustomEvent('dream:sandman-open')) : tab === 'runtime' ? loadRuntime() : tab === 'extensions' ? loadExtensions() : tab === 'analytics' ? loadAnalytics() : tab === 'settings' ? Promise.all([loadRuntime(), loadSettings()]) : loadLearning(); }
   opener.onclick = () => open(); recording.onclick = () => open('learn', recording);
-  window.addEventListener('dream:settings-open', event => open('settings', byId(event.detail?.source) || opener));
-  byId('dc-close').onclick = () => dialog.close();
-  dialog.addEventListener('close', () => { (returnFocus.hidden ? opener : returnFocus).focus(); schedulePoll(); });
-  // Capture Escape before the companion's inspector/composer shortcuts. Native
-  // dialog modality also keeps keyboard and pointer actions out of the canvas.
-  dialog.addEventListener('keydown', event => {
-    if(event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dialog.close(); }
-  });
+  window.addEventListener('dream:settings-open', event => open(['accounts', 'sandman', 'extensions'].includes(event.detail?.section) ? event.detail.section : 'settings', byId(event.detail?.source) || byId('dream-nav-settings') || opener));
+  function hide() { dialog.hidden = true; dialog.removeAttribute('open'); schedulePoll(); }
+  function close() { hide(); window.dispatchEvent(new CustomEvent('dream:settings-close')); if(returnFocus?.isConnected) returnFocus.focus(); }
+  byId('dc-close').onclick = close;
+  window.addEventListener('dream:view', event => { if(event.detail?.view !== 'settings') hide(); });
+  // Escape returns to the prior workspace without discarding form edits.
+  document.addEventListener('keydown', event => {
+    if(dialog.open && event.key === 'Escape' && !document.querySelector('dialog[open]')) {
+      event.preventDefault(); event.stopPropagation(); close();
+    }
+  }, true);
   byId('dc-dismiss').onclick = () => { byId('dc-feedback').hidden = true; byId('dc-tab-' + tab).focus(); };
-  byId('dc-refresh').onclick = () => refresh();
+  byId('dc-refresh').onclick = () => { if(!busy) refresh(); };
   for(const name of tabs) byId('dc-tab-' + name).onclick = () => selectTab(name);
   dialog.querySelector('[role=tablist]').addEventListener('keydown', event => {
     if(event.target.getAttribute('role') !== 'tab') return;
-    const at = tabs.indexOf(tab), n = tabs.length;
+    const at = tabs.indexOf(event.target.id.replace('dc-tab-','')), n = tabs.length;
     const next = {ArrowRight:(at+1)%n,ArrowLeft:(at+n-1)%n,Home:0,End:n-1}[event.key];
     if(next !== undefined) { event.preventDefault(); selectTab(tabs[next], true); }
   });
 
+  async function loadAnalytics() {
+    if(loading.analytics) return loading.analytics;
+    loading.analytics = (async () => {
+      try {
+        const data = await api('/api/analytics');
+        if(data.version !== 1 || !data.totals || !Array.isArray(data.rows) ||
+          !['top_used','high_failures','never_observed'].every(key => Array.isArray(data[key]))) {
+          throw new Error('Activity data was incomplete. Refresh to try again.');
+        }
+        analytics = data; state('dc-analytics-state', ''); renderAnalytics();
+      } catch(error) {
+        byId('dc-analytics-content').hidden = true;
+        state('dc-analytics-state', error.message, loadAnalytics);
+      } finally { delete loading.analytics; }
+    })();
+    return loading.analytics;
+  }
+  function renderAnalytics() {
+    const data = analytics, box = byId('dc-analytics-content'), totals = data.totals;
+    const count = value => Number.isSafeInteger(value) && value >= 0 ? number(value) : 'Not reported';
+    const summary = [['attempted','Attempts'],['completed','Completed'],['failed','Confirmed failures'],['blocked','Blocked'],['cancelled','Cancelled'],['unconfirmed','Unconfirmed']];
+    const table = (rows, empty, usage = false) => rows.length ? `<div class="dc-health-table-wrap"><table class="dc-health-table"><thead><tr><th scope="col">Capability</th><th scope="col">Observed activity</th><th scope="col">Assessment</th></tr></thead><tbody>${rows.slice(0,20).map(row => {
+      const c = row.counts || {};
+      const counts = usage && row.kind === 'skill' ? `${count(c.opened)} opened · ${count(c.file_read)} file reads` : `${count(c.attempted)} attempts · ${count(c.completed)} completed · ${count(c.failed)} failed`;
+      const severity = ['critical','warning','info','none'].includes(row.severity) ? row.severity : 'none';
+      const assessment = row.history === 'unavailable' ? 'History unavailable' : row.history === 'not_observed' ? 'No recorded activity' : row.reason || 'No failure flag';
+      return `<tr><th scope="row">${esc(row.name || row.id)}<small>${esc(row.kind)}</small></th><td>${counts}<small>${count(c.blocked)} blocked · ${count(c.cancelled)} cancelled · ${count(row.unconfirmed)} unconfirmed</small></td><td><span class="dc-health-severity" data-severity="${severity}">${severity === 'critical' ? 'Critical: ' : severity === 'warning' ? 'Review: ' : ''}${esc(assessment)}</span>${row.last_observed_at ? `<small>Last event ${esc(row.last_observed_at)}</small>` : ''}</td></tr>`;
+    }).join('')}</tbody></table></div>` : `<p class="dc-help">${esc(empty)}</p>`;
+    box.innerHTML = `<dl class="dc-health-totals">${summary.map(([key,label]) => `<div><dt>${label}</dt><dd>${count(totals[key])}</dd></div>`).join('')}</dl>
+      <p class="dc-help">Execution totals count tools once. Blocked, cancelled and unconfirmed attempts are separate from confirmed failures. Missing history does not prove a capability is broken.</p>
+      <section class="dc-section"><h3>High confirmed failures</h3>${table(data.high_failures,'No high confirmed failure rates were identified in the available history.')}</section>
+      <section class="dc-section"><h3>Most used</h3>${table(data.top_used,'No recorded activity yet.',true)}</section>
+      <section class="dc-section"><h3>Never observed</h3><p class="dc-help">These capabilities have no recorded use in the available history.</p>${data.never_observed.length ? `<ul class="dc-health-unused">${data.never_observed.slice(0,20).map(row => `<li>${esc(row.name || row.id)} <small>${esc(row.kind)}</small></li>`).join('')}</ul>` : '<p class="dc-help">None reported.</p>'}</section>
+      <details class="dc-health-notes"><summary>History coverage and limitations</summary><p>${count(totals.observed)} observed capabilities · ${count(totals.not_observed)} without recorded activity</p>${[...(data.warnings || []),...(data.limitations || [])].map(text => `<p>${esc(text)}</p>`).join('')}${data.truncated ? '<p>The catalog exceeds the reporting limit. This dashboard shows a bounded sample.</p>' : ''}</details>`;
+    box.hidden = false;
+  }
+
   async function loadRuntime() {
     if(loading.runtime) return loading.runtime;
     loading.runtime = (async () => {
-      const readRevision = revision;
+      const readRevision = revision, epoch = settingsEpoch, scope = browserScope();
       try {
         const data = await api('/api/runtime');
-        if(readRevision !== revision) return;
-        if(data.available === false || !data.profile) throw new Error('Runtime controls are unavailable until an engine session is running.');
+        if(readRevision !== revision || epoch !== settingsEpoch || scope !== browserScope()) return;
+        contextStatus = data.context_settings || {window:data.context?.window ?? data.profile?.context_limit, source:'Reported session limit', capacity:null, can_apply:false, reason:data.available === false ? 'Start a conversation to apply a context limit.' : 'This session does not support changing context here. Save a default for the next chat.'};
+        renderContextStatus();
+        if(data.available === false || !data.profile) { runtime = null; state('dc-runtime-state', 'Runtime controls are unavailable until an engine session is running.'); byId('dc-runtime-content').hidden = true; return; }
         runtime = data; state('dc-runtime-state', ''); byId('dc-runtime-content').hidden = false;
         renderRuntime();
-      } catch(error) { if(readRevision === revision) state('dc-runtime-state', error.message, loadRuntime); }
-      finally { delete loading.runtime; }
+      } catch(error) { if(readRevision === revision && epoch === settingsEpoch && scope === browserScope()) { state('dc-runtime-state', error.message, loadRuntime); contextStatus = {...contextStatus,can_apply:false,reason:error.message}; renderContextStatus(); } }
+      finally { if(epoch === settingsEpoch) delete loading.runtime; }
     })();
     return loading.runtime;
   }
@@ -269,8 +417,11 @@
       <dl class="dc-stats"><div><dt>Context input${c ? ' · est.' : ''}</dt><dd>${esc(context)}</dd></div><div><dt>Output reserve</dt><dd>${number(c?.output ?? p.output_tokens)} <small>tokens</small></dd></div></dl>
       ${c && c.window > 0 ? `<div class="dc-budget" aria-hidden="true"><span class="dc-input" style="width:${percent(c.input_tokens)}%"></span><span class="dc-output" style="width:${percent(c.output)}%"></span></div><p class="dc-help">${esc(c.method || 'Estimated context accounting')} · ${number(c.remaining)} tokens remaining after output and margin.</p>` : `<p class="dc-help">Context is owned by ${esc(r.context_owner || 'the provider')}. A live breakdown is not available.</p>`}
       ${run ? `<details><summary>Observed turn usage · ${number(run.tools)} tools · ${number(run.failures)} failures</summary><dl class="dc-meta"><dt>Input tokens</dt><dd>${number(run.prompt_tokens)}</dd><dt>Output tokens</dt><dd>${number(run.output_tokens)}</dd><dt>Cached tokens</dt><dd>${number(run.cached_tokens)}</dd></dl><p class="dc-help">Runtime observations describe execution, not verified task outcomes.</p></details>` : '<p class="dc-help">No turn usage reported yet.</p>'}`;
-    if(!profileEdited && !profileSaved) {
+    // Once Settings owns the defaults, runtime metadata must not revive a
+    // stale form after a failed read or overwrite a confirmed profile save.
+    if(!settingsView && !profileEdited && !profileSaved) {
       const saved = r.settings;
+      if(saved) profileDefaultKnown = true;
       byId('dc-profile').value = saved?.profile || p.name;
       for(const key of overrideKeys) byId('dc-' + key).value = saved?.overrides?.[key] ?? '';
       byId('dc-vision').value = typeof saved?.overrides?.vision === 'boolean' ? String(saved.overrides.vision) : 'auto';
@@ -405,6 +556,7 @@
   byId('dc-profile-form').addEventListener('input', () => { profileEdited = true; });
   byId('dc-profile-form').onsubmit = event => {
     event.preventDefault();
+    if(!profileDefaultKnown || busy) return;
     // Only this form's fields: the server merges them into the file as it is now, so a limit saved meanwhile in the
     // Settings tab is kept (this form's copy of the saved limits can be older than the file).
     const overrides = {}, replace = [...overrideKeys, 'vision'];
@@ -415,9 +567,17 @@
     if(byId('dc-vision').value !== 'auto') overrides.vision = byId('dc-vision').value === 'true';
     const profile = byId('dc-profile').value;
     change({action:'profile',profile,overrides,replace}, 'Saving profile', async () => {
+      const epoch = settingsEpoch, scope = browserScope();
       profileSaved = true; profileEdited = false;
+      preserveSettingsDraft();
+      // The profile changes inherited defaults. Wait out an older read, then
+      // fetch its new projection without discarding other unsaved fields.
+      if(loading.settings) await loading.settings;
+      if(epoch !== settingsEpoch || scope !== browserScope()) return;
+      await loadSettings();
+      if(epoch !== settingsEpoch || scope !== browserScope()) return;
       byId('dc-profile-note').textContent = `Saved for new sessions: ${profile}.`;
-      feedback(`Saved ${profile} for new sessions. This session remains ${runtime.profile.name}.`);
+      feedback(`Saved ${profile} for new sessions.${runtime?.profile ? ' This session remains ' + runtime.profile.name + '.' : ' These defaults will apply when you start a chat.'}`);
     });
   };
   byId('dc-scope-form').onsubmit = event => {
@@ -428,26 +588,83 @@
 
   async function loadExtensions() {
     if(loading.extensions) return loading.extensions;
+    const read = ++extensionRead, epoch = settingsEpoch, scope = browserScope(), readRevision = revision;
+    const current = () => read === extensionRead && epoch === settingsEpoch && scope === browserScope() && readRevision === revision;
     loading.extensions = (async () => {
-      const readRevision = revision;
       try {
-        const data = await api('/api/extensions');
-        if(readRevision !== revision) return;
-        if(!Array.isArray(data.extensions)) throw new Error('Studio returned an unreadable extension catalog.');
-        extensions = data; state('dc-ext-state', ''); renderExtensions();
-      } catch(error) { if(readRevision === revision) state('dc-ext-state', error.message, loadExtensions); }
-      finally { delete loading.extensions; }
+        const [catalog, live, presets] = await Promise.allSettled([api('/api/extensions'), api('/api/runtime'), api('/api/presets')]);
+        if(!current()) return;
+        if(catalog.status !== 'fulfilled') throw catalog.reason;
+        if(!Array.isArray(catalog.value.extensions)) throw new Error('Studio returned an unreadable extension catalog.');
+        extensions = catalog.value;
+        const mcp = live.status === 'fulfilled' ? live.value.mcp : null;
+        extensionRuntime = mcp && typeof mcp.session_id === 'string' && mcp.session_id &&
+          mcp.session_id === window.DREAM_SESSION?.session_id && Array.isArray(mcp.servers) ? mcp : null;
+        extensionPresets = presets.status === 'fulfilled' && Array.isArray(presets.value.presets) ? presets.value : null;
+        state('dc-ext-state', ''); renderExtensions();
+      } catch(error) { if(current()) state('dc-ext-state', error.message, loadExtensions); }
+      finally { if(read === extensionRead) delete loading.extensions; }
     })(); return loading.extensions;
+  }
+  const folded = value => String(value || '').toLowerCase();
+  function savedMcpIncluded(row) {
+    if(!extensionPresets) return null;
+    if(extensionPresets.active === 'Default') return true;
+    const preset = extensionPresets.presets.find(item => item.name === extensionPresets.active);
+    if(!Array.isArray(preset?.items?.mcp) || !Array.isArray(preset?.items?.plugins)) return null;
+    return preset.items.mcp.some(name => folded(name) === folded(row.name)) ||
+      !!row.parent && preset.items.plugins.some(name => folded(name) === folded(row.parent.replace(/^plugin:/, '')));
+  }
+  function mcpAvailability(row, index) {
+    if(row.kind !== 'mcp') return '';
+    const live = extensionRuntime?.servers.find(server => folded(server.name) === folded(row.name));
+    const labels = {connected:'Connected this session',failed:'Connection failed',disabled:'Disabled for this session',
+      excluded:'Excluded by this session’s preset',not_loaded:'Not loaded in this session',disconnected:'Disconnected',
+      unavailable:'Connected; no tools available in this session'};
+    const status = labels[live?.state] || 'Session availability not verified';
+    const count = value => Number.isInteger(value) && value >= 0 ? number(value) : 'Not reported';
+    const included = savedMcpIncluded(row), preset = extensionPresets?.active;
+    const canInclude = included === false && preset && preset !== 'Default' && typeof extensionPresets.sha256 === 'string';
+    const reason = typeof live?.reason === 'string' ? live.reason.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0,240) : '';
+    return `<section class="dc-mcp-status" aria-label="${esc(row.name)} availability">
+      <dl class="dc-meta"><dt>Preference</dt><dd>${row.enabled ? 'Enabled' : 'Disabled'} · saved configuration</dd>
+      <dt>This session</dt><dd>${esc(status)}${extensionRuntime?.preset ? ' · preset: ' + esc(extensionRuntime.preset) : ''}</dd>
+      <dt>Tools</dt><dd>${live ? `${count(live.available_count)} available · ${count(live.discovered_count)} discovered` : 'Availability not reported'}</dd>
+      <dt>New sessions</dt><dd>${preset ? `Preset: ${esc(preset)} · ${included === true ? 'included' : included === false ? 'excluded' : 'selection unverified'}` : 'Saved preset unavailable; refresh to check'}</dd></dl>
+      ${reason ? `<p>${esc(reason)}</p>` : ''}
+      ${!extensionRuntime ? '<p>Connection status is unavailable. On is a saved preference, not proof that this session can use the server.</p>' : ''}
+      ${included === true && live?.state === 'excluded' ? '<p>Saved inclusion applies to a new session. This session still excludes the server.</p>' : ''}
+      ${canInclude ? `<div class="dc-actions"><button type="button" data-mcp-include="${index}" data-mutate>Include in ${esc(preset)}</button></div><p>Includes this server for new sessions using that preset. The current session is unchanged.${row.enabled ? '' : ' Enable its saved preference too before starting a new session.'}</p>` : ''}
+      ${live?.state === 'connected' && Array.isArray(live.tools) && live.tools.length ? `<details><summary>Available tool names</summary><p>${esc(live.tools.filter(name => typeof name === 'string').slice(0,200).join(', '))}</p></details>` : ''}
+    </section>`;
+  }
+  async function includeMcp(row) {
+    if(busy || savedMcpIncluded(row) !== false || !extensionPresets || extensionPresets.active === 'Default') return;
+    const epoch = settingsEpoch, scope = browserScope(), preset = extensionPresets.active, sha256 = extensionPresets.sha256;
+    busy = true; revision++; syncDisabled();
+    try {
+      const result = await api('/api/presets', {op:'assign',preset,kind:'mcp',item:row.name,on:true,sha256}, true);
+      if(epoch !== settingsEpoch || scope !== browserScope()) return;
+      if(!Array.isArray(result?.presets) || !result.presets.find(item => item.name === preset)?.items?.mcp?.some(name => folded(name) === folded(row.name)))
+        throw new Error('Studio did not confirm preset inclusion. Refresh before trying again.');
+      extensionPresets = result; renderExtensions();
+      feedback(`${row.name} included in ${preset} for new sessions. This session is unchanged.${row.enabled ? '' : ' Enable the server preference before starting a new session.'}`);
+      window.dispatchEvent(new CustomEvent('dream:presets', {detail:'extensions'}));
+    } catch(error) {
+      if(epoch === settingsEpoch && scope === browserScope()) feedback(error.message + ' Refresh the catalog before retrying.', true);
+    } finally {
+      if(epoch === settingsEpoch && scope === browserScope()) { busy = false; syncDisabled(); byId('dc-ext-search').focus(); }
+    }
   }
   function renderExtensions() {
     if(!extensions) return;
     const data = extensions, term = byId('dc-ext-search').value.toLowerCase().trim(), kind = byId('dc-ext-kind').value;
-    const kinds = {skill:'Skills',plugin:'Plugins',mcp:'MCP',hook:'Hooks',tool:'Tools'};
-    byId('dc-ext-counts').innerHTML = Object.entries(data.counts || {}).map(([k, v]) => `<span><b>${number(v.enabled)}/${number(v.total)}</b> ${esc(kinds[k] || k)} on</span>`).join('');
+    const kinds = {plugin:'Plugins',mcp:'MCP',hook:'Hooks',tool:'Tools'};
+    byId('dc-ext-counts').innerHTML = Object.entries(data.counts || {}).filter(([kind]) => kind !== 'skill').map(([k, v]) => `<span><b>${number(v.enabled)}/${number(v.total)}</b> ${esc(kinds[k] || k)} ${k === 'mcp' ? 'enabled' : 'on'}</span>`).join('');
     const warnings = byId('dc-ext-warnings'); warnings.hidden = !data.warnings?.length;
     warnings.innerHTML = data.warnings?.length ? `<details class="dc-notice dc-warning"><summary>${data.warnings.length} catalog warning${data.warnings.length === 1 ? '' : 's'}</summary>${data.warnings.map(w => `<p>${esc(w)}</p>`).join('')}</details>` : '';
     byId('dc-usage-note').textContent = data.usage_note || 'Usage counts cover observed runtime events only. Absent history means not observed.';
-    const rows = data.extensions.filter(row => (kind === 'all' || row.kind === kind) && (!term || [row.name,row.id,row.description,...(row.capabilities || [])].join(' ').toLowerCase().includes(term)));
+    const rows = data.extensions.filter(row => row.kind !== 'skill' && (kind === 'all' || row.kind === kind) && (!term || [row.name,row.id,row.description,...(row.capabilities || [])].join(' ').toLowerCase().includes(term)));
     const list = byId('dc-ext-list');
     list.innerHTML = rows.length ? rows.map((row, index) => {
       const parent = data.extensions.find(item => item.id === row.parent);
@@ -464,10 +681,11 @@
         typeof row.override === 'boolean' ? `Saved override: ${row.override ? 'on' : 'off'}.` : `Default: ${row.default_enabled ? 'on' : 'off'}.`;
       return `<article class="dc-extension" data-extension="${esc(row.id)}"><div class="dc-row"><div class="dc-grow"><h4>${esc(row.name)}</h4><span class="dc-subtitle">${esc(kinds[row.kind] || row.kind)}${row.portable ? ' · portable' : ''}${row.version ? ' · ' + esc(row.version) : ''}</span></div><button class="dc-switch" role="switch" aria-checked="${!!row.enabled}" aria-label="${esc(row.name)} enabled" aria-describedby="dc-ext-note-${index}" data-index="${index}" data-mutate data-blocked="${!!blocked}"><i aria-hidden="true"></i><span>${row.enabled ? 'On' : 'Off'}</span></button></div>
         ${row.description ? `<p>${esc(row.description)}</p>` : ''}<span class="dc-help" id="dc-ext-note-${index}">${esc(note)}</span>
+        ${mcpAvailability(row, index)}
         ${row.provenance === 'python-tool-module' ? `<div class="dc-actions"><button data-source-index="${index}" aria-expanded="false" aria-controls="dc-module-${index}">Review Python source</button></div><section id="dc-module-${index}" class="dc-module-review" aria-label="${esc(row.name)} source review" hidden></section>` : ''}
         ${reviewHook ? `<details open class="dc-hook-review"><summary>Review executable hook</summary><dl class="dc-meta"><dt>Argv</dt><dd>${esc(JSON.stringify(row.command))}</dd><dt>Directory</dt><dd>${esc(row.cwd)}</dd><dt>Events</dt><dd>${esc(row.events.join(', '))}</dd><dt>Failure mode</dt><dd>${row.mode === 'gate' ? 'Gate · before-tool failures deny execution' : 'Observe · failures are reported; execution continues'}</dd><dt>Timeout</dt><dd>${esc(row.timeout_s)} seconds</dd></dl><p class="dc-help">Trust is bound to the configured command and script fingerprint. This does not grant tool permissions.</p><label class="dc-trust-label"><input type="checkbox" data-trust-index="${index}">I trust ${esc(row.name)} to run this configured command</label></details>` : ''}
         <details><summary>Source & usage · ${esc(observed)}</summary><dl class="dc-meta"><dt>ID</dt><dd>${esc(row.id)}</dd><dt>Source</dt><dd>${esc(row.path || row.source || 'Not reported')}</dd><dt>Provenance</dt><dd>${esc(row.provenance || 'Not reported')}</dd>${row.sha256 ? `<dt>SHA-256</dt><dd>${esc(row.sha256)}</dd>` : ''}${row.trust_error ? `<dt>Trust error</dt><dd>${esc(row.trust_error)}</dd>` : ''}${row.parent ? `<dt>Parent</dt><dd>${esc(row.parent)}</dd>` : ''}${row.capabilities?.length ? `<dt>Capabilities</dt><dd>${esc(row.capabilities.join(', '))}</dd>` : ''}<dt>Observed</dt><dd>${esc(observed)}</dd>${row.usage?.last_observed_at ? `<dt>Last event</dt><dd>${esc(row.usage.last_observed_at)}</dd>` : ''}</dl></details></article>`;
-    }).join('') : `<div class="dc-empty"><h4>${data.extensions.length ? 'No matching capabilities' : 'No extensions reported'}</h4><p>${data.extensions.length ? 'Try a different name or choose All types.' : 'Installed Dream skills, plugins and connected tools will appear here.'}</p></div>`;
+    }).join('') : `<div class="dc-empty"><h4>${data.extensions.some(row => row.kind !== 'skill') ? 'No matching capabilities' : 'No extensions reported'}</h4><p>${data.extensions.some(row => row.kind !== 'skill') ? 'Try a different name or choose All types.' : 'Installed plugins and connected tools will appear here.'}</p></div>`;
     list.querySelectorAll('[data-index]').forEach(button => {
       const row = rows[Number(button.dataset.index)];
       const review = list.querySelector(`[data-trust-index="${button.dataset.index}"]`);
@@ -485,15 +703,19 @@
         change(payload, row.enabled ? 'Disabling extension' : 'Enabling extension', async () => {
           await loadExtensions(); feedback(`${row.name}: ${row.enabled ? 'off' : 'on'} saved.${row.enabled ? '' : ' Start a new session if this capability was not loaded.'}`);
           const replacement = [...list.querySelectorAll('[data-extension]')].find(node => node.dataset.extension === row.id);
-          replacement?.querySelector('button')?.focus();
+          return replacement?.querySelector('button');
         });
       };
+    });
+    list.querySelectorAll('[data-mcp-include]').forEach(button => {
+      button.onclick = () => includeMcp(rows[Number(button.dataset.mcpInclude)]);
     });
     list.querySelectorAll('[data-source-index]').forEach(button => {
       button.onclick = () => reviewModule(rows[Number(button.dataset.sourceIndex)], byId('dc-module-' + button.dataset.sourceIndex), button);
     });
     syncDisabled();
   }
+  window.addEventListener('dream:presets', event => { if(event.detail !== 'extensions' && dialog.open && tab === 'extensions' && !busy) loadExtensions(); });
   byId('dc-ext-search').oninput = renderExtensions;
   byId('dc-ext-kind').onchange = renderExtensions;
 
@@ -595,7 +817,7 @@
         ${row.error ? `<p class="dc-notice dc-error">${esc(row.error)}</p>` : ''}
         <div class="dc-actions"><button data-demo-action="extract" data-index="${index}" data-mutate data-blocked="${!canExtract}">Extract frames</button><button data-demo-action="analyze" data-index="${index}" data-mutate data-blocked="${!canAnalyze || queued.has(row.id)}">Analyze with model</button><button data-demo-action="evidence" data-index="${index}" ${!canAnalyze ? 'disabled' : ''}>Annotate evidence</button><button data-demo-action="review" data-index="${index}" ${!hasDraft ? 'disabled' : ''}>Review skill draft</button></div>
         ${queued.has(row.id) ? '<p class="dc-help">Queued in the terminal session. Refresh for a draft; model analysis is not a verification result.</p>' : ''}
-        ${installed.has(row.id) ? `<p class="dc-help">Installed disabled. Enable deliberately in Extensions after review.</p><div class="dc-path">${esc(installed.get(row.id))}</div>` : ''}</article>`;
+        ${installed.has(row.id) ? `<p class="dc-help">Installed disabled. Enable deliberately in Skills after review.</p><div class="dc-path">${esc(installed.get(row.id))}</div>` : ''}</article>`;
     }).join('') : '<div class="dc-empty"><h4>No demonstrations yet</h4><p>Record a specific workflow or import a video. Nothing is captured or analyzed automatically.</p></div>';
     list.querySelectorAll('[data-demo-action]').forEach(button => {
       const row = rows[Number(button.dataset.index)], action = button.dataset.demoAction;
@@ -700,8 +922,8 @@
       byId('dc-draft-agree').onchange = syncDisabled;
       byId('dc-draft-close').onclick = () => { box.hidden = true; draftId = null; byId('dc-tab-learn').focus(); };
       byId('dc-draft-install').onclick = () => change({action:'learn_install',id:row.id}, 'Installing reviewed skill', async result => {
-        if(result?.enabled !== false || !result?.path) throw new Error('Studio did not confirm a disabled installation. Refresh Extensions to check its state.');
-        installed.set(row.id, result.path); feedback('Skill installed disabled. Enable it explicitly from Extensions when ready.');
+        if(result?.enabled !== false || !result?.path) throw new Error('Studio did not confirm a disabled installation. Refresh Skills to check its state.');
+        installed.set(row.id, result.path); feedback('Skill installed disabled. Enable it explicitly from Skills when ready.');
         await loadLearning();
       });
       box.querySelector('pre').focus(); syncDisabled();
@@ -738,105 +960,229 @@
     event.preventDefault();
     change({action:'learn_import',path:byId('dc-import-path').value.trim(),name:byId('dc-import-name').value.trim()}, 'Importing video', async () => { await loadLearning(); feedback('Video imported. Extract frames when ready.'); });
   };
-  // Settings (DREAM-143): every setting with its value and where it came from. Only what the settings
-  // writer can change has a control; the server validates every value and names the key it refused.
+  function readContextDefault(view) {
+    contextDefaultKnown = false;
+    if(!view || view.ok === false) {
+      byId('dc-context-saved').textContent = 'Saved context default is unavailable. Refresh Settings to try again.';
+      syncContextControls(); return;
+    }
+    if(view.context_default && Object.hasOwn(view.context_default, 'configured_limit')) {
+      contextDefault = view.context_default.configured_limit;
+      contextDefaultKnown = true;
+    } else if(runtime?.settings) {
+      contextDefault = runtime.settings.overrides?.context_limit ?? null;
+      contextDefaultKnown = true;
+    }
+    if(contextDefaultKnown && !contextEdited) {
+      byId('dc-context-mode').value = contextDefault === null ? 'auto' : 'custom';
+      byId('dc-context-limit').value = contextDefault ?? '';
+    }
+    byId('dc-context-saved').textContent = contextDefaultKnown ? 'Saved default: ' + (contextDefault === null ? 'Automatic (model capacity).' : number(contextDefault) + ' tokens.') + ' Applies to new chats on this computer.' : 'Saved context default is unavailable. Refresh Settings to try again.';
+    if(view.context_default?.notice) byId('dc-context-saved').textContent += ' ' + view.context_default.notice;
+    syncContextControls();
+  }
+  function syncContextControls() {
+    const custom = byId('dc-context-mode').value === 'custom';
+    byId('dc-context-custom').hidden = !custom;
+    byId('dc-context-limit').required = custom;
+    byId('dc-context-fields').disabled = busy;
+    byId('dc-context-save').disabled = busy || !contextDefaultKnown || !settingsIdentity(settingsView);
+    byId('dc-context-apply').disabled = busy || contextStatus?.can_apply !== true || !contextStatus?.session_id;
+  }
+  function renderContextStatus() {
+    const status = contextStatus || {};
+    byId('dc-context-window').textContent = status.window > 0 ? number(status.window) + ' tokens' : 'No active window reported';
+    byId('dc-context-capacity').textContent = status.capacity > 0 ? number(status.capacity) + ' tokens' : 'Not reported';
+    byId('dc-context-source').textContent = [status.source ? 'Window source: ' + status.source + '.' : '', status.capacity_source ? 'Capacity source: ' + status.capacity_source + '.' : ''].filter(Boolean).join(' ');
+    byId('dc-context-reason').textContent = status.reason || (status.can_apply ? 'Apply changes this chat only, while idle. It keeps your conversation.' : 'Start a conversation to apply a context limit.');
+    syncContextControls();
+  }
+  function contextValue() {
+    if(byId('dc-context-mode').value === 'auto') return null;
+    const input = byId('dc-context-limit');
+    if(!input.reportValidity()) throw new Error('Enter a whole context limit between 2,048 and 2,000,000 tokens.');
+    const value = Number(input.value);
+    if(!Number.isSafeInteger(value) || value < 2048 || value > 2000000) throw new Error('Enter a whole context limit between 2,048 and 2,000,000 tokens.');
+    return value;
+  }
+  function contextMessage(message, error = false) {
+    const node = byId('dc-context-message'); node.textContent = message;
+    node.classList.toggle('dc-context-error', error); node.setAttribute('role', error ? 'alert' : 'status');
+  }
+  byId('dc-context-form').addEventListener('input', () => { contextEdited = true; syncContextControls(); contextMessage('Unsaved context selection. Choose Save default or Apply to current chat.'); });
+  byId('dc-context-mode').onchange = () => { contextEdited = true; syncContextControls(); };
+  async function writeContext(apply) {
+    let value;
+    try { value = contextValue(); } catch(error) { contextMessage(error.message, true); return; }
+    if(busy || (apply && (contextStatus?.can_apply !== true || !contextStatus.session_id))) return;
+    const payload = apply ? {action:'context_window',context_limit:value,session_id:contextStatus.session_id} : {action:'settings_save',key:'overrides.context_limit',value,scope:'global'};
+    await change(payload, apply ? 'Applying context to current chat' : 'Saving context default', async result => {
+      if(apply) {
+        if(!result || !Number.isFinite(result.window) || !result.session_id) throw new Error('Studio did not confirm the current context window. Refresh to check its state.');
+        contextStatus = result; renderContextStatus();
+        contextMessage('Current chat now uses ' + number(result.window) + ' tokens. Your conversation was kept. The saved default is unchanged.');
+      } else {
+        if(result?.key !== 'overrides.context_limit' || !Array.isArray(result.settings?.sections)) throw new Error('Studio did not confirm the saved default. Refresh to check its state.');
+        contextEdited = false; settingsView = result.settings; preserveSettingsDraft(); readContextDefault(result.settings);
+        contextMessage('Context default saved for new chats. Use Apply to current chat to change this conversation.');
+      }
+    });
+    // change() retains the draft and exposes any server refusal in the shared alert.
+  }
+  byId('dc-context-form').onsubmit = event => { event.preventDefault(); writeContext(false); };
+  byId('dc-context-apply').onclick = () => writeContext(true);
+
+  // Settings shows editable controls only. Core readers and other views keep
+  // their stored values; the server validates every submitted change.
   const sourceBadge = {session:'Session', env:'Environment', project:'Project', global:'Saved', default:'Default', 'not-applied':'Not applied'};
-  // A saved value has a reset button; it removes the value where it is saved (the project file's over the global one).
   const resettable = row => row.origin === 'global' || row.origin === 'project';
-  // In the project scope a role takes a model name only: the provider select is shown but not changeable.
-  const projectOnly = ' disabled data-keep-disabled="true" title="Providers are saved on this computer (global scope); a project file names models only."';
-  const providerSelect = (label, options) => `<select aria-label="${esc(label)} provider" data-setting-provider${settingsScope === 'project' ? projectOnly : ''}>${options}</select>`;
+  const relocatedSettingsSections = new Set(['models','roles','council','agents','engine','permissions','media']);
+  const relocatedSettingsKeys = new Set(['behaviour.response_style','overrides.context_limit','overrides.output_tokens','overrides.idle_timeout_s']);
+  const settingVisible = row => row.edit && ['switch','number','choice','text'].includes(row.edit.kind) &&
+    !relocatedSettingsKeys.has(row.key) && (!row.scopes || row.scopes.includes(settingsScope));
   async function loadSettings() {
     if(loading.settings) return loading.settings;
     loading.settings = (async () => {
-      const readRevision = revision;
+      const readRevision = revision, epoch = settingsEpoch, scope = browserScope();
       try {
         const data = await api('/api/control', {action:'settings_get'});
-        if(readRevision !== revision) return;
+        if(readRevision !== revision || epoch !== settingsEpoch || scope !== browserScope()) return;
         if(!data || !Array.isArray(data.sections)) throw new Error('Studio returned unreadable settings.');
-        settingsView = data; renderSettings();
-      } catch(error) { if(readRevision === revision) state('dc-settings-state', error.message, loadSettings); }
-      finally { delete loading.settings; }
+        if(!currentSettings(data)) throw new Error('Settings belong to a different workspace or session. Refresh Settings.');
+        const returning = settingsIdentity(settingsView) !== settingsIdentity(data);
+        settingsView = data; if(returning) restoreSettingsDraft(data); readContextDefault(data); readProfileDefault(data);
+        if(returning) contextMessage(contextEdited ? 'Unsaved context selection restored for this workspace and session. Choose Save default or Apply to current chat.' : '');
+        renderSettings();
+      } catch(error) { if(readRevision === revision && epoch === settingsEpoch && scope === browserScope()) {
+        readContextDefault(null); profileDefaultKnown = false;
+        byId('dc-settings-content').hidden = true;
+        state('dc-settings-state', error.message, loadSettings);
+        filterSettings(); syncDisabled();
+      } }
+      finally { if(epoch === settingsEpoch) delete loading.settings; }
     })();
     return loading.settings;
   }
+  function readProfileDefault(view) {
+    const saved = view.profile_default || runtime?.settings;
+    if(view.ok === false || !saved) { profileDefaultKnown = false; syncDisabled(); return; }
+    // Availability belongs to the fresh view; a restored draft only protects values.
+    profileDefaultKnown = true; profileSaved = false;
+    if(profileEdited) return;
+    byId('dc-profile').value = saved.profile || 'auto';
+    for(const key of overrideKeys) byId('dc-' + key).value = saved.overrides?.[key] ?? '';
+    byId('dc-vision').value = typeof saved.overrides?.vision === 'boolean' ? String(saved.overrides.vision) : 'auto';
+    byId('dc-profile-note').textContent = 'Saved defaults apply to new chats on this computer. Current chats keep their settings.';
+  }
   function settingEditor(row, id) {
     const edit = row.edit, describe = `aria-describedby="${id}-help"`;
-    if(!edit) return `<p class="dc-setting-value"><span class="dc-value">${esc(row.display)}</span></p><p class="dc-help dc-locked" id="${id}-locked">${esc(row.locked || 'Read-only here.')}</p>`;
+    if(!edit) return '';
+    if(edit.kind === 'text') return `<form class="dc-setting-edit" novalidate data-setting-form><input type="text" maxlength="${esc(edit.maxlength ?? 200)}" placeholder="${esc(edit.placeholder || '')}" value="${esc(edit.value ?? '')}" aria-label="${esc(row.label)}" ${describe} data-setting-input><button type="submit" class="dc-primary">Save</button>${resettable(row) ? '<button type="button" data-setting-reset>Use default</button>' : ''}</form>`;
     if(edit.kind === 'switch') return `<div class="dc-row"><button type="button" class="dc-switch" role="switch" aria-checked="${row.value === true}" aria-label="${esc(row.label)}" ${describe} data-setting-switch><i aria-hidden="true"></i><span>${row.value === true ? 'On' : 'Off'}</span></button>${resettable(row) ? '<button type="button" data-setting-reset>Use default</button>' : ''}</div>`;
     if(edit.kind === 'number') return `<form class="dc-setting-edit" novalidate data-setting-form><input type="number" inputmode="${edit.step === 'any' ? 'decimal' : 'numeric'}" step="${esc(edit.step ?? 1)}" min="${esc(edit.min)}" max="${esc(edit.max)}" placeholder="${esc(edit.placeholder)}" value="${esc(edit.value ?? '')}" aria-label="${esc(row.label)}" ${describe} data-setting-input><button type="submit" class="dc-primary">Save</button>${resettable(row) ? '<button type="button" data-setting-reset>Use default</button>' : ''}</form>`;
     if(edit.kind === 'choice') return `<form class="dc-setting-edit" novalidate data-setting-form><select aria-label="${esc(row.label)}" ${describe} data-setting-input>${edit.choices.map(c => `<option value="${esc(c)}"${c === edit.value ? ' selected' : ''}>${esc((edit.labels || {})[c] || c)}</option>`).join('')}</select><button type="submit" class="dc-primary">Save</button>${resettable(row) ? '<button type="button" data-setting-reset>Use default</button>' : ''}${edit.texts ? `<p class="dc-help dc-choice-text" data-choice-text style="white-space:pre-line;flex-basis:100%">${esc(edit.texts[edit.value] || '')}</p>` : ''}</form>`;
-    if(edit.kind === 'council') {
-      // A Council advisor (DREAM-145): the model is free text with the Council panel's suggestions; the effort is one of the listed ones or the provider's default.
-      const list = `${id}-models`;
-      const efforts = ['<option value="">Provider default</option>', ...(edit.efforts || []).map(e => `<option value="${esc(e)}"${e === edit.effort ? ' selected' : ''}>${esc(e)}</option>`)].join('');
-      return `<form class="dc-setting-edit dc-role-edit" novalidate data-setting-form><input type="text" list="${list}" value="${esc(edit.model)}" placeholder="Provider's default model" autocomplete="off" spellcheck="false" aria-label="${esc(row.label)} model" ${describe} data-setting-input><datalist id="${list}">${(edit.models || []).map(m => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('')}</datalist><select aria-label="${esc(row.label)} effort" data-setting-effort>${efforts}</select><button type="submit" class="dc-primary">Save</button>${edit.removable ? '<button type="button" data-setting-reset>Use provider defaults</button>' : ''}</form>`;
-    }
-    // A role: the provider list, the meaning of "unset" and the placeholder come from the role's own rule (DREAM-145).
-    const unset = edit.provider_unset == null ? [] : [`<option value="">${esc(edit.provider_unset)}</option>`];
-    const options = [...unset, ...edit.providers.map(key => `<option value="${esc(key)}"${key === edit.provider ? ' selected' : ''}>${esc(key)}</option>`)].join('');
-    return `<form class="dc-setting-edit dc-role-edit" novalidate data-setting-form><input type="text" value="${esc(edit.model)}" placeholder="${esc(edit.model_placeholder || 'Same as main')}" autocomplete="off" spellcheck="false" aria-label="${esc(row.label)} model" ${describe} data-setting-input>${providerSelect(row.label, options)}<button type="submit" class="dc-primary">Save</button>${edit.removable ? `<button type="button" data-setting-reset>${esc(edit.reset)}</button>` : ''}</form>`;
+    return '';
   }
+
+  // Search setting meaning and current values, not shared button/source text or
+  // unselected choices. Wire once so an unavailable first read still works.
+  function settingSearchText(section) {
+    const copy = section.cloneNode(true);
+    copy.querySelectorAll('button,select,input,.dc-setting-source,.dc-source,.dc-pill').forEach(node => node.remove());
+    const values = [...section.querySelectorAll('input,select')].map(input =>
+      input.tagName === 'SELECT' ? input.selectedOptions[0]?.textContent : input.value);
+    return [copy.textContent,...values].join(' ').toLocaleLowerCase();
+  }
+  function filterSettings() {
+    const box = byId('dc-settings-content'), query = settingsQuery.toLocaleLowerCase().trim();
+    let matches = 0;
+    box.querySelectorAll('[data-section]').forEach(section => {
+      let count = 0;
+      section.querySelectorAll('[data-key]').forEach(node => {
+        const row = settingsView?.sections.flatMap(section => section.rows).find(row => row.key === node.dataset.key);
+        const input = node.querySelector('[data-setting-input]');
+        const value = input ? input.value : row?.value;
+        const text = [row?.label,row?.help,row?.key,value,row?.edit?.labels?.[value]].join(' ').toLocaleLowerCase();
+        node.hidden = !!query && !text.includes(query);
+        if(!node.hidden) count++;
+      });
+      matches += count; section.hidden = count === 0;
+      section.open = query ? count > 0 : expandedSettings.has(section.dataset.section);
+    });
+    for(const id of ['dc-context-settings','dc-profile-section']) {
+      const section = byId(id);
+      section.hidden = !!query && !settingSearchText(section).includes(query);
+      if(!section.hidden) matches++;
+      if(id === 'dc-profile-section' && query && !section.hidden) {
+        section.open = true;
+        section.querySelectorAll('details').forEach(detail => { detail.open = settingSearchText(detail).includes(query); });
+      }
+    }
+    const empty = byId('dc-settings-empty');
+    if(empty) empty.hidden = matches > 0;
+  }
+  byId('dc-settings-search').oninput = event => { settingsQuery = event.target.value; filterSettings(); };
+
   function renderSettings() {
     const view = settingsView, box = byId('dc-settings-content');
+    const focused = document.activeElement, focusedRow = focused?.closest('[data-key]');
+    const focusKey = box.contains(focusedRow) ? focusedRow.dataset.key : null;
+    const focusIndex = focusKey ? [...focusedRow.querySelectorAll('input,select,button')].indexOf(focused) : -1;
+    if(!view.project_file) settingsScope = 'global';
+    settingsEdited = settingDrafts.size > 0;
     if(view.ok === false) {
       box.hidden = true;
       state('dc-settings-state', String(view.error || 'The settings file cannot be used.'), loadSettings);
-      return;
+      filterSettings(); syncDisabled(); return;
     }
     state('dc-settings-state', ''); box.hidden = false;
     let index = 0;
     const warnings = view.warnings?.length ? `<section class="dc-notice dc-warning dc-settings-warnings" aria-labelledby="dc-settings-warnings"><h4 id="dc-settings-warnings">${view.warnings.length === 1 ? 'One setting to check' : view.warnings.length + ' settings to check'}</h4><ul>${view.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></section>` : '';
     // The scope choice (DREAM-146): every Save and every switch writes where it points; a reset removes the value where it is saved.
     const scopeChoice = view.project_file ? `<fieldset class="dc-settings-scope"><legend>Save changes to</legend>
-        <label><input type="radio" name="dc-settings-scope" value="global" data-settings-scope${settingsScope === 'global' ? ' checked' : ''}> This computer <span class="dc-path">${esc(view.file)}</span></label>
-        <label><input type="radio" name="dc-settings-scope" value="project" data-settings-scope${settingsScope === 'project' ? ' checked' : ''}> This workspace <span class="dc-path">${esc(view.project_file)}</span></label>
-        <p class="dc-help">A workspace file holds model names, output and behaviour only; providers, the profile, permissions and privacy stay on this computer. A workspace value is used over the saved one and shows the Project badge.</p></fieldset>` : '';
-    box.innerHTML = `<p class="dc-help">Every setting Dream uses, its value, and where the value comes from. Saved settings live in <span class="dc-path">${esc(view.file)}</span>, shared with the terminal's <code>/settings</code>. Resolved for ${esc(view.provider)}${view.model ? ' · ' + esc(view.model) : ''}.</p>${scopeChoice}${warnings}` +
-      view.sections.map(section => {
-        const rows = section.rows.map(row => {
+        <label><input type="radio" name="dc-settings-scope" value="global" data-settings-scope${settingsScope === 'global' ? ' checked' : ''}> This computer</label>
+        <label><input type="radio" name="dc-settings-scope" value="project" data-settings-scope${settingsScope === 'project' ? ' checked' : ''}> This workspace</label>
+        <p class="dc-help">Workspace controls show only output and behaviour settings supported in this scope. Other preferences are saved to this computer.</p></fieldset>` : '';
+    box.innerHTML = `<p class="dc-help">${view.session_active === false ? esc(view.notice || 'No active conversation. Saved settings apply when a conversation starts.') : 'Resolved for ' + esc(view.provider) + (view.model ? ' · ' + esc(view.model) : '') + '.'}</p>${scopeChoice}${warnings}` +
+      view.sections.filter(section => !relocatedSettingsSections.has(section.id)).map(section => {
+        const visibleRows = section.rows.filter(settingVisible);
+        if(!visibleRows.length) return '';
+        const rows = visibleRows.map(row => {
           const id = 'dc-set-' + (index++);
           return `<article class="dc-setting" data-key="${esc(row.key)}"><div class="dc-row dc-wrap"><h4 class="dc-grow" id="${id}-label">${esc(row.label)}</h4><span class="dc-source dc-src-${esc(row.origin)}" title="${esc(row.source_text)}">${esc(sourceBadge[row.origin] || row.origin)}</span>${row.restart_label ? `<span class="dc-pill dc-restart" title="${esc(row.applies)}">${esc(row.restart_label)}</span>` : ''}</div>
-            <p class="dc-help" id="${id}-help">${esc(row.help)} <span class="dc-setting-meta">${esc(row.source_text)} · applies: ${esc(row.applies)} · <code>${esc(row.key)}</code></span></p>${settingEditor(row, id)}</article>`;
+            <p class="dc-help" id="${id}-help">${esc(row.help)}</p><details class="dc-setting-source"><summary>Source and when it applies</summary><p class="dc-help">${esc(row.source_text)}. ${esc(row.applies)} <code>${esc(row.key)}</code></p></details>${settingEditor(row, id)}</article>`;
         }).join('');
-        const extra = section.id === 'models' ? `<h4 class="dc-subhead">Providers</h4><dl class="dc-meta dc-providers">${(view.providers || []).map(p => `<dt>${esc(p.label)}</dt><dd>${esc(p.kind)}${p.endpoint ? ' · ' + esc(p.endpoint) : ''} · key: ${esc(p.credential)}</dd>`).join('')}</dl>` :
-          section.id === 'roles' ? `<form class="dc-setting-add" novalidate data-agent-form><h4 class="dc-subhead">Give one sub-agent type its own model</h4><div class="dc-setting-edit dc-role-edit"><select aria-label="Sub-agent type" data-agent-name>${(view.agents || []).map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('')}</select><input type="text" placeholder="Model name" autocomplete="off" spellcheck="false" aria-label="Sub-agent model" data-agent-model><select aria-label="Sub-agent provider" data-agent-provider${settingsScope === 'project' ? projectOnly : ''}><option value="">Not set · local MachX only</option>${(view.role_providers || []).map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join('')}</select><button type="submit">Add</button></div><p class="dc-row-error dc-notice dc-error" role="alert" hidden></p></form>` :
-          section.id === 'profile' ? '<div class="dc-actions"><button type="button" data-open-runtime>Open Runtime · Next session</button></div>' : '';
-        return `<section class="dc-section dc-settings-section" aria-labelledby="dc-settings-${esc(section.id)}"><h3 id="dc-settings-${esc(section.id)}">${esc(section.title)}</h3><p class="dc-help">${esc(section.intro)}</p>${rows}${extra}</section>`;
+        return `<details class="dc-section dc-settings-section" data-section="${esc(section.id)}" ${expandedSettings.has(section.id) ? 'open' : ''}><summary><h3 id="dc-settings-${esc(section.id)}">${esc(section.title)}</h3></summary><p class="dc-help">${esc(section.intro)}</p>${rows}</details>`;
       }).join('');
+    box.insertAdjacentHTML('beforeend', '<p id="dc-settings-empty" class="dc-help" role="status" hidden>No matching settings. Try another word.</p>');
+    box.querySelectorAll('[data-section]').forEach(section => section.addEventListener('toggle', () => {
+      if(!settingsQuery.trim()) { if(section.open) expandedSettings.add(section.dataset.section); else expandedSettings.delete(section.dataset.section); }
+    }));
     box.querySelectorAll('[data-key]').forEach(node => {
       const row = view.sections.flatMap(section => section.rows).find(item => item.key === node.dataset.key);
+      const input = node.querySelector('[data-setting-input]');
+      const draft = settingDrafts.get(settingsScope + ':' + row.key);
+      if(input && draft !== undefined) input.value = draft;
       const form = node.querySelector('[data-setting-form]');
       if(form) form.onsubmit = event => {
         event.preventDefault();
         const input = form.querySelector('[data-setting-input]');
-        // The Council is one file for every workspace: always the global scope. A project-scope role sends its model only.
-        const council = row.edit.kind === 'council';
-        const value = row.edit.kind === 'number' || row.edit.kind === 'choice' ? input.value.trim()
-          : council ? {model:input.value.trim(), effort:form.querySelector('[data-setting-effort]').value}
-          : settingsScope === 'project' ? {model:input.value.trim()}
-          : {model:input.value.trim(), provider:form.querySelector('[data-setting-provider]').value};
-        saveSetting(row, value, node, council ? 'global' : settingsScope);
+        saveSetting(row, input.value.trim(), node, settingsScope, view);
       };
       const choice = node.querySelector('select[data-setting-input]');
       if(choice && row.edit?.texts) choice.onchange = () => { const t = node.querySelector('[data-choice-text]'); if(t) t.textContent = row.edit.texts[choice.value] || ''; };
       const toggle = node.querySelector('[data-setting-switch]');
-      if(toggle) toggle.onclick = () => saveSetting(row, row.value !== true, node, settingsScope);
-      // A reset removes the value where it is saved: the project file's, else the global file's (a Council row is global).
+      if(toggle) toggle.onclick = () => saveSetting(row, row.value !== true, node, settingsScope, view);
+      // A reset removes the value where it is saved, preserving the other scope.
       const reset = node.querySelector('[data-setting-reset]');
-      if(reset) reset.onclick = () => saveSetting(row, null, node, row.origin === 'project' ? 'project' : 'global');
+      if(reset) reset.onclick = () => saveSetting(row, null, node, row.origin === 'project' ? 'project' : 'global', view);
     });
     box.querySelectorAll('[data-settings-scope]').forEach(radio => radio.onchange = () => { if(radio.checked) { settingsScope = radio.value; renderSettings(); } });
-    const add = box.querySelector('[data-agent-form]');
-    if(add) add.onsubmit = event => {
-      event.preventDefault();
-      const agent = add.querySelector('[data-agent-name]').value;
-      const model = add.querySelector('[data-agent-model]').value.trim();
-      saveSetting({key:'roles.subagents.' + agent, label:'Sub-agent: ' + agent}, settingsScope === 'project' ? {model} : {model, provider:add.querySelector('[data-agent-provider]').value}, add, settingsScope);
-    };
-    const runtimeLink = box.querySelector('[data-open-runtime]');
-    if(runtimeLink) runtimeLink.onclick = () => selectTab('runtime', true);
-    syncDisabled();
+    filterSettings(); syncDisabled();
+    if(focusKey && focusIndex >= 0) {
+      const row = [...box.querySelectorAll('[data-key]')].find(node => node.dataset.key === focusKey);
+      row?.querySelectorAll('input,select,button')[focusIndex]?.focus({preventScroll:true});
+    }
   }
   function rowError(node, message) {
     let error = node.querySelector('.dc-row-error');
@@ -849,20 +1195,29 @@
       control.setAttribute('aria-describedby', described.join(' '));
     });
   }
-  async function saveSetting(row, value, node, scope) {
-    if(busy) return;
+  async function saveSetting(row, value, node, scope, origin) {
+    if(busy || settingsIdentity(origin) !== settingsIdentity(settingsView)) return;
+    const epoch = settingsEpoch, browser = browserScope();
+    let fence;
+    try {
+      fence = settingsFence(origin);
+      if((scope || settingsScope) === 'project' && !origin.project_file) throw new Error('This workspace has no settings file. Refresh Settings before saving.');
+    } catch(error) { rowError(node,error.message); return; }
     busy = true; revision++; byId('dc-pending').hidden = false; byId('dc-pending').textContent = 'Saving ' + row.label + '…';
     byId('dc-feedback').hidden = true; rowError(node, ''); syncDisabled();
     let saved = false;
     try {
-      const result = await api('/api/control', {action:'settings_save', key:row.key, value, scope: scope || settingsScope});
+      const result = await api('/api/control', {action:'settings_save', key:row.key, value, scope: scope || settingsScope, ...fence});
+      if(epoch !== settingsEpoch || browser !== browserScope()) return;
+      if(settingsIdentity(result?.settings) !== settingsIdentity(origin)) throw new Error('Settings response belongs to another workspace or session. Refresh Settings.');
       if(result?.key !== row.key || !Array.isArray(result.settings?.sections)) throw new Error('Studio did not confirm this setting. Refresh to check the current state.');
-      revision++; settingsView = result.settings; saved = true;
+      revision++; settingsView = result.settings; settingDrafts.delete((scope || settingsScope) + ':' + row.key); saved = true;
       feedback(`${row.label} (${row.key}): ${result.applies}`);
-    } catch(error) { rowError(node, error.message); }
+    } catch(error) { if(epoch === settingsEpoch && browser === browserScope()) rowError(node, error.message); }
     finally {
+      if(epoch !== settingsEpoch || browser !== browserScope()) return;
       busy = false; byId('dc-pending').hidden = true;
-      if(saved) renderSettings();
+      if(saved) { preserveSettingsDraft(); renderSettings(); }
       syncDisabled();
       // Controls were disabled while saving; return focus to the row (the invalid field after a refusal).
       const target = saved ? [...byId('dc-settings-content').querySelectorAll('[data-key]')].find(item => item.dataset.key === row.key) : node;
@@ -875,7 +1230,7 @@
     // are metadata reads only; never start capture or model analysis on a timer.
     pollTimer = setTimeout(async () => {
       if(!busy && (wasRecording || !document.hidden)) {
-        if(dialog.open && tab === 'runtime') { updateScope(); await loadRuntime(); }
+        if(dialog.open && ['runtime','settings'].includes(tab)) { if(runtime) updateScope(); await loadRuntime(); }
         await loadLearning();
       }
       schedulePoll();

@@ -69,66 +69,15 @@ async def test_controls_below_understand_without_top_model_pill(frontiers):
     assert not any(call["action"] == "council_configure" for call in api.calls)
     assert not errors
 
-async def test_first_frontier_leads_members_join_and_last_returns_to_local(frontiers):
-    page, api, _, errors=frontiers
-    await select(page,"Codex")
-    assert api.status["config"]["orchestrator"] == "codex"
-    await select(page,"Gemini")
-    assert api.status["config"]["advisors"] == ["antigravity"]
-    await select(page,"Codex",False)
-    assert api.status["config"]["orchestrator"] == "antigravity"
-    await select(page,"Gemini",False)
-    assert api.status["config"]["orchestrator"] == "machx"
-    assert api.status["model"] == "local-fixture"
-    assert api.status["config"]["advisors"] == []
-    assert not errors
-
-async def test_member_toggle_preserves_models_efforts_and_unsaved_settings(frontiers):
-    page, api, _, errors=frontiers
-    await select(page,"Codex")
-    api.status["model"]="selected-codex"
-    api.status["config"].update(orchestrator_effort="high", advisor_models={"antigravity":"gemini-selected"}, advisor_efforts={"antigravity":"medium"}, advisors=["antigravity"])
-    await page.evaluate("window.DreamFrontiers.refreshCouncil()")
-    await page.locator("#dream-nav-council").click()
-    await expect(page.get_by_label("Main provider")).to_have_value("codex")
-    await page.get_by_label("Main model",exact=True).select_option("__custom__")
-    await page.get_by_label("Main model custom ID",exact=True).fill("keep-my-draft")
-    await page.get_by_role("button",name="Close Council",exact=True).click()
-    await select(page,"Claude")
-    assert api.status["model"] == "selected-codex"
-    assert api.status["config"]["orchestrator_effort"] == "high"
-    assert api.status["config"]["advisor_models"] == {"antigravity":"gemini-selected"}
-    await page.locator("#dream-nav-council").click()
-    await expect(page.get_by_label("Main model custom ID",exact=True)).to_have_value("keep-my-draft")
-    assert not errors
-
-async def test_refused_configuration_does_not_light_switch_or_retry(frontiers):
-    page, api, _, errors=frontiers
-    api.fail["council_configure"]=(400,"Authentication required")
-    await select(page,"Gemini")
-    await expect(page.locator("#dream-frontier-feedback")).to_contain_text("Authentication required")
-    await expect(page.locator("#dream-frontier-antigravity")).to_have_attribute("data-account-status","signed_out")
-    assert api.status["config"]["orchestrator"] == "machx"
-    assert len([call for call in api.calls if call["action"] == "council_configure"]) == 1
-    assert not errors
-
-async def test_busy_council_refuses_roster_changes_but_keeps_login_available(frontiers):
-    page, api, _, errors=frontiers
-    api.status["busy"]=True
-    await select(page,"Claude")
-    await expect(page.locator("#dream-frontier-feedback")).to_contain_text("cannot change now")
-    await expect(page.locator("#dream-frontier-anthropic")).to_be_enabled()
-    assert not any(call["action"] == "council_configure" for call in api.calls)
-    assert not errors
-
 @pytest.mark.parametrize("key,name",FRONTIERS)
-async def test_sidebar_login_uses_canonical_native_target(frontiers,key,name):
+async def test_a_sidebar_pill_opens_accounts_and_starts_nothing_by_itself(frontiers,key,name):
+    # In Chat a pill opens Settings on Accounts (the shared sign-in). It used to start the provider's own terminal
+    # sign-in; that remains in Deep Sleep. Either way a click alone asks no provider and proves nothing.
     page, api, requests, errors=frontiers
     await page.locator("#dream-frontier-"+key).click()
-    await expect(page.locator("#dream-frontier-feedback")).to_contain_text("separate sign-in window is open")
-    assert [call for call in api.login_calls if call["action"] == "provider_login"] == [{"action":"provider_login", "provider":key}]
-    assert requests.status()["request"]["provider"] == key
-    if key == "antigravity": assert requests.status()["request"]["command"] == "agy"
+    await expect(page.get_by_role('tab',name='Accounts',exact=True)).to_have_attribute('aria-selected','true')
+    await expect(page.locator('#dream-accounts')).to_be_visible()
+    assert api.login_calls == []
     assert requests.status()["sign_in_checked"] is False
     await expect(page.locator("#dream-frontier-"+key)).to_have_attribute("data-account-status","signed_out")
     assert not any(call["action"] == "council_configure" for call in api.calls)
@@ -142,14 +91,15 @@ async def test_mobile_frontiers_and_settings_remain_reachable(frontiers):
     assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     await page.screenshot(path="/tmp/dream-frontier-sidebar-mobile.png")
     await page.locator("#dream-nav-settings").click()
-    await expect(page.get_by_role('tab',name='Settings',exact=True)).to_have_attribute('aria-selected','true')
+    await expect(page.get_by_role('tab',name='General',exact=True)).to_have_attribute('aria-selected','true')
     assert not errors
 
 async def test_native_login_event_does_not_change_roster_or_claim_account_success(frontiers):
     page, api, _, errors=frontiers
     before = copy.deepcopy(api.status['config'])
     await page.evaluate("window.dispatchEvent(new CustomEvent('dream:frontier-login',{detail:{provider:'antigravity'}}))")
-    await expect(page.locator("#dream-frontier-feedback")).to_contain_text("Gemini (Antigravity)")
+    await expect(page.get_by_role('tab',name='Accounts',exact=True)).to_have_attribute('aria-selected','true')   # it opens Accounts
+    assert api.login_calls == []
     state=await page.evaluate("window.DreamFrontiers.state()")
     assert state["controls"]["antigravity"]["signed_in"] is False
     assert api.status['config'] == before
@@ -158,39 +108,12 @@ async def test_native_login_event_does_not_change_roster_or_claim_account_succes
     await page.evaluate('DreamFrontiers.refresh()')
     state=await page.evaluate('DreamFrontiers.state()')
     assert state['controls']['antigravity']['signed_in'] is True
-    assert state['controls']['antigravity']['username'] == 'Research <user>'
-    # DREAM-271: the identity is the pill's tooltip, as literal text; the row under the pill stays hidden.
+    # The shared account list names no person (it says only whether a sign-in is saved), so no identity is shown;
+    # DREAM-271: the row under the pill stays hidden either way.
     await expect(page.locator('#dream-account-antigravity')).to_be_hidden()
-    assert 'Research <user>' in await page.locator('#dream-frontier-antigravity').get_attribute('title')
-    assert await page.locator('#dream-account-antigravity user').count() == 0
+    assert 'Research' not in await page.locator('#dream-frontier-antigravity').get_attribute('title')
+    await expect(page.locator('#dream-frontier-antigravity')).to_have_attribute('data-account-status','signed_in')
     assert not errors
-
-async def test_switching_member_off_and_on_retains_its_model_and_effort(frontiers):
-    page, api, _, errors=frontiers
-    api.status['config'].update(orchestrator='codex',advisors=['antigravity'],advisor_models={'antigravity':'chosen-gemini'},advisor_efforts={'antigravity':'high'})
-    api.status['model']='chosen-codex'
-    await page.evaluate('window.DreamFrontiers.refreshCouncil()')
-    await select(page,'Gemini',False)
-    await select(page,'Gemini')
-    assert api.status['config']['advisor_models'] == {'antigravity':'chosen-gemini'}
-    assert api.status['config']['advisor_efforts'] == {'antigravity':'high'}
-    assert api.status['model'] == 'chosen-codex'
-    assert not errors
-
-async def test_frontier_only_session_cannot_silently_remove_last_main(frontiers):
-    page, api, _, errors=frontiers
-    # A new page/session starts with Codex, so there is no confirmed local fallback.
-    api.status['config'].update(orchestrator='codex',advisors=[])
-    await page.reload()
-    await expect(page.locator('#dream-frontier-codex')).to_be_enabled()
-    api.calls.clear()
-    await select(page,'Codex',False)
-    await expect(page.locator('#dream-frontier-feedback')).to_contain_text('Turn on another frontier')
-    assert api.status['config']['orchestrator'] == 'codex'
-    await expect(page.locator('#dream-frontier-codex')).to_have_attribute('data-account-status','signed_out')
-    assert not any(call['action']=='council_configure' for call in api.calls)
-    assert not errors
-
 
 async def test_unknown_account_is_amber_and_never_inferred_from_running_provider(frontiers):
     page,api,_,errors=frontiers
@@ -198,11 +121,14 @@ async def test_unknown_account_is_amber_and_never_inferred_from_running_provider
     api.accounts['antigravity'].update(status='unknown',detail='No supported read-only account command.')
     api.accounts['codex'].update(status='signed_in',detail='Codex reports signed in.')
     await page.evaluate('DreamFrontiers.refresh()')
+    yellow = await page.evaluate("(()=>{const probe=document.createElement('i');probe.style.background='var(--palette-yellow)';"
+                                 "document.body.append(probe);const c=getComputedStyle(probe).backgroundColor;probe.remove();return c;})()")
     for key in ('grok','antigravity'):
         pill=page.locator('#dream-frontier-'+key)
         await expect(pill).to_have_attribute('data-account-status','unknown')
         await expect(pill).to_have_attribute('aria-label', re.compile('account unverified'))
-        assert await pill.locator('.dream-account-light').evaluate('(el)=>getComputedStyle(el).backgroundColor') == 'rgb(231, 184, 104)'
+        assert await pill.locator('.dream-account-light').evaluate('(el)=>getComputedStyle(el).backgroundColor') == yellow
     await expect(page.locator('#dream-frontier-codex')).to_have_attribute('data-account-status','signed_in')
-    assert await page.locator('#dream-frontier-anthropic .dream-account-light').evaluate('(el)=>getComputedStyle(el).backgroundColor') == 'rgb(241, 108, 127)'
+    light = lambda key: page.locator('#dream-frontier-'+key+' .dream-account-light').evaluate('(el)=>getComputedStyle(el).backgroundColor')   # noqa: E731
+    assert len({yellow, await light('codex'), await light('anthropic')}) == 3      # unverified, signed in and signed out all differ
     assert not errors

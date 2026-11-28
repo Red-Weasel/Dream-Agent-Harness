@@ -25,10 +25,9 @@ async def test_modes_preview_then_apply_and_restore_without_saving_profile(contr
 
     async def apply(route):
         payload = route.request.post_data_json
-        if payload["action"] == "permission_mode_status":
+        if payload["action"] != "performance":    # the page's own read-only startup reads (mode, settings, ...)
             await route.fallback()
             return
-        assert payload["action"] == "performance"
         api.calls.append(payload)
         mode = next(row for row in PERFORMANCE["modes"] if row["name"] == payload["mode"])
         api.runtime["performance"].update(current=mode["name"], effective={key: mode[key] for key in ("output_tokens", "reasoning_effort")})

@@ -1,0 +1,13 @@
+{
+  "format": "dream-skill/v1",
+  "name": "craft-apps",
+  "version": "1.0.0",
+  "portable": true,
+  "capabilities": [
+    "craft_apps",
+    "craft_tools",
+    "craft_call",
+    "craft_close",
+    "view_image"
+  ]
+}

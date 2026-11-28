@@ -287,9 +287,9 @@ async def test_status_line_sits_in_the_column_above_the_composer(chat, width):
     await page.set_viewport_size({'width': width, 'height': 800})
     await srv._accept_prompt('Think about it')
     srv.bus.publish(Event('turn_start', {}))
-    status = page.locator('#chat-progress')
+    status = page.locator('#cw-live')                 # the chat window's own status line (it replaced #chat-progress there)
     await expect(status).to_be_visible()
-    await expect(status).to_have_text('Waiting for first text…')
+    await expect(status).to_contain_text('Working · ')
     at = await status.evaluate("""e => { const r = e.getBoundingClientRect(), c = document.querySelector('footer .composer').getBoundingClientRect(), s = getComputedStyle(e);
         return {x: r.x, right: r.right, bottom: r.bottom, cx: c.x, cright: c.right, ctop: c.y, animation: s.animationName, role: e.getAttribute('role')}; }""")
     assert at['x'] >= at['cx'] - 0.5 and at['right'] <= at['cright'] + 0.5, at   # in the column
@@ -297,9 +297,9 @@ async def test_status_line_sits_in_the_column_above_the_composer(chat, width):
     assert at['animation'] == 'none' and at['role'] == 'status', at          # no perpetual animation
     assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     srv.bus.publish(Event('text_delta', 'The first words'))
-    await expect(status).to_have_text('Writing reply')                      # it no longer says it waits for the text
+    await expect(status).to_contain_text('Working · ')                      # still at work while the text arrives
     srv.bus.publish(Event('turn_end', {}))
-    await expect(status).to_be_hidden()
+    await expect(status).to_have_text('Idle · waiting for your message')    # the line stays in place and says the turn is over
 
 
 async def test_the_plain_browser_page_follows_the_same_way_without_the_button(chat):
@@ -330,5 +330,6 @@ async def test_composer_is_one_line_when_the_page_loads_narrow(chat):
     box = await page.evaluate("""() => { const r = id => document.getElementById(id).getBoundingClientRect();
         return {input: r('input').height, composer: document.querySelector('footer .composer').getBoundingClientRect().height,
                 attachY: r('attach').y, inputY: r('input').y, sendY: r('send').y}; }""")
-    assert box['input'] <= 37 and box['composer'] <= 56, box                 # one line
-    assert abs(box['attachY'] - box['inputY']) <= 1 and abs(box['sendY'] - box['inputY']) <= 1, box   # "+", the text and Send in it
+    assert box['input'] <= 37, box                                          # one line of text
+    # "+" and Send sit on the composer's own row of controls under the text now (they were beside it), on one line
+    assert box['attachY'] > box['inputY'] and box['sendY'] > box['inputY'], box

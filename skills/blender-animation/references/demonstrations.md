@@ -9,7 +9,7 @@ device evidence, fps and render dimensions. Preserve the script or before/after
 the render camera and a cheap draft with its settings. Include the visual defect,
 the focused correction and what observation confirms the correction.
 
-Dream's `demonstration_read` exposes sampled frame paths; inspect them with `see`
+Dream's `demonstration_read` exposes sampled frame paths; inspect them with `view_image`
 when available: join its returned `directory` with `frames[i].file` for the image
 path; retain the relative frame name in draft citations. Sampled frames do not
 prove the precise shortcut, interpolation

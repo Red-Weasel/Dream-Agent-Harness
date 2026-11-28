@@ -7,6 +7,6 @@
     "media_read",
     "media_create",
     "run_bash",
-    "see"
+    "view_image"
   ]
 }

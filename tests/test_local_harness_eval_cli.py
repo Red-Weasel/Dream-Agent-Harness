@@ -110,3 +110,15 @@ def test_offline_actions_do_not_import_or_launch_local_adapter(monkeypatch, caps
         assert harness_eval.main(argv) == 0
         result = json.loads(capsys.readouterr().out)
         assert isinstance(result, list) and result
+
+
+def test_local_announces_start_before_launch(tmp_path, monkeypatch, capsys):
+    def launch(config, run_dir):
+        progress = capsys.readouterr().err
+        assert 'Starting local evaluator' in progress
+        assert config.model in progress
+        assert str(run_dir) in progress
+        return {'passed': True}
+    monkeypatch.setattr(local_harness_eval, 'launch', launch)
+    assert harness_eval.main(local_args(tmp_path)) == 0
+    assert json.loads(capsys.readouterr().out) == {'passed': True}

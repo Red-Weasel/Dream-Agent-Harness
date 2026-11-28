@@ -10,10 +10,38 @@ COMMANDS = [
     {'name': 'research', 'kind': 'skill', 'description': 'Find primary sources and compare evidence.', 'insert': '/skill research '},
     {'name': 'tables', 'kind': 'plugin', 'description': 'Work with spreadsheet documents.', 'insert': '/plugin tables '},
     {'name': 'settings', 'kind': 'config', 'description': 'Configure Dream.', 'action': 'settings'},
-    {'name': 'council', 'kind': 'council', 'description': 'Open frontier collaboration.', 'action': 'council'},
+    {'name': 'agents', 'kind': 'config', 'description': 'Bring another model in.', 'action': 'agents'},
     {'name': 'deepsleep', 'kind': 'workspace', 'description': 'Arrange connected model terminals.', 'action': 'navigate', 'view': 'deepsleep'},
     {'name': 'login gemini', 'kind': 'login', 'description': 'Sign in to Gemini with Antigravity.', 'insert': '/login gemini'},
 ]
+
+
+async def test_exact_command_precedes_description_matches(command_page):
+    page, _ = command_page
+    await page.unroute('**/*')
+    commands = [
+        {'name': 'Factory', 'kind': 'workspace', 'description': 'Connect sessions.', 'action': 'deepsleep'},
+        {'name': 'sessions', 'kind': 'command', 'description': 'Choose session.', 'insert': '/sessions'},
+    ]
+    await page.route('**/api/commands', lambda route: route.fulfill(json={'commands': commands}))
+    await page.locator('#input').fill('/sessions')
+    await expect(page.get_by_role('option').first).to_contain_text('/sessions')
+    await page.locator('#input').press('Enter')
+    await expect(page.locator('#input')).to_have_value('/sessions')
+    assert await page.evaluate('events') == []
+
+
+async def test_plugins_command_requests_extensions_tab(command_page):
+    page, _ = command_page
+    await page.unroute('**/*')
+    await page.route('**/api/commands', lambda route: route.fulfill(json={'commands': [
+        {'name': 'Plugins', 'kind': 'config', 'description': 'Configure plugins.', 'action': 'settings', 'section': 'extensions'}
+    ]}))
+    await page.locator('#input').fill('/plugins')
+    await page.locator('#input').press('Enter')
+    assert (await page.evaluate('events'))[-1] == {
+        'type': 'dream:settings-open', 'detail': {'source': 'input', 'section': 'extensions'}
+    }
 
 
 @pytest.fixture
@@ -34,7 +62,7 @@ async def command_page():
 <style>body{margin:0;background:#101017;color:#eee;font:14px system-ui}main{padding:24px}section{position:fixed;bottom:20px;left:24px;right:24px;display:flex;gap:12px}textarea{background:#211d29;color:#eee;border:1px solid #4b4055;border-radius:9px;padding:12px;width:45%;height:65px;box-sizing:border-box}</style>
 <main><h1>Dream</h1><p>Type / to choose a skill, plugin, or command.</p></main>
 <section><textarea id="input" aria-label="Chat"></textarea><textarea id="nd-compose" aria-label="Nested"></textarea></section>
-<script>const TOKEN='fixture-token'; window.DREAM_SESSION={session_id:'fixture'};window.sent=[];window.events=[]; for(const id of ['input','nd-compose'])document.getElementById(id).addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sent.push(e.target.value)}});for(const type of ['dream:navigate','dream:council-open','dream:settings-open'])window.addEventListener(type,e=>events.push({type,detail:e.detail}));</script></body></html>''')
+<script>const TOKEN='fixture-token'; window.DREAM_SESSION={session_id:'fixture'};window.sent=[];window.events=[]; for(const id of ['input','nd-compose'])document.getElementById(id).addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sent.push(e.target.value)}});window.DreamToolsDock={open:name=>events.push({type:'dock:'+name})};for(const type of ['dream:navigate','dream:settings-open'])window.addEventListener(type,e=>events.push({type,detail:e.detail}));</script></body></html>''')
         await page.route('**/*', route)
         page.on('pageerror', lambda e: state['errors'].append(str(e)))
         await page.goto('http://dream.test/')
@@ -76,7 +104,7 @@ async def test_search_description_and_click_insert(command_page, query, expected
     assert await page.evaluate('sent') == []
 
 
-@pytest.mark.parametrize('name,event', [('settings', 'dream:settings-open'), ('council', 'dream:council-open'), ('deepsleep', 'dream:navigate')])
+@pytest.mark.parametrize('name,event', [('settings', 'dream:settings-open'), ('agents', 'dock:agents'), ('deepsleep', 'dream:navigate')])
 async def test_navigation_commands_open_view_without_submitting(command_page, name, event):
     page, _ = command_page
     await page.locator('#nd-compose').fill('/' + name)

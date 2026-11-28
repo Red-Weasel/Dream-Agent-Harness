@@ -10,6 +10,7 @@ No engine, no socket: FakeEngine/backend are the local-engine stand-ins of test_
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import io
 import json
@@ -23,12 +24,42 @@ from dream.core import settings
 from dream.core.profiles import read_settings, settings_path
 from dream.core.providers import get_provider
 from test_cache_friendly_head import FakeClient, FakeEngine, _Json, backend, tool, turn
-from test_cache_friendly_verifier import CHECKS, VERIFIER, page_backend, props, side
+from test_cache_friendly_verifier import FINDING, page_backend as _page_backend, props as _props, side
 
 LEAD = "lead-model"
 RESEARCHER = SimpleNamespace(name="researcher", description="research", prompt="RESEARCHER PROMPT",
                              tool_names=("probe",))
 FILER = SimpleNamespace(name="filer", description="files memories", prompt="FILER PROMPT", tool_names=("probe",))
+CHECKS = [{"calls": [("show_html", {"path": "page.html"}), ("get_webview_logs", {}),
+                     ("save_screenshot", {"path": "shot.png"}), ("view_image", {"path": "shot.png"})]},
+          {"text": FINDING}]
+
+
+def props(*, slots=None, n_ctx=200_000):
+    # The fake endpoint must declare image readiness, just like a loaded MachX
+    # model, before the adapter offers the verifier its required image tool.
+    return {**_props(slots=slots, n_ctx=n_ctx), "vision": {"ready": True}}
+
+
+async def page_backend(engine, *, model=LEAD):
+    from PIL import Image
+
+    b = await _page_backend(engine, model=model)
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2), "blue").save(buffer, format="PNG")
+    pixels = base64.b64encode(buffer.getvalue()).decode("ascii")
+
+    async def inspect_image(args):
+        return {"content": [{"type": "text", "text": "Fixture screenshot"},
+                            {"type": "image", "mimeType": "image/png", "data": pixels}]}
+
+    b.tools_by_name["view_image"].handler = inspect_image
+    return b
+
+
+def _assert_visual_review(sent):
+    assert any(block.get("type") == "image_url" for message in sent.sent[-1]["messages"]
+               if isinstance(message.get("content"), list) for block in message["content"])
 
 
 @pytest.fixture(autouse=True)
@@ -175,6 +206,7 @@ async def test_an_unconfirmed_routed_verifier_continues_on_the_lead_model_when_a
     sent = _capture(b, served=[LEAD])
     await _sweep(b)
     assert len(side(engine)) == 2
+    _assert_visual_review(sent)
     assert {p["model"] for p in sent.sent if "stream" in p and not p["stream"]} == {LEAD}
     assert any(m.get("name") == "dream_verifier_instruction" for m in b.messages)   # inside the conversation
 
@@ -188,6 +220,7 @@ async def test_a_verifier_listed_separately_runs_as_its_own_conversation():
     events = await _sweep(b)
     checks = side(engine)
     assert len(checks) == 2
+    _assert_visual_review(sent)
     assert checks[0]["messages"][0] == {"role": "system", "content": "VERIFIER PROMPT"}   # not a continuation
     assert [p["model"] for p in sent.sent] == ["checker-model", "checker-model"]
     assert not any(m.get("name") == "dream_verifier_instruction" for m in b.messages)
@@ -203,6 +236,7 @@ async def test_an_engine_with_more_slots_runs_the_routed_verifier_on_its_model()
     await _sweep(b)
     assert [p["model"] for p in sent.sent] == ["checker-model", "checker-model"]
     assert side(engine)[0]["messages"][0] == {"role": "system", "content": "VERIFIER PROMPT"}
+    _assert_visual_review(sent)
 
 
 async def test_a_verifier_role_naming_the_lead_model_keeps_the_single_slot_skip():
@@ -231,8 +265,9 @@ async def test_a_routed_directed_check_on_a_single_slot_engine(served, runs):
     sent = _capture(b, served=served)
     text, failed = await b._fork_verifier({"path": "page.html", "task": "check the header"})
     if runs:
-        assert not text.startswith("Not run") and len(side(engine)) == 2
+        assert not failed and text == FINDING and len(side(engine)) == 2
         assert {p["model"] for p in sent.sent} == {"checker-model"}
+        _assert_visual_review(sent)
     else:
         assert text.startswith("Not run") and side(engine) == []
 
@@ -563,7 +598,6 @@ async def test_an_unwired_role_does_not_stop_connect_and_is_said(monkeypatch):
 async def test_a_malformed_role_is_a_note_at_connect_and_fails_only_that_run(monkeypatch):
     _write({"roles": {"subagents": {"default": {"model": ""}}}})
     b, sent = _sub_backend(FakeEngine(lead=[{"text": "ok"}], side=[{"text": "found it"}]))
-    engine = b._client.engine
 
     async def probe():
         return 65536

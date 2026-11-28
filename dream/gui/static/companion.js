@@ -95,9 +95,35 @@ if(COMPANION){
       $('stop').disabled = true;
       try {
         const response = await fetch('/api/control', {method:'POST', headers:{'Content-Type':'application/json','X-Dream-Token':TOKEN}, body:JSON.stringify({action:'interrupt'})});
-        if(!response.ok){ const data = await response.json(); throw new Error(data.error || 'Could not stop Dream'); }
+        const data = await response.json().catch(() => ({}));
+        if(!response.ok) throw new Error(data.error || 'Could not stop Dream');
+        // DREAM-436: Stop also holds the messages sent while Dream was working, instead of starting the next one.
+        const result = data.result || {};
+        if(result.held) heldNotice(result.held, result.held_preview || []);
+        else if(result.interrupted === false) sysline('Nothing was running to stop.');
       } catch(e){ error(e.message); } finally { $('stop').disabled = false; }
     };
+    function heldNotice(count, previews){
+      document.getElementById('held-queue')?.remove();
+      const box = document.createElement('div'); box.id = 'held-queue'; box.className = 'sys held-queue'; box.setAttribute('role', 'status');
+      const one = count === 1, text = document.createElement('span');
+      text.textContent = `Stopped. ${count} message${one ? '' : 's'} you sent while Dream was working ${one ? 'is' : 'are'} on hold`
+        + (previews.length ? ': “' + previews.join('”, “') + '”' : '.');
+      const send = footButton('msg-retry', one ? 'Send it' : 'Send them', 'Send the held messages now, in order');
+      const drop = footButton('msg-retry', 'Discard', 'Drop the held messages; nothing is sent');
+      const act = async (action, said) => {
+        send.disabled = drop.disabled = true;
+        try {
+          const response = await fetch('/api/control', {method:'POST', headers:{'Content-Type':'application/json','X-Dream-Token':TOKEN}, body:JSON.stringify({action})});
+          const data = await response.json().catch(() => ({}));
+          if(!response.ok) throw new Error(data.error || 'Could not change the held messages');
+          box.remove(); sysline(said((data.result || {}).count || 0));
+        } catch(e){ send.disabled = drop.disabled = false; error(e.message); }
+      };
+      send.onclick = () => act('release_held', n => `Sent ${n} held message${n === 1 ? '' : 's'}.`);
+      drop.onclick = () => act('discard_held', n => `Discarded ${n} held message${n === 1 ? '' : 's'}; nothing was sent.`);
+      box.append(text, ' ', send, ' ', drop); stream.append(box); scroll();
+    }
     // A new chat asks whether this one goes to long-term memory first (owner choice).
     $('studio-new').onclick = () => {
       if(document.getElementById('new-chat-ask')) return;
@@ -188,6 +214,12 @@ if(COMPANION){
       composing = true; body.classList.add('composing');
       $('studio-compose').textContent = 'Message Dream'; $('studio-compose').setAttribute('aria-expanded', 'true');
     }
+    // DREAM-647: something was just put in the message box for the owner to send. If the box is not on screen (the
+    // Artifacts view has none), go to Chat so he sees it; with the box showing this does nothing.
+    function reveal(){
+      const root = document.documentElement, box = document.getElementById('input');
+      if(root.classList.contains('dream-design') && root.dataset.dreamView === 'studio' && box && box.offsetParent === null) $('studio-interactions')?.click();
+    }
     function hideCompose(){
       composing = false;
       $('studio-compose').textContent = 'Message Dream';
@@ -273,7 +305,7 @@ if(COMPANION){
     // every normal startup. Reconnect never replaces the current artifact.
     setTimeout(() => { if(!connected) $('studio-connection').hidden = false; }, 1200);
     return {
-      compose, empty, error, interactions, inspectorTab, artifacts: artifactsChanged,
+      compose, reveal, empty, error, interactions, inspectorTab, artifacts: artifactsChanged,
       message(){ $('studio-interactions-empty').hidden = stream.children.length > 0; },
       permission, permissionDone,
       session(s){
@@ -287,7 +319,8 @@ if(COMPANION){
         $('stat').textContent = on ? 'Working' : socket?.readyState === 1 ? 'Ready' : 'Connecting';
         // Idle, Send is the round primary button; while a turn runs it reads Queue beside Steer, and Stop is the round one.
         document.querySelector('.composer').classList.toggle('working', on);
-        $('send').title = on ? 'Queue this message for after the current turn' : 'Send · Enter (Shift+Enter for a new line)';
+        $('send').title = on && typeof liveFirst === 'function' && liveFirst() ? 'Send now · the model reads it when its current step finishes'
+          : on ? 'Queue this message for after the current turn' : 'Send · Enter (Shift+Enter for a new line)';
         if(on && $('chat-progress').hidden) $('chat-progress').textContent = 'Waiting for first text…';
         $('chat-progress').hidden = !on;
       },

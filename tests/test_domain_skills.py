@@ -13,11 +13,10 @@ from dream.skills import loader
 from dream.tools import installed_skill_tools as ist, registry
 from dream.tools.capability_tools import CAPABILITY_TOOLS
 from dream.tools.demonstration_tools import DEMONSTRATION_TOOLS
-from dream.tools.moe_tools import moe_tools
 from dream.tools.native import NATIVE_TOOLS
 
 ROOT = Path(__file__).resolve().parents[1] / "skills" / "domains"
-TOOLS = list(registry._BASE_TOOLS) + list(NATIVE_TOOLS) + DEMONSTRATION_TOOLS + CAPABILITY_TOOLS + list(moe_tools())
+TOOLS = list(registry._BASE_TOOLS) + list(NATIVE_TOOLS) + DEMONSTRATION_TOOLS + CAPABILITY_TOOLS
 BUILTIN = json.loads(presets.BUILTIN_PATH.read_text())["presets"]
 SKILLS, WARNINGS = loader.discover([ROOT])
 

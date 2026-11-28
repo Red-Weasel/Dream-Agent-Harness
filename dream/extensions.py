@@ -7,6 +7,7 @@ inference that an extension has never been used elsewhere.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import io
@@ -16,21 +17,34 @@ import re
 import stat
 import tempfile
 import threading
+import time
 import tokenize
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 from . import config
+from .settings_paths import configured_path, require_resolved_path, SettingsPathError
 
 KINDS = frozenset({"skill", "plugin", "mcp", "hook", "tool"})
 OBSERVATIONS = frozenset({"opened", "file_read", "started", "attempted", "completed", "failed", "cancelled", "blocked"})
 MAX_SETTINGS_BYTES = 2_000_000
 MAX_MODULE_BYTES = 262_144
 _LOCK = threading.RLock()
+_TRANSACTION_BOUNDARY = ContextVar("extension_transaction_boundary", default=None)
+_TRANSACTION_TIMEOUT = 2.0
 _RUNTIME: dict[str, dict[str, Any]] = {}
 _USAGE_WARNINGS: list[str] = []
+# DREAM-513: every enablement check re-read, parsed and validated the whole file -- 378 reads for
+# one filter over 239 tools, on the event loop. One parse is now kept per state of the file.
+_CACHE_LOCK = threading.Lock()  # guards the two names below; never held across I/O or a parse
+_CACHE: tuple | None = None     # (key, raw bytes, data, error text, settled)
+_CACHE_EPOCH = 0                # raised by this process's writers
+# A file can change twice inside one timestamp tick, which is as coarse as two seconds on some
+# filesystems. Until its last change is this old its stat proves nothing, so its bytes are compared.
+_SETTLE_NS = 2_000_000_000
 
 
 class SettingsError(ValueError):
@@ -38,7 +52,14 @@ class SettingsError(ValueError):
 
 
 def settings_path() -> Path:
-    return Path(os.environ.get("DREAM_EXTENSION_SETTINGS", str(config.DATA_DIR / "config" / "extensions.json"))).expanduser()
+    return configured_path("DREAM_EXTENSION_SETTINGS", config.DATA_DIR / "config" / "extensions.json")
+
+
+def _storage_path() -> Path:
+    try:
+        return require_resolved_path(settings_path(), "DREAM_EXTENSION_SETTINGS")
+    except SettingsPathError as exc:
+        raise SettingsError(str(exc)) from exc
 
 
 def extension_id(kind: str, name: str) -> str:
@@ -73,15 +94,32 @@ def _nonfinite(value):
     raise ValueError(f"non-finite JSON value: {value}")
 
 
-def _read() -> dict[str, Any]:
-    path = settings_path()
+def _open_settings(path: Path) -> tuple[os.stat_result | None, bytes | None]:
+    """The opened file's own stat and bytes; (None, None) when there is no file."""
     try:
-        with path.open("rb") as f:
-            raw = f.read(MAX_SETTINGS_BYTES + 1)
+        # Check the opened object, not an earlier path stat: a replacement or a
+        # symlink to a FIFO must never stall a tool gate waiting for a writer.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("extension settings must be a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                # DREAM-513: ask for what the file holds. Requesting the whole ceiling made a 3 us
+                # read take 12. A file that grew meanwhile is still read on to the ceiling.
+                raw = f.read(min(info.st_size, MAX_SETTINGS_BYTES) + 1)
+                if len(raw) > info.st_size:
+                    raw += f.read(MAX_SETTINGS_BYTES + 1 - len(raw))
+        finally:
+            os.close(fd)
     except FileNotFoundError:
-        return _empty()
+        return None, None
     except OSError as e:
         raise SettingsError(f"extension settings unreadable: {path} ({type(e).__name__})") from e
+    return info, raw
+
+
+def _parse(raw: bytes, path: Path) -> dict[str, Any]:
     try:
         if len(raw) > MAX_SETTINGS_BYTES:
             raise ValueError("file exceeds size limit")
@@ -114,29 +152,156 @@ def _read() -> dict[str, Any]:
         if any(not isinstance(k, str) or extension_id("hook", k) != "hook:" + k or not isinstance(v, dict) for k, v in data["hooks"].items()):
             raise ValueError("invalid hook registration")
         return data
-    except (ValueError, TypeError, UnicodeError) as e:
+    except (ValueError, TypeError, UnicodeError, RecursionError) as e:
         raise SettingsError(f"extension settings invalid: {path}: {e}; repair this file explicitly") from e
 
 
+def _read() -> dict[str, Any]:
+    """One full private read. A writer starts from this, never from the shared snapshot."""
+    path = _storage_path()
+    _, raw = _open_settings(path)
+    return _empty() if raw is None else _parse(raw, path)
+
+
+def _signature(info: os.stat_result) -> tuple:
+    # ctime moves even when a tool restores mtime after rewriting a file in place.
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+
+
+def _snapshot() -> dict[str, Any]:
+    """The parsed settings for this module's own gates (DREAM-513). Shared: read it, never change it.
+
+    A file unchanged for _SETTLE_NS costs one os.stat; a younger one has its bytes compared.
+    Either way a change is seen by the very next call and an unchanged file is not parsed again.
+    """
+    global _CACHE
+    epoch = _CACHE_EPOCH  # read first: a writer's notice arriving later stops this read being kept
+    path = _storage_path()
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        probe = None  # no file is a state of its own, holding the defaults
+    except OSError:
+        return _read()  # the full reader says what is wrong; nothing is kept
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            return _read()  # a FIFO or directory is refused on the opened object, every time
+        probe = _signature(info)
+    entry = _CACHE
+    if entry is not None and entry[4] and entry[0] == (str(path), probe, MAX_SETTINGS_BYTES):
+        if entry[3] is not None:
+            raise SettingsError(entry[3])
+        return entry[2]
+    now = time.time_ns()
+    info, raw = _open_settings(path)
+    key = (str(path), None if info is None else _signature(info), MAX_SETTINGS_BYTES)
+    if entry is not None and entry[0] == key and entry[1] == raw:
+        data, error = entry[2], entry[3]  # the same bytes: the parse still stands
+    else:
+        try:
+            data, error = (_empty() if raw is None else _parse(raw, path)), None
+        except SettingsError as exc:
+            data, error = None, str(exc)  # an invalid file denies every check; parse it once, not per check
+    settled = info is None or now - max(info.st_mtime_ns, info.st_ctime_ns) >= _SETTLE_NS
+    with _CACHE_LOCK:
+        if _CACHE_EPOCH == epoch:
+            _CACHE = (key, raw, data, error, settled)
+    if error is not None:
+        raise SettingsError(error)
+    return data
+
+
+def _forget() -> None:
+    """This process just replaced the file: no parse made before now may answer for it (DREAM-513).
+
+    A writer's own change is then seen at once even if the new file repeats the old inode
+    number, size and timestamps.
+    """
+    global _CACHE, _CACHE_EPOCH
+    with _CACHE_LOCK:
+        _CACHE = None
+        _CACHE_EPOCH += 1
+
+
+def _copy(value: Any) -> Any:
+    # Settings are plain JSON, so this is deepcopy without its bookkeeping.
+    if type(value) is dict:
+        return {key: _copy(item) for key, item in value.items()}
+    if type(value) is list:
+        return [_copy(item) for item in value]
+    return value
+
+
 def settings() -> dict[str, Any]:
-    """Read the current settings; raises SettingsError on malformed input."""
-    with _LOCK:
-        return _read()
+    """Read the current settings; raises SettingsError on malformed input.
+
+    The result is the caller's own copy: changing it changes nothing here.
+    """
+    # Writers publish a complete snapshot using os.replace. Readers must not
+    # wait behind a writer that is acquiring another process's file lock.
+    data = _snapshot()
+    try:
+        return _copy(data)
+    except RecursionError:
+        return _read()  # unknown fields nested too deep to copy: a private parse is as safe
+
+
+@contextmanager
+def transaction_boundary(cancelled, deadline):
+    """Share an enclosing off-loop publication's cancellation and lock deadline."""
+    token = _TRANSACTION_BOUNDARY.set((cancelled, deadline))
+    try:
+        yield
+    finally:
+        _TRANSACTION_BOUNDARY.reset(token)
+
+
+def _check_transaction(cancelled, deadline, *, waiting=False):
+    if cancelled is not None and cancelled.is_set():
+        raise asyncio.CancelledError
+    if waiting and time.monotonic() >= deadline:
+        raise SettingsError("Extension settings are busy. Retry shortly.")
+
+
+def _wait_transaction(cancelled, deadline):
+    _check_transaction(cancelled, deadline, waiting=True)
+    time.sleep(min(.025, max(0, deadline - time.monotonic())))
 
 
 @contextmanager
 def _transaction():
-    """Cross-thread/process read-modify-write. Replace atomically; mode 0600."""
+    """Bounded cross-thread/process writes; readers use atomic snapshots."""
     import fcntl
 
-    path = settings_path()
-    with _LOCK:
+    boundary = _TRANSACTION_BOUNDARY.get()
+    cancelled, deadline = boundary if boundary is not None else (None, time.monotonic() + _TRANSACTION_TIMEOUT)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass  # Off-loop writers may wait within the shared deadline.
+    else:
+        deadline = time.monotonic()  # A synchronous event-loop caller never waits.
+    _check_transaction(cancelled, deadline)
+    while not _LOCK.acquire(blocking=False):
+        _wait_transaction(cancelled, deadline)
+    try:
+        path = _storage_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise SettingsError("Extension settings cannot be locked safely.")
+            while True:
+                _check_transaction(cancelled, deadline)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    _wait_transaction(cancelled, deadline)
+            _check_transaction(cancelled, deadline)
             data = _read()
             yield data
+            _check_transaction(cancelled, deadline)
             raw = (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
             if len(raw) > MAX_SETTINGS_BYTES:
                 raise SettingsError("extension settings exceed size limit; no changes saved")
@@ -146,7 +311,9 @@ def _transaction():
                     out.write(raw)
                     out.flush()
                     os.fsync(out.fileno())
+                _check_transaction(cancelled, deadline)
                 os.replace(temp_name, path)
+                _forget()
                 directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
                 try:
                     os.fsync(directory)
@@ -159,6 +326,8 @@ def _transaction():
                     pass
         finally:
             os.close(fd)
+    finally:
+        _LOCK.release()
 
 
 def is_enabled(identifier: str, default: bool = True, *, parent: str | None = None) -> bool:
@@ -170,7 +339,7 @@ def is_enabled(identifier: str, default: bool = True, *, parent: str | None = No
     if parent is None and runtime.get("settings_path") == str(settings_path()):
         parent = runtime.get("parent")
     try:
-        data = settings()
+        data = _snapshot()
     except SettingsError:
         return False
     enabled = data["overrides"].get(identifier, False if identifier.startswith("hook:") else default)
@@ -225,7 +394,9 @@ def set_enabled(identifier: str, enabled: bool, *, trusted: bool = False) -> dic
         result["configured_enabled"] = result["enabled"]
         try:
             path, owner = _configured_module(identifier)
-            result["enabled"] = result["enabled"] and module_status(path, owner)["trust_state"] == "trusted"
+            parent = extension_id("plugin", owner) if owner else None
+            result["configured_enabled"] = is_enabled(identifier, parent=parent)
+            result["enabled"] = result["configured_enabled"] and module_status(path, owner)["trust_state"] == "trusted"
         except (OSError, ValueError):
             result["enabled"] = False
     return result
@@ -233,8 +404,9 @@ def set_enabled(identifier: str, enabled: bool, *, trusted: bool = False) -> dic
 
 def clear_override(identifier: str) -> None:
     """Return to package defaults. Hooks default off even after prior trust."""
+    identifier = _id(identifier)
     with _transaction() as data:
-        data["overrides"].pop(_id(identifier), None)
+        data["overrides"].pop(identifier, None)
 
 
 def record_usage(identifier: str, observation: str = "completed") -> bool:
@@ -257,11 +429,17 @@ def record_usage(identifier: str, observation: str = "completed") -> bool:
 
 
 def usage(identifier: str) -> dict[str, Any]:
+    identifier = _id(identifier)
     try:
-        row = settings()["usage"].get(_id(identifier))
+        row = _snapshot()["usage"].get(identifier)
     except SettingsError:
         return {"state": "unavailable", "counts": {}}
-    return {"state": "observed", **copy.deepcopy(row)} if row else {"state": "not_observed", "counts": {}}
+    if not row:
+        return {"state": "not_observed", "counts": {}}
+    # Persisted extension metadata cannot replace the observed-state label or
+    # become part of the public usage response.
+    return {"state": "observed", "counts": copy.deepcopy(row["counts"]),
+            "first_observed_at": row["first_observed_at"], "last_observed_at": row["last_observed_at"]}
 
 
 def register_runtime(identifier: str, **metadata: Any) -> None:
@@ -293,11 +471,14 @@ def _module_source(path: Path, plugin: str | None = None) -> tuple[bytes, dict]:
     # Canonical parent identity revokes trust if a configured root is retargeted.
     canonical = path.parent.resolve(strict=True) / path.name
     fd = os.open(canonical, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as source:
-        info = os.fstat(source.fileno())
+    try:
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MODULE_BYTES:
             raise SettingsError(f"Python tool source must be a regular file up to {MAX_MODULE_BYTES} bytes")
-        raw = source.read(MAX_MODULE_BYTES + 1)
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            raw = source.read(MAX_MODULE_BYTES + 1)
+    finally:
+        os.close(fd)
     if len(raw) > MAX_MODULE_BYTES:
         raise SettingsError(f"Python tool source exceeds {MAX_MODULE_BYTES} bytes")
     return raw, {"id": tool_module_id(path, plugin), "path": str(canonical),
@@ -364,7 +545,7 @@ def module_status(path: Path, plugin: str | None = None) -> dict[str, Any]:
     """Catalog metadata. Enabled configuration and import trust are separate."""
     try:
         _, snapshot = _module_source(path, plugin)
-        data = settings()
+        data = _snapshot()
         trusted = _snapshot_trusted(snapshot, data)
         return {"trust_state": "trusted" if trusted else "changed" if snapshot["id"] in data["trusted_modules"] else "required",
                 "sha256": snapshot["sha256"], "source_path": snapshot["path"]}
@@ -376,13 +557,19 @@ def approved_module_source(path: Path, plugin: str | None = None) -> tuple[bytes
     """Registry gate: return the exact approved bytes or refuse before import."""
     raw, snapshot = _module_source(path, plugin)
     parent = extension_id("plugin", plugin) if plugin else None
-    if not is_enabled(snapshot["id"], parent=parent) or not _snapshot_trusted(snapshot, settings()):
+    if not is_enabled(snapshot["id"], parent=parent) or not _snapshot_trusted(snapshot, _snapshot()):
         raise SettingsError(f"{snapshot['id']}: Python import blocked; review and explicitly trust the current source SHA-256")
     return raw, snapshot
 
 
 def tool_enabled(tool: Any) -> bool:
-    identifier = extension_id("tool", tool.name)
+    try:
+        identifier = extension_id("tool", tool.name)
+    except ValueError:
+        warning = "A tool with an invalid extension name was omitted from this session."
+        if warning not in _USAGE_WARNINGS:
+            _USAGE_WARNINGS.append(warning)
+        return False
     if not is_enabled(identifier):
         return False
     owner = getattr(tool, "_dream_extension_id", None)
@@ -468,6 +655,8 @@ def guard_tool(tool: Any) -> Any:
     for attr in ("_dream_extension_id", "_dream_plugin_id", "_dream_mcp_server", "_dream_source_path", "_dream_module_sha256"):
         if hasattr(tool, attr):
             setattr(wrapped, attr, getattr(tool, attr))
+    from .core.tool_validation import copy_external_marker
+    copy_external_marker(tool, wrapped)
     wrapped._dream_extension_guard = True
     return wrapped
 
@@ -486,7 +675,8 @@ def filter_mcp_configs(configs: Iterable[dict[str, Any]], *, plugin: str | None 
         register_runtime(identifier, name=cfg["name"], kind="mcp", parent=parent,
                          source=cfg.get("_dream_source", str(config.MCP_CONFIG_PATH)))
         if is_enabled(identifier, parent=parent):
-            out.append(dict(cfg))
+            from .mcp_registry import copy_config_origin
+            out.append(copy_config_origin(cfg, dict(cfg)))
     return out
 
 
@@ -549,8 +739,10 @@ def catalog(*, refresh: bool = False) -> dict[str, Any]:
             continue
         parent = extension_id("plugin", parent_name) if parent_name else None
         rows[identifier] = _row(identifier, spec["name"], parent=parent, source=source, provenance="mcp-config")
+    overrides = {}
     try:
         data = settings()
+        overrides = data["overrides"]
         from .hooks import validate_spec
 
         for name, raw in data["hooks"].items():
@@ -565,7 +757,7 @@ def catalog(*, refresh: bool = False) -> dict[str, Any]:
         for identifier, enabled in data["overrides"].items():
             if re.match(r"tool:plugin/[^/]+/sleepwalk\.", identifier):
                 continue                # a connector id from an unreleased test build, never an extension
-            if identifier not in rows and identifier not in _RUNTIME:
+            if identifier not in rows and _RUNTIME.get(identifier, {}).get("settings_path") != str(settings_path()):
                 rows[identifier] = _row(identifier, identifier.split(":", 1)[1], installed=False,
                                         provenance="saved-override", source=str(settings_path()))
             if identifier in rows:
@@ -577,6 +769,8 @@ def catalog(*, refresh: bool = False) -> dict[str, Any]:
             continue
         meta = {k: v for k, v in info.items() if k not in {"name", "kind", "settings_path", "parent"}}
         rows[identifier] = _row(identifier, info.get("name", identifier.split(":", 1)[1]), parent=info.get("parent"), **meta)
+        if identifier in overrides:
+            rows[identifier]["override"] = overrides[identifier]
     for row in rows.values():
         owner = rows.get(row.get("owner"))
         if owner and not owner["enabled"]:

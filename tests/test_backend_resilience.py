@@ -404,3 +404,129 @@ async def test_subagent_with_changing_results_is_never_guarded():
     out, err = await b._run_subagent("researcher", "t")
     assert not err and out == "summary"
     assert runs == 3
+
+
+# --- DREAM-519: a hosted provider's passing failure before anything arrived is asked again ----------------
+
+def _hosted(monkeypatch):
+    monkeypatch.setattr(openai_compat, "_ROUND_RETRY_WAITS_S", (0.0, 0.0))
+    b = _backend()
+    b.provider.key, b.provider.label = "codex", "Codex"      # not a local engine: no lease to reconcile
+    assert not b._cache_sensitive()
+    return b
+
+
+async def test_a_hosted_connection_reset_before_any_reply_is_asked_again(monkeypatch):
+    b = _hosted(monkeypatch)
+    b._client = _ScriptedClient([[httpx.ReadError("connection reset")], _text_round("ok")])
+    events = [ev async for ev in b.ask("hi")]
+    assert not [e for e in events if e.kind == "error"]
+    assert events[-1].data["subtype"] == "success" and b._client.attempts == 2
+    assert sum(e.kind == "system" and "trying again" in e.data for e in events) == 1
+    assert [m["role"] for m in b.messages] == ["system", "user", "assistant"]
+
+
+async def test_a_hosted_failure_that_never_passes_is_reported_once_after_two_re_asks(monkeypatch):
+    b = _hosted(monkeypatch)
+    b._client = _ScriptedClient([[httpx.ReadError("connection reset")]])
+    events = [ev async for ev in b.ask("hi")]
+    assert len([e for e in events if e.kind == "error"]) == 1
+    assert events[-1].data["is_error"] and events[-1].data["subtype"] == "stream_error"
+    assert b._client.attempts == 3                           # the first try and two re-asks, no more
+    assert [m["role"] for m in b.messages] == ["system", "user"]
+
+
+async def test_a_hosted_failure_after_text_was_shown_is_still_never_retried(monkeypatch):
+    b = _hosted(monkeypatch)
+    dying = [_sse({"choices": [{"delta": {"content": "half an ans"}}]}), httpx.ReadError("connection reset")]
+    b._client = _ScriptedClient([dying, _text_round("would duplicate")])
+    events = [ev async for ev in b.ask("hi")]
+    assert [e.data for e in events if e.kind == "text_delta"] == ["half an ans"]
+    assert events[-1].data["subtype"] == "stream_error" and b._client.attempts == 1
+
+
+async def test_a_hosted_bad_request_is_not_asked_again(monkeypatch):
+    b = _hosted(monkeypatch)
+    b._client = _ScriptedClient([(400, {}), _text_round("never reached")])
+    events = [ev async for ev in b.ask("hi")]
+    assert len([e for e in events if e.kind == "error"]) == 1 and b._client.attempts == 1
+
+
+async def test_a_local_engine_keeps_its_own_rules(monkeypatch):
+    monkeypatch.setattr(openai_compat, "_ROUND_RETRY_WAITS_S", (0.0, 0.0))
+    b = _backend()                                           # MachX: a cut-off request has lease rules of its own
+    b._client = _ScriptedClient([[httpx.ReadError("connection reset")], _text_round("ok")])
+    events = [ev async for ev in b.ask("hi")]
+    assert events[-1].data["subtype"] == "stream_error" and b._client.attempts == 1
+
+
+# --- DREAM-531 (independent review): tokens reported for a re-asked attempt are still counted -------------
+
+async def test_a_re_asked_attempts_reported_tokens_stay_in_the_turns_totals(monkeypatch):
+    b = _hosted(monkeypatch)
+    failed = [_sse({"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 7}}),
+              _sse({"error": {"type": "server_error", "message": "overloaded"}})]
+    b._client = _ScriptedClient([failed, _text_round("ok")])
+    events = [ev async for ev in b.ask("hi")]
+    assert events[-1].data["subtype"] == "success" and b._client.attempts == 2
+    stats = events[-1].data["stats"]
+    assert stats["prompt_tokens"] >= 1200 and stats["completion_tokens"] >= 7
+
+
+# --- DREAM-541: only a code the SERVER gave can make an in-stream error worth asking again ----------------
+
+async def test_an_in_stream_error_with_no_code_is_reported_and_not_asked_again(monkeypatch):
+    b = _hosted(monkeypatch)
+    b._client = _ScriptedClient([[_sse({"error": "this load has no vision sidecar"})], _text_round("never reached")])
+    events = [ev async for ev in b.ask("hi")]
+    assert b._client.attempts == 1 and events[-1].data["is_error"]
+    assert len([e for e in events if e.kind == "error"]) == 1
+
+
+async def test_an_in_stream_error_the_server_called_overloaded_is_asked_again(monkeypatch):
+    b = _hosted(monkeypatch)
+    b._client = _ScriptedClient([[_sse({"error": {"type": "overloaded_error", "message": "busy"}})], _text_round("ok")])
+    events = [ev async for ev in b.ask("hi")]
+    assert b._client.attempts == 2 and events[-1].data["subtype"] == "success"
+
+
+# --- DREAM-547: a helper's request goes out in the lead's wire form ---------------------------------------
+
+async def test_a_plain_request_sends_a_tool_only_message_as_the_lead_does():
+    b = _backend()
+    b._client = _PostClient([{"choices": [{"message": {"content": "ok"}}]}])
+    history = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"},
+               {"role": "assistant", "content": None, "tool_calls": [
+                   {"id": "c1", "type": "function", "function": {"name": "probe", "arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": "c1", "content": "done"}]
+    await b._post_retry({"model": "m", "messages": history, "stream": False})
+    sent = b._client.posted[0]["messages"]
+    assert sent[2]["content"] == "" and sent[2]["tool_calls"][0]["id"] == "c1"     # "" as the lead sends it, not null
+    assert history[2]["content"] is None                                           # the caller's own copy is untouched
+
+
+# --- DREAM-550: the request carries the conversation as admission left it ---------------------------------
+
+async def test_a_message_admission_removed_is_not_sent(monkeypatch):
+    b = _backend()
+    b._local_options = {"context_overflow": "compact"}        # a launch with options: admission runs
+    b.messages.append({"role": "assistant", "name": "dream_verifier_report", "content": "OPTIONAL NOTE " * 50})
+    admitted = []
+
+    def admit(messages, tools, **kwargs):
+        # what admission does to make a request fit: drop the optional note from the LIVE conversation
+        messages[:] = [m for m in messages if m.get("name") != "dream_verifier_report"]
+        admitted.append(len(messages))
+        from types import SimpleNamespace
+        return SimpleNamespace(output=256)
+
+    monkeypatch.setattr(b, "_admit_request", admit)
+    monkeypatch.setattr(b, "_context_notices", lambda: [])
+    b.context_report = {}
+    b._client = _ScriptedClient([_text_round("ok")])
+    [ev async for ev in b.ask("hi")]
+    assert admitted, "admission ran"
+    sent = b._client.payloads[0]["messages"]
+    assert not any(m.get("name") == "dream_verifier_report" for m in sent)
+    assert "OPTIONAL NOTE" not in str(sent)
+

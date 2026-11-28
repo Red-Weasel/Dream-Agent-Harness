@@ -572,3 +572,17 @@ def test_file_count_limit_preserves_read_and_retry_at_capacity(tmp_path, monkeyp
     assert not alias.exists()
     with pytest.raises(ArtifactError, match='disk_limit'):
         s.save('3', '3')
+
+
+def test_a_project_s_store_has_no_limit_unless_a_caller_asks_for_one(tmp_path):
+    """DREAM-728 (the owner, 2026-11-21: [feedback]). The default was 128 MiB and
+    4,096 files, never cleaned; a project that reached it lost every sub-agent. There is no default limit."""
+    from dream.core import tool_artifacts
+    assert tool_artifacts.MAX_DISK_BYTES >= 1 << 60 and tool_artifacts.MAX_FILES >= 1 << 30
+    mine = store(tmp_path)
+    assert mine.max_disk_bytes >= 1 << 60
+    for index in range(40):                                    # past any small count; each save is kept
+        mine.save('result ' + str(index) * 50, str(index))
+    assert len([name for name in os.listdir(tmp_path / '.dream' / 'tool-artifacts' / 'v1') if name.endswith('.utf8')]) == 40
+    with pytest.raises(ArtifactError, match='disk_limit'):     # a caller that asks for a limit still gets one
+        store(tmp_path, max_disk_bytes=10).save('more than ten bytes', 'x')

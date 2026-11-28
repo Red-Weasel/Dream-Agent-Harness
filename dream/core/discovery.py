@@ -2,9 +2,15 @@
 
 Unless ``DREAM_DISCOVERY_MODE`` is ``default`` (or ``off``) when the process starts, the model's INITIAL view of
 tools is one line per tool (`tool_one_liners`) and of skills a bounded list of short descriptions; a tool's full
-definition and a skill's workflow enter the context only when the model asks for them. Tools stay registered and
+definition and a skill's workflow enter the context when requested. Explicit owner requests
+for the small go/blindspot-pass/diff-quiz workflows and anchored interview-me requests
+load that short workflow directly; ordinary prompts still load none. Tools stay registered and
 every call still goes through the backend's own execution path (scope, enablement, full-schema validation, the
 run meter, permission, the handler): this module decides what is SHOWN, never what may run.
+
+Shared HTTP local/frontier sessions use this default. Native SDK/CLI sessions
+retain their own tool protocol when unset; Engine selects that prompt mode before
+constructing the backend. Explicit overrides remain process-wide.
 
 Pure policy: no I/O beyond reading the environment variable, no store, no backend, no module-level mutable state.
 
@@ -51,10 +57,17 @@ _DEFAULT_SPELLINGS = frozenset({"", DEFAULT, "off"})
 # The invocation wrapper. A grammar-constrained server lets the model emit only the names in the tools array, and
 # that array must stay fixed for a local engine's prompt cache: so one stable entry carries the real tool's name.
 INVOKE_TOOL_NAME = "tool_call"
+# Compatibility for an observed model-written envelope, never a fuzzy tool alias.
+INVOKE_COMPAT_NAME = "call"
 
 # Structural bounds, in CHARACTERS, fixed whatever the window or the size of the toolset/preset.
 DESCRIPTION_CHARS = 140       # one catalog or index description (one or two sentences)
-CATALOG_CHARS = 9000         # all tool catalog lines together: every built-in tool's one-liner fits (~6,900)
+# All tool catalog lines together. Every tool's one-liner fits: 138 lines, 9,117 characters on 2026-11-19 (DREAM-625;
+# it was 9,000 when they were about 6,900, and the last lines no longer fitted). tests/test_tool_one_liners.py checks.
+# DREAM-706 (the owner, 2026-11-21): each line also names the tool's arguments, which made the built-in lines about
+# 12,000 characters; the bound moved with them (from 9,600) so the same tools are listed as before.
+CATALOG_CHARS = 14400
+SIGNATURE_CHARS = 110        # one tool's argument list on its line; every required name is always shown
 SKILL_INDEX_CHARS = 300      # all installed-skill index lines together
 LEARNED_INDEX_CHARS = 200     # all learned-skill index lines together
 LEARNED_LINE_CHARS = 200      # one learned-skill line (its slug leads, so a cut keeps the slug)
@@ -152,14 +165,15 @@ def resolve(value: Any = None, *, environ: Mapping[str, str] | None = None) -> M
 
 
 def for_provider(provider: Any) -> Mode:
-    """The mode a session with `provider` runs in. Unset, description discovery is for a local model only (owner,
-    2026-10-13: [feedback]): a Claude, CLI or remote session keeps the full tool list and prompt. A
-    DREAM_DISCOVERY_MODE set explicitly applies to every provider."""
+    """Shared HTTP sessions use description discovery across local and frontier.
+
+    Native SDK/CLI sessions retain their native tool protocol when unset. Engine
+    normalizes shared-sign-in/Bot providers to kind=openai before this decision.
+    An explicit process mode remains authoritative.
+    """
     mode = startup()
-    if mode.descriptions and mode.raw is None:
-        from .profiles import is_local
-        if not is_local(provider):
-            return Mode(DEFAULT)
+    if mode.descriptions and mode.raw is None and getattr(provider, "kind", None) in {"anthropic", "cli"}:
+        return Mode(DEFAULT)
     return mode
 
 
@@ -198,12 +212,46 @@ def entry_line(name: str, description: Any, limit: int = DESCRIPTION_CHARS) -> s
     return f"{name} — {desc}" if desc else str(name)
 
 
+def signature(fn: Any) -> str:
+    """`(required, optional?)`: the tool's real argument names from its own schema, required ones first, optional ones
+    ending in `?` (DREAM-706). A model that reads only the line then calls the tool with the right names. Required
+    names are always all shown; optional ones stop at SIGNATURE_CHARS with `…` (the full definition has the rest)."""
+    params = fn.get("parameters") if isinstance(fn, dict) and isinstance(fn.get("parameters"), dict) else {}
+    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    names = [str(name) for name in props]
+    listed = params.get("required") if isinstance(params.get("required"), (list, tuple)) else []
+    required = [name for name in names if name in listed]
+    shown = list(required)
+    used = sum(len(name) + 2 for name in shown)
+    optional = [name for name in names if name not in listed]
+    for index, name in enumerate(optional):
+        if used + len(name) + 3 > SIGNATURE_CHARS:
+            shown.append("…")
+            break
+        shown.append(name + "?")
+        used += len(name) + 3
+    # A tool whose schema names no arguments gets no brackets: "()" would tell a model to send nothing, which is not
+    # what a schema without a property list says.
+    return "(" + ", ".join(shown) + ")" if shown else ""
+
+
+def line_name(line: Any) -> str:
+    """The tool's name from its catalog line: what stands before the arguments or the dash."""
+    return str(line).split(" — ", 1)[0].split("(", 1)[0].strip()
+
+
 def catalog_line(schema: dict[str, Any]) -> str:
-    """The tool's line in the catalog: its written one-liner (tool_one_liners), else derived from its description."""
+    """The tool's line in the catalog: its name with its arguments (`signature`), then its written one-liner
+    (tool_one_liners), else one derived from its description.
+
+    The start of the line is a contract with the inference engine, which recognises a catalog tool by it: the exact
+    name at the start of the line, followed immediately by `(` or ` — ` (tests/test_argument_names_706.py). Changing
+    that shape makes the engine return every catalog call as text; tell the engine side before it changes."""
     fn = schema["function"]
+    head = f"{fn['name']}{signature(fn)}"
     if fn["name"] in ONE_LINERS:
-        return f"{fn['name']} — {ONE_LINERS[fn['name']]}"
-    return entry_line(fn["name"], fn.get("description"))
+        return f"{head} — {ONE_LINERS[fn['name']]}"
+    return entry_line(head, fn.get("description"))
 
 
 def bounded_lines(lines: Iterable[str], max_chars: int) -> tuple[list[str], int]:
@@ -224,12 +272,15 @@ def bounded_lines(lines: Iterable[str], max_chars: int) -> tuple[list[str], int]
 
 _LOOKUP_GUIDANCE = (
     "Find tools: search matches names/descriptions, including unlisted tools. "
-    "Read name's full definition before first use; invoke via tool_call(name, arguments). "
+    "Each line gives the tool's arguments: required first, optional ones end in ?. "
+    "Call tool_schema directly with name or search. Read name's full definition before first use; "
+    "then invoke that catalog tool via tool_call(name, arguments). "
     "Tools with their own signatures are called directly."
 )
 _INVOKE_DESCRIPTION = (
     "Run one tool by its exact name, with the arguments its definition describes "
-    f"({LOOKUP_TOOL_NAME} returns the definition). The same checks and approvals apply as for a direct call."
+    f"({LOOKUP_TOOL_NAME} returns the definition). Call {LOOKUP_TOOL_NAME} and tools that have their own "
+    "signatures directly rather than through this wrapper. The same checks and approvals apply as for a direct call."
 )
 
 
@@ -365,14 +416,32 @@ def unwrap_invocation(args: Any, *, controls: Iterable[str]) -> tuple[str | None
         return None, None, (f"Error: {me} needs `name`, the exact name of the tool to run. Nothing ran. "
                             f"{LOOKUP_TOOL_NAME}(search=...) finds a tool.")
     name = name.strip()
-    if name.lower() in {str(c).lower() for c in controls} | {me}:
+    # DREAM-469: the single most common tool_call failure (live, recurring daily) is the model wrapping the lookup
+    # control -- tool_call(name="tool_schema", ...). Its intent is unambiguous and the dispatcher already runs a
+    # direct tool_schema call, so let the lookup pass THROUGH as the target instead of refusing; it then meets the
+    # loop's own tool_schema handler (lead) or the scope check (sub-agent), never widening anything. The invoker
+    # itself and every OTHER loop control stay refused: no routing a call through the wrapper twice, and snip /
+    # delegation keep their own direct path.
+    blocked = ({str(c).lower() for c in controls} | {me.lower()}) - {LOOKUP_TOOL_NAME.lower()}
+    if name.lower() in blocked:
         return None, None, (f"Error: {me} cannot run '{shown(name)}': it is a control of this conversation, "
                             "not a catalog tool. Nothing ran. If it is in your tool list, call it directly.")
     extra = sorted(k for k in args if k not in ("name", "arguments"))
+    inner = args.get("arguments")
+    if (len(extra) == 1 and extra[0] in ("args", "parameters", "input") and inner in (None, {}, "")
+            and isinstance(args[extra[0]], (dict, str))):
+        # DREAM-774: the arguments under another usual name (Inkling 2 Mini, live: {"name": "list_dir", "args":
+        # {"path": "."}}). Taken as one of the target's own arguments below, they reached the tool as {"args": ...}.
+        inner, extra = args[extra[0]], []
+    if extra and inner in (None, {}, ""):
+        # DREAM-466: a very common model mistake is writing the TARGET tool's own arguments beside `arguments`
+        # instead of inside it, e.g. tool_call(name="run_bash", command="ls"). Accept it -- the top-level extras
+        # ARE the arguments (the target tool validates them on its own path). Half of tool_call calls failed here.
+        inner = {k: v for k, v in args.items() if k not in ("name", "arguments")}
+        extra = []
     if extra:
         return None, None, (f"Error: {me} takes only `name` and `arguments`; put the tool's own arguments "
                             f"({', '.join(shown(k) for k in extra[:6])}) inside `arguments`. Nothing ran.")
-    inner = args.get("arguments")
     if inner is None:
         inner = {}
     if isinstance(inner, str):

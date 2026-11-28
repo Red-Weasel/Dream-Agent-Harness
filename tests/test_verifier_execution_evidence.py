@@ -22,7 +22,7 @@ async def review(sequence, *, fail=(), no_pixels=False, agent='verifier'):
             attempts.append(name)
             failed = (name, attempts.count(name)) in fail
             content = [{'type': 'text', 'text': 'Fixture inspection failed' if failed else 'Fixture inspected'}]
-            if name == 'see' and not failed and not no_pixels:
+            if name == 'view_image' and not failed and not no_pixels:
                 content.append({'type':'image', 'mimeType':'image/png', 'data':pixels})
             return {'is_error':failed, 'content':content}
         tool.handler = handler
@@ -43,7 +43,7 @@ async def review(sequence, *, fail=(), no_pixels=False, agent='verifier'):
     return text, failed, payloads, attempts
 
 
-@pytest.mark.parametrize('sequence', [[], [('see',)], [REQUIRED[:-1]]])
+@pytest.mark.parametrize('sequence', [[], [('view_image',)], [REQUIRED[:-1]]])
 async def test_pass_without_required_inspections_is_unverified(sequence):
     text, failed, _, _ = await review(sequence)
     assert failed and 'unverified' in text.lower() and text.strip() != 'PASS'
@@ -68,8 +68,8 @@ async def test_successful_inspection_and_actual_image_request_can_pass():
 
 
 async def test_successful_retry_resolves_only_its_own_failed_check():
-    text, failed, payloads, calls = await review([REQUIRED, ('see',)], fail={('see', 1)})
-    assert text == 'PASS' and not failed and calls.count('see') == 2
+    text, failed, payloads, calls = await review([REQUIRED, ('view_image',)], fail={('view_image', 1)})
+    assert text == 'PASS' and not failed and calls.count('view_image') == 2
     assert len(payloads) == 3
 
 
@@ -78,17 +78,17 @@ async def test_non_verifier_summary_keeps_existing_semantics():
     assert text == 'PASS' and not failed and len(payloads) == 1
 
 
-@pytest.mark.parametrize('second', [('save_screenshot', 'see'), REQUIRED])
+@pytest.mark.parametrize('second', [('save_screenshot', 'view_image'), REQUIRED])
 async def test_repeated_successful_inspection_keeps_visual_payload(second):
     text, failed, payloads, calls = await review([REQUIRED, second])
-    assert text == 'PASS' and not failed and calls.count('see') == 2
+    assert text == 'PASS' and not failed and calls.count('view_image') == 2
     assert any(block.get('type') == 'image_url' for message in payloads[-1]['messages']
                if isinstance(message.get('content'), list) for block in message['content'])
 
 
 async def test_disabled_inspection_fails_before_inference(monkeypatch):
     from dream import extensions
-    monkeypatch.setattr(extensions, 'tool_enabled', lambda tool: tool.name != 'see')
+    monkeypatch.setattr(extensions, 'tool_enabled', lambda tool: tool.name != 'view_image')
     b = viewer_backend()
     text, failed = await b._run_subagent('verifier', 'Check the page')
-    assert failed and 'unavailable' in text and 'see' in text
+    assert failed and 'unavailable' in text and 'view_image' in text

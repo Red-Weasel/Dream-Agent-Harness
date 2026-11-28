@@ -21,12 +21,12 @@ _REQUEST_LIMIT = 64
 _USAGE_FIELDS = ("prompt_tokens", "input_tokens", "completion_tokens", "output_tokens",
                  "cache_read_input_tokens", "cache_creation_input_tokens")
 _SERVER_FIELDS = ("prompt_n", "prompt_ms", "prompt_per_second", "predicted_n",
-                  "predicted_ms", "predicted_per_second", "cache_n")
+                  "predicted_ms", "predicted_per_second", "cache_n", "cached_tokens", "prefill_ms")
 _TOOL_CATEGORIES = {
     "read": frozenset({"read_file", "list_dir", "grep", "glob", "search_files"}),
     "write": frozenset({"write_file", "edit_file", "apply_patch"}),
     "shell": frozenset({"run_bash", "bash", "Bash", "shell", "exec_command", "run_python"}),
-    "vision": frozenset({"see", "view_image", "save_screenshot", "screenshot"}),
+    "vision": frozenset({"view_image", "save_screenshot", "screenshot"}),
     "browser": frozenset({"browse", "web_search", "fetch", "ask_frame", "done"}),
 }
 _OUTCOME_COUNTERS = ("use_events", "result_events", "reported_errors",
@@ -42,7 +42,7 @@ def _number(value):
 
 
 def _tokens(value):
-    return value if type(value) is int and value >= 0 else None
+    return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
 
 
 def _label(value):
@@ -88,6 +88,59 @@ def _configuration(values, *, request=False):
     return result
 
 
+TOKEN_METRICS = ("input", "output", "cache_read", "cache_creation")
+
+
+def empty_token_totals() -> dict:
+    """Observed request coverage, never billing or inferred provider totals."""
+    result = {"requests": 0}
+    for metric in TOKEN_METRICS:
+        result[metric + "_tokens"] = None
+        result[metric + "_reported_requests"] = 0
+        result[metric + "_missing_requests"] = 0
+    result.update(input_partial_requests=0, output_partial_requests=0)
+    return result
+
+
+def _usage_values(usage: dict, provider=None) -> tuple[dict, dict]:
+    cached = _tokens(usage.get("cache_read_input_tokens"))
+    for name in ("prompt_tokens_details", "input_tokens_details"):
+        details = usage.get(name)
+        if cached is None and isinstance(details, dict):
+            cached = _tokens(details.get("cached_tokens"))
+    if cached is None:
+        cached = _tokens(usage.get("cached_tokens"))
+    created = _tokens(usage.get("cache_creation_input_tokens"))
+    prompt = _tokens(usage.get("prompt_tokens"))
+    partial = {"input": usage.get("input_tokens_partial") is True,
+               "output": usage.get("output_tokens_partial") is True}
+    if prompt is None:
+        raw = _tokens(usage.get("input_tokens"))
+        anthropic = provider in {"anthropic", "claude"} or any(
+            key in usage for key in ("cache_read_input_tokens", "cache_creation_input_tokens"))
+        if anthropic:
+            pieces = (raw, cached, created)
+            prompt = sum(v for v in pieces if v is not None) if any(v is not None for v in pieces) else None
+            partial["input"] = prompt is not None and any(v is None for v in pieces)
+        else:
+            prompt = raw
+    output = _tokens(usage.get("completion_tokens"))
+    if output is None:
+        output = _tokens(usage.get("output_tokens"))
+    return {"input": prompt, "output": output, "cache_read": cached, "cache_creation": created}, partial
+
+
+def _add_usage(totals, usage, provider=None):
+    values, partial = _usage_values(usage, provider)
+    totals["requests"] += 1
+    for name, value in values.items():
+        totals[name + ("_missing_requests" if value is None else "_reported_requests")] += 1
+        if value is not None:
+            totals[name + "_tokens"] = (totals[name + "_tokens"] or 0) + value
+            if partial.get(name):
+                totals[name + "_partial_requests"] += 1
+
+
 class TurnTiming:
     """Bookkeeping owned by one event loop, with an injectable monotonic clock."""
 
@@ -101,6 +154,7 @@ class TurnTiming:
         self._phases = {}
         self._requests = deque(maxlen=_REQUEST_LIMIT)
         self._request_count = 0
+        self._token_totals = empty_token_totals()
         self._cache_reports = 0
         self._cached_tokens = 0
         self._configuration = None
@@ -150,12 +204,17 @@ class TurnTiming:
 
     def observe(self, kind: str, meaningful: bool = True) -> None:
         """Call with meaningful=False for empty deltas; no event content is stored."""
-        if self._ended is not None or not meaningful or kind not in {"text_delta", "thinking_delta", "tool_use"}:
+        # DREAM-474: a CLI agent (Codex) delivers its whole answer as one 'assistant_done' event, not streamed
+        # 'text_delta' chunks. Count it as both activity and the first answer, so a Codex turn that DID answer no
+        # longer reports "first answer not observed" / "first activity not observed" -- which made successful turns
+        # look like failures in the timing panel.
+        if self._ended is not None or not meaningful or kind not in {
+                "text_delta", "thinking_delta", "tool_use", "assistant_done"}:
             return
         elapsed = max(0.0, self._now() - self.started)
         if self._first_activity is None:
             self._first_activity = elapsed
-        if kind == "text_delta" and self._first_text is None:
+        if kind in ("text_delta", "assistant_done") and self._first_text is None:
             self._first_text = elapsed
 
     def observe_tool(self, kind: str, data) -> None:
@@ -226,6 +285,7 @@ class TurnTiming:
         safe_timings = {key: server_timings[key] for key in _SERVER_FIELDS if _number(server_timings.get(key)) is not None}
         fingerprint = schema_fingerprint if isinstance(schema_fingerprint, str) and re.fullmatch(r"[0-9a-fA-F]{8,128}", schema_fingerprint) else None
         self._request_count += 1
+        _add_usage(self._token_totals, usage, (self._configuration or {}).get("provider"))
         self._requests.append({"index": self._request_count, "client_elapsed_s": elapsed,
                                "first_activity_s": delay(first_activity), "first_text_s": delay(first_text),
                                "usage": safe_usage, "server_timings": safe_timings,
@@ -265,6 +325,7 @@ class TurnTiming:
                     "raw_content_recorded": False},
                 "phases_may_overlap": True, "requests": deepcopy(list(self._requests)),
                 "request_count": self._request_count,
+                "tokens": dict(self._token_totals),
                 "requests_dropped": self._request_count - len(self._requests),
                 "cache": {"reported_requests": self._cache_reports,
                           "unreported_requests": self._request_count - self._cache_reports,

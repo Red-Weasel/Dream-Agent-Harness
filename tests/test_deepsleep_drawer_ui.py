@@ -45,7 +45,7 @@ async def test_drawer_reuses_polling_preserves_metadata_state_and_keyboard_focus
     await row.locator('summary').click()
     await expect(row.locator('pre')).to_contain_text('/workspace/Dream/src/layout-0.js')
     await row.evaluate('(e)=>window.retainedDrawerRow=e')
-    await page.get_by_label('Text layout',exact=True).select_option('conversation')
+    await card.get_by_label('Display for Claude',exact=True).select_option('conversation')
     await expect(card.locator('.ds-event')).to_have_count(6)
     state['snapshot']['session']['agents']['items'][0]['state']='completed'
     await expect(sections.nth(2)).not_to_contain_text('working')
@@ -84,7 +84,7 @@ async def test_drawer_reuses_polling_preserves_metadata_state_and_keyboard_focus
     await page.keyboard.press('Escape')
     await expect(drawer).to_be_hidden()
     await expect(opener).to_be_focused()
-    await page.get_by_label('Text layout',exact=True).select_option('terminal')
+    await card.get_by_label('Display for Claude',exact=True).select_option('terminal')
     count=len(requests)
     await page.wait_for_timeout(1200)
     assert len(requests)==count
@@ -116,9 +116,8 @@ async def test_drawer_full_shell_preview_responsive_placement(frontiers,width):
     card=page.locator('.ds-node')
     if width==390:await card.get_by_role('button',name='Maximize Claude').click()
     else:
-        await page.locator('#ds-character-toggle').click()
         await page.wait_for_function('document.querySelector(".ds-avatar-slot img").naturalWidth>0')
-    await page.get_by_label('Text layout',exact=True).select_option('conversation')
+    await card.get_by_label('Display for Claude',exact=True).select_option('conversation')
     await expect(card.locator('.ds-event')).to_have_count(6)
     api.sockets['node-1'].send(json.dumps({'type':'output','data':'\x1b[2J\x1b[HReviewing the layout.\r\nAllow read_file? [y/n]\r\nyou> '}))
     await card.get_by_role('button',name='Session details for Claude').click()

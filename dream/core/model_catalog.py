@@ -9,16 +9,46 @@ Runtime only reads that cache; it never refreshes it or starts a provider.
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 
 _NATIVE = ['low', 'medium', 'high', 'xhigh', 'max']
 _HTTP = ['medium', 'high', 'xhigh']  # Values Dream's existing HTTP adapter forwards.
+_CACHE_TIMESTAMP = re.compile(
+    r'[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}'
+    r'(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])'
+)
 
 
 def _choice(model: str, label: str, efforts: list[str]) -> dict:
-    return dict(id=model, label=label, efforts=list(efforts))
+    return dict(id=model, label=label, efforts=list(efforts),
+                catalog_source='bundled', catalog_freshness='unknown',
+                availability_checked=False)
+
+
+def _cache_metadata(data: dict) -> dict:
+    """A recent file is still a CLI snapshot, never a signed-in account check."""
+    result = dict(catalog_source='installed_codex_cache', catalog_freshness='unknown',
+                  availability_checked=False)
+    fetched = data.get('fetched_at')
+    if not isinstance(fetched, str) or len(fetched) > 64 or not _CACHE_TIMESTAMP.fullmatch(fetched):
+        return result
+    try:
+        stamp = datetime.fromisoformat(fetched[:-1] + '+00:00' if fetched[-1] in 'Zz' else fetched)
+        if stamp.tzinfo is None:
+            return result
+        stamp = stamp.astimezone(timezone.utc)
+        age = (datetime.now(timezone.utc) - stamp).total_seconds()
+    except (ValueError, OverflowError):
+        return result
+    if age < 0:
+        return result
+    result.update(catalog_fetched_at=stamp.isoformat(),
+                  catalog_freshness='recent' if age <= 86400 else 'stale')
+    return result
 
 
 _CODEX = [
@@ -30,7 +60,7 @@ _CATALOG = {
     'anthropic': [
         _choice('claude-' + label.lower().replace(' ', '-').replace('.', '-'), label, _NATIVE)
         if label != 'Haiku 4.5' else _choice('claude-haiku-4-5-20251001', label, _NATIVE)
-        for label in ('Opus 5.5', 'Fable 5.1', 'Sonnet 5.5', 'Haiku 4.5',
+        for label in ('Opus 5.5', 'Fable 5.2', 'Fable 5.1', 'Sonnet 5.5', 'Haiku 5.5', 'Haiku 4.5',
                       'Sonnet 5', 'Opus 5', 'Fable 5', 'Opus 4.8', 'Opus 4.7',
                       'Opus 4.6', 'Sonnet 4.6')
     ],
@@ -41,12 +71,17 @@ _CATALOG = {
     'grok': [_choice(model, label, _NATIVE[:4]) for model, label in (
         ('grok-4.7', 'Grok 4.7'), ('grok-4.7-fast', 'Grok 4.7 Fast'),
         ('grok-4.6', 'Grok 4.6'), ('grok-4.5', 'Grok 4.5'))],
+    # DREAM-639: Gemini's own models only (shown until the live list arrives; that list is the account's truth).
     'antigravity': [
-        _choice('gemini-3.8-flash-high', 'Gemini-3.8-Flash · High', _NATIVE),
-        _choice('gemini-3.8-flash-medium', 'Gemini-3.8-Flash · Medium', _NATIVE),
-        _choice('gemini-3.8-flash-low', 'Gemini-3.8-Flash · Low', _NATIVE),
-        _choice('gemini-3.1-pro-high', 'Gemini-3.1 Pro · High', _NATIVE),
-        _choice('gemini-3.1-pro-low', 'Gemini-3.1 Pro · Low', _NATIVE),
+        _choice('gemini-4-neon-high', 'Gemini 4 Neon · High', []),
+        _choice('gemini-4-neon-medium', 'Gemini 4 Neon · Medium', []),
+        _choice('gemini-4-neon-low', 'Gemini 4 Neon · Low', []),
+        _choice('gemini-4-hydrogen-high', 'Gemini 4 Hydrogen · High', []),
+        _choice('gemini-4-hydrogen-medium', 'Gemini 4 Hydrogen · Medium', []),
+        _choice('gemini-4-hydrogen-low', 'Gemini 4 Hydrogen · Low', []),
+        _choice('gemini-3.8-flash-high', 'Gemini-3.8-Flash · High', []),
+        _choice('gemini-3.8-flash-medium', 'Gemini-3.8-Flash · Medium', []),
+        _choice('gemini-3.8-flash-low', 'Gemini-3.8-Flash · Low', []),
     ],
     'gemini': [
         _choice('gemini-3.5-flash-lite', 'Gemini-3.5-Flash-Lite', ['off', 'on']),
@@ -58,7 +93,8 @@ _CATALOG = {
 
 def _safe_text(value: object) -> bool:
     return (isinstance(value, str) and bool(value.strip()) and len(value) <= 256
-            and all(ord(c) >= 32 and ord(c) != 127 for c in value))
+            and all(ord(c) >= 32 and ord(c) != 127
+                    and not 0xD800 <= ord(c) <= 0xDFFF for c in value))
 
 
 def _cached_codex() -> list[dict]:
@@ -70,7 +106,7 @@ def _cached_codex() -> list[dict]:
         if len(raw) > 2_000_000:
             return []
         data = json.loads(raw)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
     models = data.get('models') if isinstance(data, dict) else None
     if not isinstance(models, list):
@@ -92,6 +128,11 @@ def _cached_codex() -> list[dict]:
         efforts = [level for level in [*_NATIVE, 'ultra'] if any(
             isinstance(item, dict) and item.get('effort') == level for item in levels)]
         choices[slug] = _choice(slug, label if _safe_text(label) else slug, efforts)
+        choices[slug].update(_cache_metadata(data))
+        context=model.get('context_window')
+        if type(context) is int and 2048 <= context <= 2_000_000:
+            choices[slug]['context_window']=context
+            choices[slug]['context_source']='Installed Codex model catalog'
     return list(choices.values())
 
 
@@ -103,13 +144,25 @@ def model_choices(provider: str) -> list[dict]:
         for choice in choices:
             known = cached.pop(choice['id'], None)
             if known is not None:
-                choice['efforts'] = [effort for effort in _NATIVE if effort in known['efforts']]
+                choice['efforts'] = list(known['efforts'])
+                for field in ('context_window', 'context_source', 'catalog_source',
+                              'catalog_freshness', 'catalog_fetched_at', 'availability_checked'):
+                    if field in known:
+                        choice[field]=known[field]
         return choices + list(cached.values())
     return deepcopy(_CATALOG.get(provider, []))
 
 
+def encoded_antigravity_effort(model: str | None) -> str | None:
+    """The installed CLI selects Gemini thinking through its variant ID."""
+    match = re.fullmatch(r'gemini-[A-Za-z0-9.-]+-(low|medium|high|xhigh)', model) if isinstance(model, str) else None
+    return match.group(1) if match else None
+
+
 def model_efforts(provider: str, model: str | None) -> list[str] | None:
     """None means unknown; an empty list means no supported effort control."""
+    if provider == 'antigravity' and encoded_antigravity_effort(model):
+        return []
     if model:
         for choice in model_choices(provider):
             if choice['id'] == model:

@@ -183,27 +183,37 @@ async def test_the_orchestrators_header_row_has_the_tabs_the_two_buttons_and_its
     async with studio() as s:
         page = await open_nested(s)
         head = page.locator('.nd-orch .nd-head')
-        await expect(head.locator('[role=tab]')).to_have_text(['Agents', 'Workflows'])
+        await expect(head.get_by_role('tab')).to_have_text(['Agents', 'Missions', 'Evaluations'])
         await expect(head.locator('#nd-drawer-btn')).to_have_accessible_name('All agents')
         await expect(head.locator('#nd-pause-all')).to_have_accessible_name('Pause all')
-        await expect(head.locator('#nd-model')).to_have_text('fixture')                  # hello.model, the session's own
+        await expect(head.locator('#nd-model')).to_have_text('fixture')
         await expect(head.locator('#nd-model')).to_have_attribute('title', "The orchestrator's model")
-        geo = await page.evaluate("""p => { const r = s => p.querySelector(s).getBoundingClientRect();
-            return {head: r('.nd-head').top, headBottom: r('.nd-head').bottom, orch: r('.nd-orch').top, bar: r('.nd-top').top,
-                    barBottom: r('.nd-top').bottom, notes: r('.nd-notes').height, main: r('.nd-main').top, win: r('.nd-pinned').top, page: p.querySelector('.nd-app').getBoundingClientRect().top,
-                    header: getComputedStyle(document.querySelector('body>header')).display, workbar: getComputedStyle(document.getElementById('dream-workbar')).display}; }""")
-        # DREAM-239: nothing above the work area -- the page's own bars are not shown here, the column's header row is the
-        # view's first row, and the workers' bar is one line with it; the workers start under their bar.
+        geo = await page.evaluate("""p => {
+            const r = s => p.querySelector(s).getBoundingClientRect();
+            return {
+                head:r('.nd-head').top, headBottom:r('.nd-head').bottom, orch:r('.nd-orch').top,
+                bar:r('.nd-top').top, barBottom:r('.nd-top').bottom, notes:r('.nd-notes').height,
+                main:r('.nd-main').top, page:r('.nd-app').top,
+                header:getComputedStyle(document.querySelector('body>header')).display,
+                workbar:getComputedStyle(document.getElementById('dream-workbar')).display,
+            };
+        }""")
         assert geo['header'] == 'none' and geo['workbar'] == 'none', geo
         assert geo['head'] == geo['orch'] and abs(geo['orch'] - geo['page']) <= 1, geo
-        assert abs(geo['bar'] - geo['head']) <= 1 and abs(geo['barBottom'] - geo['headBottom']) <= 1 and abs(geo['main'] - geo['barBottom'] - geo['notes']) <= 1, geo   # (a note, when one shows, sits between the bar and the workers)
-        # what the bars held is in the column's More menu, each row a click on the page's own control
-        await head.locator('#nd-menu summary').click()
-        await expect(head.locator('#nd-menu [data-proxy]:not([hidden])')).to_have_text(['New chat', 'Controls', 'Council', 'Create', 'Context', 'Design', 'Checkpoints', 'Metrics'])
-        await head.locator('#nd-menu [data-proxy="dream-controls-open"]').click()
-        await expect(s.page.locator('#dream-controls')).to_have_attribute('open', '')
-        await s.page.keyboard.press('Escape')
-        await expect(head.locator('#nd-menu summary')).to_be_focused()                  # the dialog gives the focus back to the menu
+        assert abs(geo['bar'] - geo['head']) <= 1, geo
+        assert abs(geo['barBottom'] - geo['headBottom']) <= 1, geo
+        assert abs(geo['main'] - geo['barBottom'] - geo['notes']) <= 1, geo
+        menu = head.locator('#nd-menu summary')
+        await menu.click()
+        await expect(head.locator('#nd-menu [data-proxy]:not([hidden])')).to_have_text(
+            ['New chat', 'Create', 'Optimize prompt', 'Context', 'Design', 'Checkpoints', 'Metrics'],
+        )
+        await head.locator('#nd-menu [data-proxy="railtoggle"]').click()
+        await expect(s.page.locator('#rail')).to_be_visible()
+        await menu.click()
+        await head.locator('#nd-menu [data-proxy="railtoggle"]').click()
+        await expect(s.page.locator('#rail')).to_be_hidden()
+        await expect(menu).to_be_focused()
         assert s.errors == []
 
 
@@ -280,14 +290,14 @@ async def test_the_top_bar_is_one_line_at_the_owners_sizes(studio, w, h):  # noq
         assert s.errors == []
 
 
-async def test_the_palette_is_the_mockups(studio):  # noqa: F811
+async def test_the_palette_matches_the_approved_black_and_pink_theme(studio):  # noqa: F811
     css = "(e, p) => getComputedStyle(e)[p]"
     async with studio() as s:
         page = await open_nested(s)
         lanes(s, 3, {})
-        want = {'#dream-nested-page': ('backgroundColor', 'rgb(11, 10, 14)'), '.nd-orch': ('backgroundColor', 'rgb(21, 19, 24)'),
-                '.nd-win[data-run-id="r-1"]': ('backgroundColor', 'rgb(21, 19, 24)'), '#nd-send': ('backgroundColor', 'rgb(255, 138, 76)'),
-                '.nd-title': ('color', 'rgb(250, 250, 250)'), '.nd-card[data-run-id="r-3"]': ('borderTopColor', 'rgb(38, 35, 44)')}
+        want = {'#dream-nested-page': ('backgroundColor', 'rgb(0, 0, 0)'), '.nd-orch': ('backgroundColor', 'rgb(0, 0, 0)'),
+                '.nd-win[data-run-id="r-1"]': ('backgroundColor', 'rgb(0, 0, 0)'), '#send': ('backgroundColor', 'rgb(5, 5, 5)'),
+                '.nd-title': ('color', 'rgb(245, 245, 245)'), '.nd-card[data-run-id="r-3"]': ('borderTopColor', 'rgb(48, 48, 48)')}
         await expect(page.locator('.nd-card[data-run-id="r-3"]')).to_be_visible()
         await s.page.mouse.move(0, 0)
         for sel, (prop, value) in want.items():

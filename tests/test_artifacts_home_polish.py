@@ -1,6 +1,5 @@
 """The Artifacts tab's home as a library (DREAM-241). The owner, 2026-10-04, with examples (a library grid with a
-picture per item; a list with one row per item, grouped by day and month): "Also gave some examples for Artifact tab
-polish". Pinned here: the groups by day and month with this session's badge, the kind filters with their counts, the
+picture per item; a list with one row per item, grouped by day and month): [feedback]. Pinned here: the groups by day and month with this session's badge, the kind filters with their counts, the
 search over title and path, Grid | List and its memory, the thumbnails (what each kind shows, that a page's runs no
 script and obeys the internet switch, that no content is fetched for them), the "..." menu by pointer and keyboard,
 a redraw that moves nothing, the Nested palette, and a phone-width window. The scripted session of
@@ -23,7 +22,8 @@ from test_chat_artifact_panel import ABOUT, COFFEE, build  # noqa: F401  (build 
 
 SVG = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 320 200'><rect width='320' height='200' fill='#f4efe6'/>"
        "<rect x='30' y='40' width='100' height='50' fill='#1f4e79'/><title>Pipeline</title></svg>")
-CARD, SELECT = "rgb(21, 19, 24)", "rgb(42, 31, 51)"            # --nd-card, --nd-select
+# DREAM-336: owner-approved black cards and neutral selection (2026-10-18).
+CARD, SELECT = "rgb(0, 0, 0)", "rgb(16, 16, 16)"              # --nd-card, --nd-select
 
 
 def earlier(scripted, session, files, days):
@@ -214,7 +214,7 @@ async def test_a_thumbnail_runs_nothing_fetches_no_content_and_obeys_the_interne
     gone = row(page, "chart.png")
     await expect(gone.locator(".gone")).to_have_text("The file is no longer in the workspace.")
     await expect(gone.locator(".thumb .glyph")).to_have_text("IMG")
-    assert await gone.locator(".acts > *").all_text_contents() == ["Open beside chat"]
+    assert await gone.locator(".acts > *").all_text_contents() == ["Open beside chat", "Add to design board"]
 
 
 async def test_the_menu_by_pointer_and_keyboard_and_a_redraw_moves_nothing(build, monkeypatch):

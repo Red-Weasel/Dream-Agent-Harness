@@ -30,7 +30,9 @@ async def library(chat):
 
     async def project_api(route):
         path=route.request.url.split('/api/projects',1)[1]
-        if path.endswith('/memory'):
+        if path.endswith('/sources'):
+            await route.fulfill(json={'sources':[]})
+        elif path.endswith('/memory'):
             await route.fulfill(json={'memories':[],'summaries':[{'session_id':'session-a','title':'Landing page summary','summary':'Use accessible components.'}]})
         elif '/documents' in path:
             await route.fulfill(json={'documents':[]})
@@ -66,7 +68,7 @@ async def test_skills_full_page_edit_create_and_use(library):
     await page.get_by_role('button',name='Save skill',exact=True).click()
     await expect(page.locator('#dream-skills-page .library-status')).to_contain_text('Skill saved')
     assert writes[-1]['expected_sha256']=='v1'
-    await page.get_by_role('button',name='Use in chat',exact=True).click()
+    await page.get_by_role('button',name='Draft a task',exact=True).click()
     await expect(page.locator('#input')).to_have_value('Use the writing skill.')
     assert prompts==[]
     await page.locator('#dream-nav-skills').click()
@@ -104,14 +106,16 @@ async def test_projects_history_and_draft_boundary(library):
     await expect(page.locator('#project-conversations')).to_contain_text('Saved a working first version.')
     await page.get_by_role('button',name='Continue conversation',exact=True).click()
     await expect(page.locator('#dream-projects-page .library-status')).to_contain_text('unsent draft')
-    assert controls==[{'action':'permission_mode_status'}]
+    assert controls==[{'action':'permission_mode_status'},
+                      {'action':'context_management','op':'status','session_id':'chat-test'}]
     await page.locator('#dream-nav-chat').click()
     await expect(page.locator('#input')).to_have_value('Keep this in the original workspace')
     await page.locator('#input').fill('')
     await page.locator('#dream-nav-projects').click()
     await page.get_by_role('button',name='Continue conversation',exact=True).click()
     await expect(page.locator('#dream-projects-page')).to_be_hidden()
-    assert controls[-1]=={'action':'project_open','project_id':'alpha','session_id':'session-a'}
+    assert controls[-2:]==[{'action':'project_open','project_id':'alpha','session_id':'session-a'},
+                           {'action':'context_management','op':'status','session_id':'opened-fixture'}]
     assert prompts==[]
 
 
@@ -120,10 +124,12 @@ async def test_project_create_and_instruction_edit(library):
     await page.locator('#dream-nav-projects').click()
     await page.get_by_role('button',name='New project',exact=True).click()
     await page.get_by_label('Project name',exact=True).fill('My project')
+    await page.get_by_label('Create a working folder for me',exact=True).uncheck()
     await page.get_by_label('Workspace folder',exact=True).fill('/projects/new')
     await page.get_by_label('Project instructions',exact=True).fill('Use semantic HTML.')
     await page.get_by_role('button',name='Save project',exact=True).click()
     await expect(page.locator('#dream-projects-page .library-detail h2')).to_have_text('My project')
+    await page.locator('.project-detail-heading summary').click()
     await page.get_by_role('button',name='Edit project',exact=True).click()
     await page.get_by_label('Project instructions',exact=True).fill('Use semantic HTML and keyboard navigation.')
     await page.get_by_role('button',name='Save project',exact=True).click()
@@ -176,6 +182,8 @@ async def test_real_project_documents_memory_and_skill_persist_across_reload(cha
     await page.locator('#dream-nav-projects').click()
     await page.get_by_role('button',name='New project',exact=True).click()
     await page.get_by_label('Project name',exact=True).fill('Persistent fixture')
+    await page.get_by_label('Create a working folder for me',exact=True).uncheck()
+    await page.get_by_label('Workspace folder',exact=True).fill(str(workspace))
     await page.get_by_role('button',name='Save project',exact=True).click()
     await expect(page.get_by_role('heading',name='Persistent fixture',exact=True)).to_be_visible()
     await page.get_by_role('tab',name='Documents',exact=True).click()

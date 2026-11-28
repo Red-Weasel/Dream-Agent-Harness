@@ -48,10 +48,10 @@ def routes(server):
         if refused is not None:
             return refused
         try:
-            svc = service()
             action = request.path_params.get('action', '')
-            if request.method == 'GET' and action not in {'status', 'projects', 'get', 'jobs', 'history', ''}:
+            if request.method != 'POST' and action not in {'status', 'projects', 'get', 'jobs', 'history', ''}:
                 return JSONResponse({'error': 'This operation requires POST'}, status_code=405)
+            svc = service()
             if request.method == 'POST':
                 payload = await body(request)
             else:

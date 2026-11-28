@@ -143,29 +143,54 @@ async def test_the_history_keeps_the_last_twelve_turns(studio):
 async def test_nothing_reaches_the_stream_and_nothing_moves(studio, layout, width):
     srv, page, url, _, errors = studio
     await _open(srv, page, url, layout, width)
+    compact = layout == 'companion' and width <= 900
+    dock = page.locator('#chat-tools-dock')
+    close_tools = page.get_by_role('button', name='Collapse tools', exact=True)
+    if compact:
+        await expect(page.locator('body > footer')).to_be_hidden()
+        await close_tools.click()
+        await expect(dock).to_be_hidden()
+
     srv.bus.publish(Event("plan", _plan(time.time())))
     await expect(page.locator(STRIP)).to_be_visible()
     srv.bus.publish(Event("user", "Build the page"))
     srv.bus.publish(Event("text_delta", "Working."))
     srv.bus.publish(Event("assistant_done", "Working."))
-    srv.bus.publish(Event("stats", STATS))                              # the #perf line fills before, not after
-    await expect(page.locator("#stream .msg")).to_have_count(2)
+    srv.bus.publish(Event("stats", STATS))
+    stream = page.locator("#stream")
+    await expect(stream.locator(".msg")).to_have_count(2)
     await expect(page.locator("#perf")).to_contain_text("decode")
-    watch = ("footer .composer", "#input", STRIP, "#main", "footer .hint", "#stream")
+    status = 'footer .cw-measures' if layout == 'companion' else 'footer .hint'
+    watch = ("footer .composer", "#input", STRIP, "#main", status, "#stream")
 
     async def boxes():
-        return [await page.locator(s).first.bounding_box() for s in watch]
+        result = {}
+        for selector in watch:
+            element = page.locator(selector).first
+            await expect(element).to_be_visible()
+            result[selector] = await element.bounding_box()
+            assert result[selector] is not None, selector
+        return result
 
-    before_html = await page.locator("#stream").inner_html()
+    before_html = await stream.inner_html()
     before = await boxes()
-    for w in WINDOWS * 3:
-        srv.bus.publish(Event("vitals", {"window": w}))
+    for window in WINDOWS * 3:
+        srv.bus.publish(Event("vitals", {"window": window}))
     srv.bus.publish(Event("vitals", {"summary": SUMMARY}))
-    await expect(page.locator("#vitals")).to_be_attached()
+    await expect(_row(page, 'speed').locator('b')).to_have_text('16.2 tok/s')
     await expect(_row(page, "drafts").locator("b")).to_have_text("75% (45/60)")
-    assert await page.locator("#stream").inner_html() == before_html     # not one node in the chat
+    assert await stream.inner_html() == before_html
     assert await boxes() == before, (layout, width)
     assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    if compact:
+        await more(page, 'railtoggle')
+        await expect(_row(page, 'drafts')).to_be_in_viewport()
+        await expect(page.locator('body > footer')).to_be_hidden()
+        await close_tools.click()
+        await expect(dock).to_be_hidden()
+        assert await boxes() == before
+        assert await stream.inner_html() == before_html
     assert errors == []
 
 

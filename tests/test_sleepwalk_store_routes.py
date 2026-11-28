@@ -107,7 +107,7 @@ async def test_routes(home, monkeypatch, tmp_path):
                                  headers={'X-Dream-Token': srv.token}) as client:
         page = (await client.get('/api/sleepwalk')).json()
         assert page['automations'] == [] and len(page['templates']) == 3
-        assert page['default_runner'] == {'provider': 'codex', 'model': 'gpt-6-astra', 'effort': 'high'}
+        assert page['default_runner'] == {'provider': 'codex', 'model': None, 'effort': None}
         assert [(r['key'], r['isolated']) for r in page['runners']] == [
             ('machx', True), ('codex', True), ('grok', False), ('xai', True)]
         saved = (await client.post('/api/sleepwalk/save', json={'automation': AUTO})).json()['automation']

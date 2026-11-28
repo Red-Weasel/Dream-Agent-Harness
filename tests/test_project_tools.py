@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from dream.library.store import Library
-from dream.tools import context as tool_context, library_tools, project
+from dream.tools import context as tool_context, library_tools
 from dream.tools.context import ToolContext, set_context
 from dream.tools.project import (
     PROJECT_TOOLS, manifest, project_title, register_assets, save_as_template,
@@ -26,7 +26,6 @@ def ws(tmp_path, monkeypatch):
     root = tmp_path / "ws"; root.mkdir()
     set_context(ToolContext(store=None, working=None, browser=None,  # type: ignore[arg-type]
                             session_id="t", workspace=root))
-    project._STATE["title"] = ""
     yield root, lib
     tool_context._CTX = None
     lib.close()

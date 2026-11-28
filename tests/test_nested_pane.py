@@ -13,7 +13,7 @@ from test_chat_artifact_panel import COFFEE, build  # noqa: F401
 BOXES = """ids => Object.fromEntries(ids.map(s => { const e = document.querySelector(s); if(!e) return [s, null];
   const r = e.getBoundingClientRect();
   return [s, {x: r.x, y: r.y, w: r.width, h: r.height, r: r.right, b: r.bottom, shown: getComputedStyle(e).display !== 'none' && r.width > 0}]; }))"""
-IDS = [".nd-orch", ".nd-top", ".nd-main", "#artpanel", "#dream-understand", ".split", "#nd-compose"]
+IDS = [".nd-orch", ".nd-top", ".nd-main", "#artpanel", "#dream-understand", ".split", "#input"]
 
 
 async def nested(page, width=1600, height=900):
@@ -64,14 +64,23 @@ async def test_what_dream_builds_opens_in_the_preview_pane_and_the_view_stays_ne
     scripted, page, prompts, errors = build
     await nested(page)
     before = await boxes(page)
-    await page.locator("#nd-compose").fill("a draft the owner is typing")
-    await page.locator("#nd-compose").focus()
-    await scripted.turn("build a landing page for a coffee shop", [("write_file", {"path": "coffee-shop/index.html", "content": COFFEE})])
-    await expect(page.locator("html")).to_have_attribute("data-nd-pane", "preview")       # it opened here, by itself
+    await page.locator("#input").fill("a draft the owner is typing")
+    await page.locator("#input").focus()
+    await scripted.turn("build a landing page for a coffee shop", [("write_file", {
+        "path": "coffee-shop/draft.html", "content": "<!doctype html><title>Draft</title><p>First draft</p>"})], end=False)
+    await expect(page.locator("#stream .artcard")).to_have_count(1)
+    # The shared input now honors Chat's recent-typing guard. An incoming preview cannot interrupt active typing.
+    await expect(page.locator("html")).to_have_attribute("data-nd-pane", "workers")
+    await expect(page.locator("#input")).to_be_focused()
+    await expect(page.locator("#input")).to_have_value("a draft the owner is typing")
+    await page.wait_for_function("Date.now() - lastTyped >= 3000")
+    await scripted.call("write_file", {"path": "coffee-shop/index.html", "content": COFFEE})
+    scripted.end()
+    await expect(page.locator("html")).to_have_attribute("data-nd-pane", "preview")       # after the typing grace period it opens by itself
     await expect(page.frame_locator("#artbody iframe").locator("#h")).to_have_text("Beans & Steam")
     await expect(page.locator("html")).to_have_attribute("data-dream-view", "nested")     # the view stays Nested
-    await expect(page.locator("#nd-compose")).to_be_focused()                             # nothing took the focus
-    await expect(page.locator("#nd-compose")).to_have_value("a draft the owner is typing")
+    await expect(page.locator("#input")).to_be_focused()                             # nothing took the focus
+    await expect(page.locator("#input")).to_have_value("a draft the owner is typing")
     await page.wait_for_timeout(400)                                                      # the panel's slide has ended
     box = await boxes(page)
     orch, top, panel = box[".nd-orch"], box[".nd-top"], box["#artpanel"]
@@ -115,7 +124,7 @@ async def test_the_map_is_a_pane_and_never_squeezes_the_view(build):
     dock, top = box["#dream-understand"], box[".nd-top"]
     assert box[".nd-orch"] == before[".nd-orch"], (before[".nd-orch"], box[".nd-orch"])   # the column is not squeezed
     assert abs(dock["x"] - top["x"]) <= 1 and abs(dock["w"] - top["w"]) <= 1 and abs(dock["y"] - top["b"]) <= 1, (dock, top)
-    assert await page.locator("#nd-compose").evaluate("e => { const r = e.getBoundingClientRect(), t = document.elementFromPoint(r.x + 20, r.y + 10); return t === e || e.contains(t); }")
+    assert await page.locator("#input").evaluate("e => { const r = e.getBoundingClientRect(), t = document.elementFromPoint(r.x + 20, r.y + 10); return t === e || e.contains(t); }")
     await page.locator("#nd-pane-workers").click()                                        # leaving the Map closes the dock
     await expect(page.locator("#dream-understand")).to_be_hidden()
     assert (await boxes(page))[".nd-main"] == before[".nd-main"]

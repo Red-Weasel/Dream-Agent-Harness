@@ -3,31 +3,31 @@
   'use strict';
   const root = document.documentElement;
   const controls = document.querySelector('#dream-deepsleep .ds-controls');
+  const page = document.getElementById('dream-deepsleep');
   const original = controls?.parentElement;
   const header = document.querySelector('body > header');
   if (!controls || !original || !header) return;
   const selectors = {
-    provider: 'select[aria-label="New terminal provider"]',
-    profile: 'select[aria-label="Terminal experience"]',
-    model: 'select[aria-label="New terminal model"]',
-    layout: '#ds-text-layout',
-    name: 'input[aria-label="New terminal name"]',
     add: 'button[aria-label="Add terminal"]',
+    node: 'button[aria-label="Add instruction node"]',
+    templates: 'button[aria-label="Create software factory template"]',
     tile: 'button[aria-label="Tile terminals"]',
     group: 'button[aria-label="Plan a group task"]',
     connections: 'button[aria-label="Message Board: show connections and delivery activity"]',
     preview: 'button[aria-label="Preview artifacts"]',
-    refresh: 'button[aria-label="Refresh workspace"]',
-    characters: '#ds-character-toggle',
+    refresh: 'button[aria-label="Sync workspace"]',
+    settings: 'button[aria-label="Workspace settings"]',
+    menu: 'button[aria-label="Workspace menu"]',
   };
   header.id = header.id || 'dream-shell-header';
   const host = document.createElement('div');
   host.id = 'dream-deepsleep-header';
-  host.setAttribute('aria-label', 'DeepSleep workspace controls');
+  host.setAttribute('aria-label', 'Factory workspace controls');
   header.append(host);
   const active = () => root.dataset.dreamView === 'deepsleep';
   const identity = () => ({session_id: window.DREAM_SESSION?.session_id || '', workspace: window.DREAM_SESSION?.workspace || ''});
   const bounded = (s, n) => typeof s === 'string' && s.length <= n;
+  const controlNode = selector => controls.querySelector(selector) || page.querySelector(selector);
   function arrange() {
     const native = root.classList.contains('dream-native');
     host.hidden = !active() || native;
@@ -54,7 +54,7 @@
     if (!bounded(id.session_id, 256) || !bounded(id.workspace, 4096)) return null;
     const result = {...id, view: root.dataset.dreamView || '', controls: {}};
     for (const [key, selector] of Object.entries(selectors)) {
-      const node = controls.querySelector(selector);
+      const node = controlNode(selector);
       if (!node) continue;
       const item = {label: (node.getAttribute('aria-label') || node.textContent).slice(0, 100), disabled: node.disabled === true};
       if (node.tagName === 'SELECT') {
@@ -81,7 +81,7 @@
         message.session_id !== id.session_id || message.workspace !== id.workspace ||
         !Object.hasOwn(selectors, message.control) ||
         Object.keys(message).some(key => !['session_id', 'workspace', 'control', 'value'].includes(key))) return false;
-    const node = controls.querySelector(selectors[message.control]);
+    const node = controlNode(selectors[message.control]);
     if (!node || node.disabled) return false;
     if (node.tagName === 'SELECT') {
       if (!bounded(message.value, 256) || ![...node.options].some(option => option.value === message.value && !option.disabled)) return false;

@@ -20,6 +20,7 @@ from dream.core.inference_coordination import EndpointCoordinator
 from dream.gui.bus import EventBus
 from dream.gui.server import StudioServer
 from dream.tui.app import App
+from app_standin import app_standin
 from test_local_subagents import _PostResp, _researcher, _sub_final, _sub_toolcall, _tool
 from test_nested_worker_queue import _hold
 from test_parallel_subagents import _round, _task, _tool_msgs
@@ -276,7 +277,7 @@ async def test_a_paused_worker_stops_at_its_round_boundary_and_resumes_in_order(
     client = _Engine([], {"inspect": [_sub_toolcall("web_search", {"query": "source"}), _sub_final("the source holds")]})
     first = client.gates[("inspect", 0)] = asyncio.Event()
     b = _researcher_backend(events, client)
-    app = SimpleNamespace(engine=SimpleNamespace(backend=b))
+    app = app_standin(engine=SimpleNamespace(backend=b))
     run = asyncio.ensure_future(b._run_subagent("researcher", "inspect"))
     run_id = await _until(lambda: client.run_ids.get("inspect"))
     paused = await App._runtime_control(app, {"action": "agent_pause", "run_id": run_id})
@@ -396,7 +397,7 @@ async def test_pause_all_holds_every_worker_at_its_boundary_and_the_leads_order_
     b = _lane_backend(3, events, client)
     turn = asyncio.ensure_future(_drain(b.ask("go")))
     await _until(lambda: len(client.run_ids) == 3)
-    paused = await App._runtime_control(SimpleNamespace(engine=SimpleNamespace(backend=b)), {"action": "agents_pause_all"})
+    paused = await App._runtime_control(app_standin(engine=SimpleNamespace(backend=b)), {"action": "agents_pause_all"})
     assert sorted(r["run_id"] for r in paused["runs"]) == sorted(client.run_ids.values())
     assert all(r["state"] == "pausing" and r["changed"] and r["agent"] == "worker" for r in paused["runs"])
     assert all(r["changed"] is False for r in b.worker_control("agents_pause_all")["runs"])

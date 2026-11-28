@@ -25,7 +25,7 @@ Subscription `handoff` stores project_id, provider and prompt. It is not generat
 `complete_handoff` needs the returned job_id and a real workspace output path.
 Inspect imported output before treating the handoff as complete.
 
-Use `image_metadata` for image dimensions/format and `see` for pixels when vision
+Use `image_metadata` for image dimensions/format and `view_image` for pixels when vision
 is available. For deterministic cropping/resizing, an installed image library
 through `run_bash` can create a new output from a preserved source. Check dimensions
 and inspect the result. Do not promise vision, OCR, transcription or generation

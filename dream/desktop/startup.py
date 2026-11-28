@@ -11,18 +11,13 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict
 import json
 import math
-import os
-import stat
 from pathlib import Path
 import subprocess
 import time
 
 
 def catalog():
-    from ..core.council_config import provider_choices
-    from ..core.moe import load_config
     from ..local import machx
-    from ..tui.picker import detect_providers
 
     from ..local.models import _base_roots, model_details
 
@@ -38,14 +33,8 @@ def catalog():
                          model=model, ready=True, kind='attach', vision=sees,
                          display_name=model, load_method='Connect to running model',
                          note='Uses the loaded model. Leaves it running on exit.'))
-    for row in detect_providers():
-        if row.key == 'moe':
-            continue  # Advisors are optional alongside the selected main engine.
-        rows.append(dict(id=row.key, label=row.label, provider=row.key, model=None,
-                         display_name=row.label, load_method='Use installed client',
-                         ready=row.ready, kind='provider', note=(
-                             'Installed client detected. Account access is checked on your first message.'
-                             if row.ready else 'Set up and sign in to this provider client, then refresh.')))
+    cloud, provider_choices = account_choices()
+    rows.extend(cloud)
     if machx.available():
         for item in machx.list_models_detailed():
             try:
@@ -56,14 +45,47 @@ def catalog():
                 continue
             row = _local_choice(item, details)
             (auxiliary if details['auxiliary_kind'] else rows).append(row)
-    saved = load_config()
-    return {'choices': rows, 'auxiliary': auxiliary, 'unavailable': unavailable, 'council_choices': provider_choices(),
+    from ..bots import settings as bot_settings
+    bots_clm = bot_settings.read()['preferences'].get('context_self_edit', False)
+    return {'choices': rows, 'auxiliary': auxiliary, 'unavailable': unavailable, 'provider_choices': provider_choices,
+            'bots_context_self_edit': bots_clm,
             'discovery': {'scope': 'Known model folders and mounted drives; bounded search, not the entire computer.',
                           'roots': list(dict.fromkeys(str(p) for p in _base_roots())),
                           'unavailable_count': len(unavailable),
                           'refresh': 'Refresh searches these locations again. Browse chooses a file or folder directly.',
-                          'privacy': 'Models stay on this computer. Browsing does not upload or copy files.'},
-            'saved_council': asdict(saved) if saved else None}
+                          'privacy': 'Models stay on this computer. Browsing does not upload or copy files.'}}
+
+
+def account_choices():
+    """Shared credential metadata only. Never logs in, probes a provider or loads a model."""
+    from ..core.signin.store import default_store
+    from ..core import api_keys
+    rows, metadata = [], []
+    store = default_store()
+    for provider, signin, label in [('anthropic', 'anthropic', 'Claude'), ('codex', 'codex', 'ChatGPT · Codex'),
+                                   ('grok', 'grok', 'Grok'), ('antigravity', 'gemini', 'Gemini'),
+                                   ('copilot', 'copilot', 'GitHub Copilot')]:
+        try:
+            ready = store.read(signin) is not None
+            note = ('Saved sign-in shared with Bots. Model access is checked on the first message.' if ready
+                    else 'Sign in through Accounts and API keys, then Refresh.')
+        except Exception:
+            ready, note = False, 'Unlock the system keyring, then open Accounts and API keys.'
+        model = None  # Provider catalogs are fetched on selection, not guessed at startup.
+        rows.append(dict(id=provider, label=label, display_name=label, provider=provider, model=model,
+                         ready=ready, kind='provider', shared_signin=True,
+                         load_method='Use shared account', note=note))
+        metadata.append(dict(key=provider, models=[], efforts=[],
+                             effort_note='Reasoning levels apply to the selected shared-account model.'))
+    for provider in ('openai', 'xai'):
+        state = api_keys.state(provider)
+        from ..core.providers import get_provider
+        definition = get_provider(provider)
+        rows.append(dict(id=provider, label=definition.label+' · API key', display_name=definition.label+' · API key',
+                         provider=provider, model=definition.default_model, ready=state['configured'], kind='provider',
+                         shared_signin=False, load_method='Use API key', note=state['detail']))
+        metadata.append(dict(key=provider, models=[], efforts=[], effort_note='Provider default reasoning.'))
+    return rows, metadata
 
 
 def _catalog_shard_count(item):
@@ -146,8 +168,9 @@ def validate_selection(selection, settings):
     if gpus is not None and (type(gpus) is not int or not 1 <= gpus <= maximum):
         raise ValueError('GPU count exceeds available hardware or engine limits.')
     controls = {c['name']: c for c in settings['controls']}
-    if selection['options'].get('context_overflow') == 'error':     # stop's name before DREAM-175: old saves load
-        selection = dict(selection, options=dict(selection['options'], context_overflow='stop'))
+    if selection['options'].get('context_overflow') in ('error', 'stop'):
+        # Legacy saved launches must recover and continue instead of stopping at pressure.
+        selection = dict(selection, options=dict(selection['options'], context_overflow='compact'))
     for name, value in selection['options'].items():
         if name not in controls or (controls[name]['choices'] and value not in controls[name]['choices']):
             raise ValueError(f'{name} is no longer supported. Refresh the model settings.')
@@ -286,6 +309,15 @@ LOADED_MARKER = 'loaded-engine.json'
 
 def _stop_loaded(status_path):
     """At the session's end: stop a model the sidebar loaded during it, if that engine is still the one serving."""
+    from .session_resources import engine_operation
+    try:
+        with engine_operation():
+            return _stop_loaded_unleased(status_path)
+    except ValueError:
+        print('Local model retained: another conversation is attached.', flush=True)
+
+
+def _stop_loaded_unleased(status_path):
     from ..local import machx
     marker = Path(status_path).parent / LOADED_MARKER
     try:
@@ -296,7 +328,7 @@ def _stop_loaded(status_path):
         running = int(machx._pid_file().read_text().strip())
     except (OSError, ValueError):
         running = None
-    if running == pid and machx._alive(pid) and not machx.stop():
+    if running == pid and machx._alive(pid) and machx.is_engine(pid) and not machx.stop():
         print(f'The model loaded during this session (pid {pid}) is still running: it was asked to stop and had not '
               'exited. Dream did not force-kill it.', flush=True)
     marker.unlink(missing_ok=True)
@@ -305,13 +337,20 @@ def _stop_loaded(status_path):
 def unload():
     """Stop the local engine Dream started, politely (machx.stop: SIGTERM and a wait, never SIGKILL), and say what
     happened. An engine Dream did not start is left alone."""
+    from .session_resources import engine_operation
+    # DREAM-700: the owner's own Unload model. Conversations on the model stay open and do not stop it.
+    with engine_operation(by_owner=True):
+        return _unload_unleased()
+
+
+def _unload_unleased():
     from ..local import machx
     model = machx.served_model_id()
     try:
         pid = int(machx._pid_file().read_text().strip())
     except (OSError, ValueError):
         pid = None
-    if pid is None or not machx._alive(pid):
+    if pid is None or not machx._alive(pid) or not machx.is_engine(pid):      # DREAM-751: a leftover number is not an engine
         if model:
             return dict(stopped=False, model=model, message=f'{model} was not started by Dream, so Dream leaves it '
                         'running. Use `ie stop` in a terminal to unload it.')
@@ -331,11 +370,15 @@ async def load(request, status_path):
         raise ValueError('Choose a local model to load.')
     owned, failure = {}, None
     with ExitStack() as lifetime:
+        from .session_resources import engine_operation
+        lifetime.enter_context(engine_operation(by_owner=True))      # DREAM-700: his own Load model, as his Unload
         lifetime.enter_context(local_load_lock())
         try:
-            proc, model, _, _ = await _load_local(choice, request, status_path, owned, keep_hot=True)
+            proc, model, options, _ = await _load_local(choice, request, status_path, owned, keep_hot=True)
             marker = Path(status_path).parent / LOADED_MARKER
-            marker.write_text(json.dumps(dict(pid=proc.pid, model=model)))
+            # DREAM-427: with the settings it loaded with, which Load model and start gives the conversation it then
+            # attaches, as a conversation that loads its own model is given them (run(), session_options).
+            marker.write_text(json.dumps(dict(pid=proc.pid, model=model, options=options)))
             marker.chmod(0o600)
         except BaseException as exc:
             failure = exc
@@ -447,7 +490,44 @@ async def _load_local(choice, request, status_path, owned, *, keep_hot=False):
     return proc, model, options, session_capabilities
 
 
+def context_management_choice(request, choice):
+    """Validate an explicit launch choice before connecting or loading anything."""
+    enabled = request.get('context_self_edit', False)
+    if type(enabled) is not bool:
+        raise ValueError('Context rewriting must be on or off for this conversation.')
+    options = request.get('context_management')
+    if options is None:
+        options = {'mode': 'self' if enabled else 'off', 'schedule': 'auto'}
+    if not isinstance(options, dict) or set(options) - {
+        'mode', 'schedule', 'rewrite_at', 'rewrite_tokens', 'target', 'companion_model'
+    }:
+        raise ValueError('Invalid context rewrite settings.')
+    result = {'mode': 'off', 'schedule': 'auto', 'rewrite_at': 50,
+              'rewrite_tokens': 64000, 'target': 25, 'companion_model': '', **options}
+    if result['mode'] not in ('off', 'self', 'companion'):
+        raise ValueError('Choose Off, Main model or Companion for context rewriting.')
+    if result['schedule'] not in ('auto', 'manual', 'turn', 'step', 'threshold'):
+        raise ValueError('Choose Auto, Manual, Every turn, Every model step or a token threshold.')
+    if 'context_self_edit' in request and enabled != (result['mode'] != 'off'):
+        raise ValueError('The context rewrite switch and settings disagree. Reopen the agent chooser.')
+    from ..core import settings
+    settings._validate_behaviour({'behaviour': {
+        'context_manager': result['mode'] if result['mode'] != 'off' else 'self',
+        'context_schedule': result['schedule'], 'context_rewrite_at': result['rewrite_at'],
+        'context_rewrite_tokens': result['rewrite_tokens'], 'context_target': result['target'],
+        'context_companion_model': result['companion_model'],
+    }})
+    supported = (choice.get('provider') == 'machx' and choice.get('kind') in ('local', 'attach')
+                 or choice.get('kind') == 'provider' and (choice.get('shared_signin') is True
+                     or choice.get('provider') in ('openai', 'xai')))
+    if result['mode'] != 'off' and not supported:
+        raise ValueError('Context rewriting requires a local or shared-sign-in agent. '
+                         'Native SDK/CLI context is not exposed to Dream.')
+    return result
+
+
 async def run(request, status_path):
+    import os
     from .. import config
     from ..local import machx
     from ..local.settings import session_options, _validated_session_capabilities
@@ -456,20 +536,42 @@ async def run(request, status_path):
     if not workspace.is_dir():
         raise ValueError('Choose an existing workspace folder.')
     choice = request['choice']
+    if os.environ.get('DREAM_WORKSPACE_HOST') == '1' and choice.get('kind') == 'local':
+        raise ValueError('Load the local model explicitly, then attach this conversation to it.')
     provider, model = choice['provider'], choice.get('model')
-    if provider not in ('anthropic', 'codex', 'grok', 'gemini', 'antigravity', 'machx'):
+    if provider not in ('anthropic', 'codex', 'grok', 'antigravity', 'copilot', 'machx', 'openai', 'xai'):
         raise ValueError('Choose a supported provider.')
-    council = None
     if request.get('council') is not None:
-        from ..core.council_config import parse_config
-        council = parse_config(request['council'])
-        if council.orchestrator != provider:
-            raise ValueError('Council orchestrator must match the selected main agent.')
+        raise ValueError('Use Dream Agents in Chat to assign roles.')
+    shared_signin = choice.get('shared_signin', False)
+    if type(shared_signin) is not bool:
+        raise ValueError('Invalid account transport.')
+    if shared_signin and provider not in ('anthropic', 'codex', 'grok', 'antigravity', 'copilot'):
+        raise ValueError('This provider does not use shared sign-in.')
     if model is not None:
         from ..core.council_config import validate_model
         model = validate_model(model, allow_empty=True) or None
     if choice['kind'] not in ('provider', 'attach', 'local'):
         raise ValueError('Invalid launch choice.')
+    # DREAM-427: the settings the window's own load used, which Load model and start passes (in the attach choice) to
+    # the conversation it attaches to that model. Checked here, like any launch's, before anything starts.
+    local_options = choice.get('local_options')
+    if local_options is not None:
+        if choice['kind'] != 'attach' or provider != 'machx':
+            raise ValueError('Local model settings apply only when attaching to the running local model.')
+        from ..local.settings import validate_options
+        local_options = validate_options(local_options)
+    management = (context_management_choice(request, choice)
+                  if 'context_self_edit' in request or 'context_management' in request else None)
+    if 'bots_context_self_edit' in request and type(request['bots_context_self_edit']) is not bool:
+        raise ValueError('Bots CLM must be on or off, independently of Chat CLM.')
+    if request.get('limits') is not None:
+        if choice['kind'] != 'provider':
+            raise ValueError('Conversation limit overrides require a cloud agent.')
+        from .launch_limits import preview
+        checked_limits = preview(choice, workspace, request['limits'])
+        if request.get('limits_preview') != checked_limits:
+            raise ValueError('Model limits changed. Refresh the agent settings before starting.')
     # DREAM-259: accepted workspace selection initializes instructions before any
     # model connection/load. Failures remain warnings and do not reject a read-only project.
     from ..core.project_bootstrap import initialize
@@ -500,9 +602,15 @@ async def run(request, status_path):
                 except (ValueError, OSError, subprocess.SubprocessError) as exc:
                     session_capabilities = None
                     publish(status_path, 'starting', f'Connected; the model\'s capabilities were not read: {exc}')
+            if local_options is not None:
+                options = local_options
         elif choice['kind'] == 'local':
             load_lifetime.enter_context(local_load_lock())
-            proc, model, options, session_capabilities = await _load_local(choice, request, status_path, owned)
+            # Desktop-loaded engines must survive their first conversation so a
+            # second attached conversation is not killed with the original PTY.
+            from .session_resources import engine_operation
+            with engine_operation():
+                proc, model, options, session_capabilities = await _load_local(choice, request, status_path, owned, keep_hot=True)
             # The engine inherited the launch lease (machx._launch passes it), so it stays held while the engine
             # runs; this process's own copy goes now, so the sidebar's Load model can start another engine in this
             # session once this one is unloaded (2026-10-10).
@@ -511,10 +619,25 @@ async def run(request, status_path):
             raise ValueError('Invalid launch choice.')
         publish(status_path, 'starting', 'Opening your conversation…')
         from ..tui.app import App
-        with session_options(options, model, capabilities=session_capabilities) if options is not None else nullcontext():
+        from .launch_limits import applied
+        with (applied(request.get('limits', {})),
+              session_options(options, model, capabilities=session_capabilities) if options is not None else nullcontext()):
             app = App(provider=provider, model=model, workspace=workspace,
                       consolidate_on_exit=config.CONSOLIDATE_ON_EXIT, gui=True,
-                      **({'moe': council} if council is not None else {}))
+                      shared_signin=shared_signin)
+            if 'context_self_edit' in request:
+                app.initial_context_self_edit = request['context_self_edit']
+            if management is not None:
+                app.initial_context_management = management
+                app.initial_context_self_edit = management['mode'] != 'off'
+            if request.get('effort') is not None:
+                from ..core.council_config import validate_effort
+                validate_effort(provider, request['effort'], model)
+                app.initial_effort = request['effort']
+            if 'bots_context_self_edit' in request:
+                from ..bots import settings as bot_settings
+                await asyncio.to_thread(bot_settings.save, {'preferences': {
+                    'context_self_edit': request['bots_context_self_edit']}})
             await app.run()
         publish(status_path, 'ended', 'Session saved. Choose an engine to start another conversation.')
     except BaseException as exc:
@@ -524,23 +647,39 @@ async def run(request, status_path):
         try:
             proc = proc or owned.get('proc')
             if proc is not None:
-                await _stop_child(proc, status_path, failure)
-            await asyncio.to_thread(_stop_loaded, status_path)
+                from .session_resources import engine_operation
+                try:
+                    with engine_operation():
+                        await _stop_child(proc, status_path, failure)
+                except ValueError:
+                    publish(status_path, 'ended', 'Conversation saved; local model retained for another attached conversation.')
+            if os.environ.get('DREAM_WORKSPACE_HOST') != '1':
+                await asyncio.to_thread(_stop_loaded, status_path)
         finally:
             load_lifetime.close()
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=('catalog', 'settings', 'inspect', 'run', 'load', 'unload'))
+    parser.add_argument('action', choices=('catalog', 'models', 'settings', 'inspect', 'limits', 'run', 'load', 'unload'))
     parser.add_argument('path', nargs='?')
     parser.add_argument('status', nargs='?')
     args = parser.parse_args()
     try:
-        if args.action == 'catalog':
+        if args.action == 'models':
+            from ..core.model_picker import discover
+            request = json.loads(args.path)
+            if not isinstance(request, dict) or set(request) != {'provider', 'transport'}:
+                raise ValueError('Choose a provider and transport.')
+            print(json.dumps(asyncio.run(discover(request['provider'], request['transport'], force=True))))
+        elif args.action == 'catalog':
             print(json.dumps(catalog()))
         elif args.action == 'settings':
             print(json.dumps(model_settings(args.path)))
+        elif args.action == 'limits':
+            from .launch_limits import preview
+            payload = json.loads(args.path)
+            print(json.dumps(preview(payload['choice'], payload['workspace'], payload.get('limits'))))
         elif args.action == 'inspect':
             print(json.dumps(inspect_choice(args.path)))
         elif args.action == 'unload':
@@ -570,9 +709,26 @@ def main():
         raise SystemExit(1)
 
 
+def _crash_record():
+    """DREAM-455. A conversation process died of SIGSEGV well into a turn and left
+    nothing but a kernel line: only a session the window starts itself was given a file (DREAM-086), and the
+    background service starts every saved conversation. A `run` now names its own, removed again on a clean
+    exit."""
+    import os
+    import sys
+    if sys.argv[1:2] != ['run']:
+        return None
+    try:
+        from .. import config
+        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        return str(config.LOG_DIR / f"session-crash-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log")
+    except Exception:   # evidence only: never the reason a conversation does not start
+        return None
+
+
 if __name__ == '__main__':
     from .crash_log import enable
-    stop_crash_log = enable()   # DREAM-086: only the window's session launch sets the file
+    stop_crash_log = enable(_crash_record())   # DREAM-086: the window's session launch names the file; else our own
     try:
         main()
     finally:

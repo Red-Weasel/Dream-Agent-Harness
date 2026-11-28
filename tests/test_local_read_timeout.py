@@ -24,8 +24,11 @@ async def test_connect_timeout_policy(local,explicit,expected,monkeypatch):
         await backend.connect()
         assert backend._client.timeout.read==expected
         assert backend._client.timeout.connect==15
-        assert backend._client.timeout.write==(300 if explicit is None else explicit)
-        assert backend._client.timeout.pool==(300 if explicit is None else explicit)
+        if local:
+            assert backend._client.timeout.write==(300 if explicit is None else explicit)
+            assert backend._client.timeout.pool==(300 if explicit is None else explicit)
+        else:   # a hosted provider (frontier_runtime.generation_timeout): only reading is limited; the pool wait is 15 s
+            assert backend._client.timeout.write is None and backend._client.timeout.pool==15
     finally:
         await backend.disconnect()
 

@@ -46,11 +46,13 @@ async def test_truncated_answer_is_failed_without_discarding_partial_text():
     assert result["is_error"] is True
     assert result["subtype"] == "length"
     assert next(event.data for event in events if event.kind == "assistant_done") == "Useful but unfinished"
-    assert b.messages[-1]["content"] == "Useful but unfinished"
+    # DREAM-775: kept, with Dream's note that it was cut off (a long one keeps its start)
+    assert b.messages[-1]["content"].startswith("Useful but unfinished\n\n[Dream: this reply ran to the output limit")
     # DREAM-117 (fix #85): a cut with no completed tool call is continued twice, then the turn ends as
     # incomplete; the partial text stays on every attempt and nothing that ran is repeated (nothing ran).
     assert len(b._client.payloads) == 3
-    assert [m["content"] for m in b.messages if m.get("role") == "assistant"] == ["Useful but unfinished"] * 3
+    kept = [m["content"] for m in b.messages if m.get("role") == "assistant"]
+    assert len(kept) == 3 and all(k.startswith("Useful but unfinished") for k in kept)
 
 
 @pytest.mark.asyncio

@@ -28,7 +28,6 @@ from ..core.run_state import atomic_write
 # The owner's name for each critic -> its Council provider key. The default is roles.critic.provider when set
 # (dream settings, DREAM-145), else the first available, in this order.
 PROVIDERS = {"claude": "anthropic", "codex": "codex", "gemini": "gemini", "grok": "grok"}
-TIMEOUT = 180.0
 IMAGES = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_REFERENCES = 6
 USAGE = "/critique [claude|codex|gemini|grok] [note]"
@@ -171,7 +170,7 @@ async def command(app, argument: str):
     previous = _previous(session)
     key = PROVIDERS[cli]
     cfg = getattr(app.engine, "_moe", None)
-    seconds = max(TIMEOUT, cfg.timeout_seconds if cfg else 0.0)
+    seconds = cfg.timeout_seconds if cfg else None
     # Read-only whatever the session's mode (as the prompt optimizer): a critic looks, it never edits.
     options = {"cwd": str(app.workspace), "mode": "plan", "timeout": seconds}
     if cfg and key in cfg.advisor_models:
@@ -189,7 +188,8 @@ async def command(app, argument: str):
         return _say(app, "system", "Critique interrupted. Nothing was sent to the model.")
     answer = (answer or "").strip()
     if not answer or _FAILED.search(answer):
-        return _say(app, "error", f"Critique failed ({cli}, {seconds:.0f} s limit): {answer or 'no answer'}. "
+        limit = f", {seconds:.0f} s limit" if seconds is not None else ""
+        return _say(app, "error", f"Critique failed ({cli}{limit}): {answer or 'no answer'}. "
                                   "Nothing was sent to the model; the session goes on.")
     critique = _opened(answer)
     if not critique:

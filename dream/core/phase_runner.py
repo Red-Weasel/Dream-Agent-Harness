@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
-from typing import Callable
+from typing import Awaitable, Callable
 from uuid import uuid4
 
 from ..telemetry.runtime import RunLimit
@@ -61,7 +61,7 @@ class PhaseSpec:
     contract: str
     check_name: str
     check_version: str
-    check: Callable[[],bool] = field(repr=False,compare=False)
+    check: Callable[[],bool | Awaitable[bool]] = field(repr=False,compare=False)
 
     def __post_init__(self):
         if not isinstance(self.id,str) or re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,63}',self.id) is None:
@@ -71,8 +71,8 @@ class PhaseSpec:
         _text(self.check_name,'host check name',128)
         if not isinstance(self.check_version,str) or re.fullmatch('[0-9a-f]{64}',self.check_version) is None:
             raise ValueError('A pinned host check version digest is required')
-        if not callable(self.check) or asyncio.iscoroutinefunction(self.check):
-            raise ValueError('A trusted synchronous boolean acceptance check is required')
+        if not callable(self.check):
+            raise ValueError('A trusted boolean acceptance check is required')
 
     def manifest(self):
         return {k:getattr(self,k) for k in ('id','goal','contract','check_name','check_version')}
@@ -287,7 +287,10 @@ class _PhaseLoop(AutonomousLoop):
                'action_revision':state['action_revision'],'action_chain':state['evidence_chain']}
         c.journal.record('phase_check_started',incremental=True,phase_check=token)
         try:
-            passed=c.execute_check(self.spec.check_name,self.spec.check,authority=self.host_key)
+            if asyncio.iscoroutinefunction(self.spec.check):
+                passed=await c.execute_check_async(self.spec.check_name,self.spec.check,authority=self.host_key)
+            else:
+                passed=c.execute_check(self.spec.check_name,self.spec.check,authority=self.host_key)
         except Exception:
             # Unknown callable effects/unfinished intent survive; only an
             # explicit check-ID report can authorize another execution.
@@ -335,6 +338,8 @@ class PhaseRunner:
         self.workspace=Path(engine.workspace).resolve()
         if assistance is not None and type(assistance) is not PhaseAssistance:
             raise ValueError('Expected explicit host PhaseAssistance or None')
+        if assistance is not None and any(asyncio.iscoroutinefunction(p.check) for p in phases):
+            raise ValueError('Assisted schedules require synchronous acceptance checks')
         self.assistance=assistance
         self.recovery_policy=recovery_policy
         self.limits=limits or PhaseLimits()

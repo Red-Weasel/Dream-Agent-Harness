@@ -28,8 +28,14 @@ class _StubEngine:
 
     def __init__(self, answer: str = "") -> None:
         self.store = None
+        self.session_id = 'fixture-session'
+        self.model = 'fixture-model'
+        self.effort = None
         self.answer = answer
         self.prompts: list[str] = []
+
+    def vision_status(self):
+        return {'enabled': False}
 
     async def ask(self, prompt):
         self.prompts.append(prompt)

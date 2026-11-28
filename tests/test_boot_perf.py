@@ -211,6 +211,11 @@ async def test_fetch_reports_unavailable_camoufox_as_an_error(monkeypatch):
     def boom():
         raise RuntimeError("Camoufox is not importable: No module named 'camoufox'")
 
+    async def public(host):
+        return ["93.184.216.34"]
+
+    # Destination validation runs before the mocked import failure.
+    monkeypatch.setattr(sandbox_net, "_resolve", public)
     monkeypatch.setattr(browser_mod, "_load_camoufox", boom)
     res = await browser_mod.Browser().fetch("https://example.com")
     assert "error" in res

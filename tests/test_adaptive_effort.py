@@ -60,3 +60,82 @@ async def test_the_knob_turns_it_off(monkeypatch):
     b._client = _FakeClient([_tool_round("read_file"), _text_round()])
     [ev async for ev in b.ask("polish it")]
     assert _efforts(b) == ["high", "high"]
+
+
+def _with_usage(lines, prompt, cached):
+    """The same round, with the engine's usage for it: how much of the prompt it had cached."""
+    from test_schema_deferral import _sse
+    usage = _sse({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": 5,
+                                            "prompt_tokens_details": {"cached_tokens": cached}}})
+    return lines[:-1] + [usage, lines[-1]]
+
+
+async def test_a_flip_that_costs_the_prompt_cache_turns_adaptation_off_for_the_conversation(monkeypatch):
+    # DREAM-517: high -> medium arrives with almost nothing cached (the engine re-read 60K tokens), so the
+    # next orientation round stays at the base effort instead of flipping again.
+    b = _b(monkeypatch)
+    b.n_ctx = 262144
+    b._client = _FakeClient([_with_usage(_tool_round("read_file"), 60000, 59000),
+                             _with_usage(_tool_round("read_file", '{"path": "b"}'), 60500, 5030),
+                             _with_usage(_tool_round("read_file", '{"path": "c"}'), 61000, 60400),
+                             _text_round()])
+    events = [ev async for ev in b.ask("polish it")]
+    assert _efforts(b) == ["high", "medium", "high", "high"]
+    assert sum(e.kind == "system" and "keeping one effort level" in e.data for e in events) == 1
+
+
+async def test_a_flip_that_keeps_the_cache_leaves_adaptation_on(monkeypatch):
+    b = _b(monkeypatch)
+    b.n_ctx = 262144
+    b._client = _FakeClient([_with_usage(_tool_round("read_file"), 60000, 59000),
+                             _with_usage(_tool_round("read_file", '{"path": "b"}'), 60500, 59900),
+                             _text_round()])
+    [ev async for ev in b.ask("polish it")]
+    assert _efforts(b) == ["high", "medium", "medium"]
+
+
+def _with_plain_usage(lines, prompt, timings=None):
+    """A round whose usage carries no cache figure, and optionally the engine's timings."""
+    from test_schema_deferral import _sse
+    chunk = {"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": 5}}
+    if timings is not None:
+        chunk["timings"] = timings
+    return lines[:-1] + [_sse(chunk), lines[-1]]
+
+
+async def test_no_reported_cache_figure_is_not_a_cache_miss(monkeypatch):
+    # DREAM-531 (independent review): an engine that reports no cached-token count said nothing about its cache.
+    b = _b(monkeypatch)
+    b.n_ctx = 262144
+    b._client = _FakeClient([_with_plain_usage(_tool_round("read_file"), 60000),
+                             _with_plain_usage(_tool_round("read_file", '{"path": "b"}'), 60500),
+                             _text_round()])
+    events = [ev async for ev in b.ask("polish it")]
+    assert _efforts(b) == ["high", "medium", "medium"]
+    assert not any(e.kind == "system" and "keeping one effort level" in e.data for e in events)
+
+
+async def test_a_cache_figure_in_the_engines_timings_is_measured_too(monkeypatch):
+    b = _b(monkeypatch)
+    b.n_ctx = 262144
+    b._client = _FakeClient([_with_plain_usage(_tool_round("read_file"), 60000, {"cached_tokens": 59000}),
+                             _with_plain_usage(_tool_round("read_file", '{"path": "b"}'), 60500, {"cached_tokens": 4000}),
+                             _with_plain_usage(_tool_round("read_file", '{"path": "c"}'), 61000, {"cached_tokens": 60400}),
+                             _text_round()])
+    [ev async for ev in b.ask("polish it")]
+    assert _efforts(b) == ["high", "medium", "high", "high"]
+
+
+async def test_a_cache_figure_that_is_not_a_count_is_ignored(monkeypatch):
+    # DREAM-552 (second review): NaN crashed int() after the reply had arrived; a negative sentinel read as a miss.
+    b = _b(monkeypatch)
+    b.n_ctx = 262144
+    b._client = _FakeClient([_with_plain_usage(_tool_round("read_file"), 60000, {"cached_tokens": 59000}),
+                             _with_plain_usage(_tool_round("read_file", '{"path": "b"}'), 60500, {"cached_tokens": -1}),
+                             _with_plain_usage(_tool_round("read_file", '{"path": "c"}'), 61000,
+                                               {"cached_tokens": float("nan")}),
+                             _text_round()])
+    events = [ev async for ev in b.ask("polish it")]
+    assert events[-1].data["subtype"] == "success"
+    assert not any(e.kind == "system" and "keeping one effort level" in e.data for e in events)
+

@@ -182,7 +182,8 @@ def _make_models(keyword_only: bool, no_rerank: bool):
     if not keyword_only and config.SEMANTIC_MEMORY:
         from .memory.embeddings import Embedder
 
-        embedder = Embedder(config.EMBED_MODEL)
+        embedder = Embedder(config.EMBED_MODEL, revision=config.EMBED_REVISION,
+                            cache_dir=config.EMBED_CACHE)
         if not no_rerank and config.RERANK:
             from .memory.embeddings import Reranker
 
@@ -197,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--golden", default=str(EVAL_DIR / "golden.jsonl"))
     ap.add_argument("--k", type=int, default=8, help="result depth per query (default 8)")
     ap.add_argument("--keyword-only", action="store_true", help="ablation: FTS only")
-    ap.add_argument("--active", action="store_true", help="bounded active keyword evidence only")
+    ap.add_argument("--active", action="store_true", help="bounded lifecycle-filtered active recall")
     ap.add_argument("--no-rerank", action="store_true", help="ablation: skip cross-encoder")
     ap.add_argument(
         "--floor", type=float, default=0.0,
@@ -206,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     golden = load_jsonl(Path(args.golden))
-    embedder, reranker = _make_models(args.keyword_only or args.active, args.no_rerank)
+    embedder, reranker = _make_models(args.keyword_only, args.no_rerank)
 
     if args.db:
         store = MemoryStore(args.db, embedder=embedder, reranker=reranker, readonly=True)

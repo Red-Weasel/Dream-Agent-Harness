@@ -9,19 +9,14 @@ from playwright.async_api import expect
 from test_deepsleep_ui import board_page, STATIC, BoardAPI
 from test_deepsleep_activity_ui import setup, recorded
 from test_frontier_switches_ui import frontiers
+from deepsleep_display import close_message_label, display, message_label, set_display, sync_workspace  # noqa: F401
 
 
 async def test_header_collapse_retains_terminal_geometry_draft_and_flags_output(board_page):
     page,api,errors=board_page
     card,state=await setup(page,api)
-    await card.get_by_role('button',name='Terminal tools for Claude').click()
-    await card.get_by_role('button',name='Place character for Claude').click()
-    await page.locator('#ds-character-toggle').click()
-    await card.get_by_role('button',name='Terminal tools for Claude').click()
-    await page.get_by_label('Text layout',exact=True).select_option('conversation')
+    await set_display(page, 'conversation')                              # (the floating character this test also placed is retired)
     await expect(card.locator('.ds-event')).to_have_count(6)
-    await page.locator('#ds-character-toggle').click()
-    await page.wait_for_function('document.querySelector(".ds-avatar-slot img").naturalWidth>0')
     await card.get_by_role('button',name='Toggle terminal input and approvals').click()
     await expect(card.locator('.xterm')).to_be_hidden()
     before=await card.bounding_box()
@@ -32,7 +27,6 @@ async def test_header_collapse_retains_terminal_geometry_draft_and_flags_output(
     await expect(card.locator('.xterm')).to_be_hidden()
     assert (await card.bounding_box())['height']==44
     assert (await card.bounding_box())['width']<=420
-    await expect(page.locator('.ds-avatar-slot').first).to_be_visible()
     assert api.state['nodes'][0]['layout']==stored and len(api.calls)==calls
     count=len(state['requests'])
     await page.wait_for_timeout(1100)
@@ -52,8 +46,8 @@ async def test_header_collapse_retains_terminal_geometry_draft_and_flags_output(
     await page.get_by_role('button',name='Close session details').press('Escape')
     # Collapsed movement saves expanded dimensions, not the visual header size.
     await card.get_by_role('button',name='Move Claude; use arrow keys').press('ArrowRight')
-    await expect(page.get_by_role('button',name='Refresh workspace')).to_be_enabled()
-    await page.get_by_role('button',name='Refresh workspace').click()
+    await expect(page.get_by_role('button',name='Sync workspace',include_hidden=True)).to_be_enabled()
+    await sync_workspace(page)
     await expect(card).to_have_class(re.compile('ds-collapsed'))
     assert api.state['nodes'][0]['layout']['width']==stored['width']
     assert api.state['nodes'][0]['layout']['height']==stored['height']
@@ -96,8 +90,6 @@ async def test_six_full_shell_panes_keep_grid_instances_and_readability(frontier
     await page.locator('#dream-nav-deepsleep').click()
     await expect(page.locator('.xterm')).to_have_count(6)
     await page.evaluate('window.originalTerminals=[...fixtureTerminals]')
-    await page.locator('#ds-character-toggle').click()
-    await page.wait_for_function('Array.from(document.querySelectorAll(".ds-avatar-slot img")).every(i=>i.naturalWidth>0)')
     tile=page.get_by_role('button',name='Tile terminals',exact=True)
     await tile.click();await expect(tile).to_be_enabled()
     for i,title in enumerate(titles,1):
@@ -109,13 +101,14 @@ async def test_six_full_shell_panes_keep_grid_instances_and_readability(frontier
             '  • Manual linked handoff available\r\n\r\n'
             '\x1b[38;2;228;197;138mpermissions ask · effort high\r\nDream · context fixture\x1b[0m\r\n\r\nyou> '}))
     measures={}
-    for mode in ['terminal','conversation']:
-        await page.get_by_label('Text layout',exact=True).select_option(mode)
+    # A provider's own terminal program has no Display choice (it is always the terminal), so only Dream's own
+    # terminals are also measured showing Messages.
+    for mode in (['terminal','conversation'] if profile=='dream' else ['terminal']):
+        if profile=='dream':await set_display(page, mode)
         if mode=='conversation':
-            if profile=='dream':await expect(page.locator('.ds-event')).to_have_count(36)
-            else:await expect(page.locator('.ds-event-status').last).to_contain_text('Native activity')
+            await expect(page.locator('.ds-event')).to_have_count(36)
         await page.wait_for_timeout(100)
-        boxes=await page.locator('.ds-node').evaluate_all('''nodes=>{const v=document.querySelector('.ds-viewport').getBoundingClientRect();return nodes.map((n,i)=>{const b=n.getBoundingClientRect(),t=n.querySelector('.ds-terminal').getBoundingClientRect(),events=n.querySelector('.ds-event-list').getBoundingClientRect();return {x:b.x,y:b.y,w:b.width,h:b.height,inside:b.left>=v.left&&b.right<=v.right+1&&b.top>=v.top&&b.bottom<=v.bottom+1,cols:fixtureTerminals[i].cols,rows:fixtureTerminals[i].rows,font:fixtureTerminals[i].options.fontSize,terminalHeight:t.height,eventHeight:events.height};});}''')
+        boxes=await page.locator('.ds-node').evaluate_all('''nodes=>{const v=document.querySelector('.ds-viewport').getBoundingClientRect();return nodes.map((n,i)=>{const b=n.getBoundingClientRect(),t=n.querySelector('.ds-terminal').getBoundingClientRect(),events=n.querySelector('.ds-event-list')?.getBoundingClientRect()||{height:0};return {x:b.x,y:b.y,w:b.width,h:b.height,inside:b.left>=v.left&&b.right<=v.right+1&&b.top>=v.top&&b.bottom<=v.bottom+1,cols:fixtureTerminals[i].cols,rows:fixtureTerminals[i].rows,font:fixtureTerminals[i].options.fontSize,terminalHeight:t.height,eventHeight:events.height};});}''')
         assert all(b['inside'] for b in boxes),boxes
         assert len({b['x'] for b in boxes})==3 and len({b['y'] for b in boxes})==2
         assert all(b['cols']>=50 and b['font']>=(12 if profile=='native' else 13) for b in boxes),boxes
@@ -147,12 +140,10 @@ async def test_six_full_shell_panes_keep_grid_instances_and_readability(frontier
     Path(f'/tmp/dream275-six-{profile}-{size[0]}-geometry.json').write_text(json.dumps(measures,indent=2))
     if profile=='dream':
         await page.emulate_media(reduced_motion='no-preference')
-        avatar=page.locator('.ds-avatar-slot').first
-        await avatar.press('Shift+ArrowLeft');await avatar.press('Shift+ArrowUp')
         api.state['links']=[{'id':'visual-link','source':'node-1','target':'node-2','auto_forward':False}]
-        await page.get_by_role('button',name='Refresh workspace').click()
+        await sync_workspace(page)
         api.state['receipts']=[{'id':'visual-receipt','source':'node-1','target':'node-2','state':'queued'}]
-        await page.get_by_role('button',name='Refresh workspace').click()
+        await sync_workspace(page)
         await expect(page.locator('.ds-flow-pulse')).to_have_count(1)
         # The send is a script-drawn electric bolt along the cord (the owner, 2026-10-11), no longer a CSS dash animation.
         await page.wait_for_function("document.querySelector('.ds-flow-core')?.getAttribute('d')?.split('L').length>5")
@@ -230,7 +221,7 @@ async def test_activity_scrollback_survives_collapse_with_drawer_polling(board_p
     page,api,errors=board_page
     card,state=await setup(page,api)
     state['snapshot']['events']=[{'id':str(i),'kind':'tool_use','data':{'name':f'tool_{i}','input':{'path':f'file-{i}'}}} for i in range(60)]
-    await page.get_by_label('Text layout',exact=True).select_option('activity')
+    await set_display(page, 'activity')
     await expect(card.locator('.ds-event')).to_have_count(60)
     listing=card.locator('.ds-event-list')
     await listing.evaluate('(e)=>e.scrollTop=e.scrollHeight')

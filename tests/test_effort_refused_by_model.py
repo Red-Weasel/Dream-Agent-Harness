@@ -141,3 +141,58 @@ async def test_routed_worker_refusals_preserve_lead_effort_and_are_remembered(mo
         ('worker-a', None), ('worker-b', None), ('lead', 'high'),
     ]
     assert backend._effort == 'high'
+
+
+# --- DREAM-520: the plain (non-streamed) request is cured too, and in other servers' wordings -------------
+
+def _plain_backend(model='helper'):
+    backend = OpenAICompatBackend(provider=providers.PROVIDERS['machx'], model=model, system_prompt='S', tools=[],
+                                  permission_cb=None)
+    backend.set_effort('high')
+    return backend
+
+
+@pytest.mark.parametrize('said', [
+    REFUSAL,
+    "Unsupported parameter: 'reasoning_effort' is not supported with this model.",
+    "Unrecognized request argument supplied: reasoning_effort",
+    "Model does not support parameter reasoningEffort.",
+])
+async def test_a_fresh_backends_first_plain_request_is_answered_without_the_effort(monkeypatch, said):
+    from dream.core.backends import openai_compat
+    monkeypatch.setattr(openai_compat, '_retry_delay', lambda *_: 0)
+    backend, requests = _plain_backend(), []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if 'reasoning_effort' in payload:
+            return httpx.Response(400, json={'error': {'message': said}})
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'Answered.'}}]})
+
+    async with httpx.AsyncClient(base_url='http://mock.invalid/v1', transport=httpx.MockTransport(respond)) as client:
+        backend._client = client
+        for _ in range(2):
+            response = await backend._post_retry({'model': 'helper', 'messages': [], 'stream': False,
+                                                  **backend._effort_params()})
+            assert response.json()['choices'][0]['message']['content'] == 'Answered.'
+    assert [r.get('reasoning_effort') for r in requests] == ['high', None, None]      # refused once, never again
+    assert backend._effort is None
+
+
+async def test_a_refused_effort_VALUE_is_left_for_the_owner_to_change(monkeypatch):
+    from dream.core.backends import openai_compat
+    monkeypatch.setattr(openai_compat, '_retry_delay', lambda *_: 0)
+    backend, requests = _plain_backend(), []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(400, json={'error': {'message': "Unsupported value: 'reasoning_effort' does not support "
+                                                              "'high' with this model. Supported values are: 'low'."}})
+
+    async with httpx.AsyncClient(base_url='http://mock.invalid/v1', transport=httpx.MockTransport(respond)) as client:
+        backend._client = client
+        with pytest.raises(openai_compat._RequestFailed):
+            await backend._post_retry({'model': 'helper', 'messages': [], 'stream': False, **backend._effort_params()})
+    assert len(requests) == 1 and backend._effort == 'high' and not backend._effort_refused_models
+

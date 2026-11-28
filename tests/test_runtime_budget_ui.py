@@ -1,6 +1,6 @@
 """Budget displays use server snapshots and distinguish approval waiting."""
 from playwright.async_api import expect
-from test_studio_controls import controls, open_controls, no_overflow
+from test_studio_controls import READ_ONLY_STARTUP_CALLS, controls, open_controls, no_overflow
 
 
 async def test_budget_panel_reports_active_approval_and_wall_time(controls):
@@ -22,7 +22,7 @@ async def test_budget_panel_reports_active_approval_and_wall_time(controls):
     await expect(panel).not_to_contain_text('Waiting for approval')
     await page.set_viewport_size({'width':480,'height':800})
     await no_overflow(page)
-    assert all(call == {'action':'permission_mode_status'} for call in api.calls)
+    assert all(call in READ_ONLY_STARTUP_CALLS for call in api.calls)
     # The companion reads its mode on startup; budget inspection never mutates it.
     assert not errors
 

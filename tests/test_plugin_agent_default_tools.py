@@ -62,3 +62,9 @@ def test_the_backend_resolves_the_working_set_without_delegation_tools():
     assert b._subagent_tool_names(everything) == ["read_file", "run_bash", "ua_run"]
     declared = LocalSubagentSpec("greeter", "Greets", "You greet.", ("read_file", "recall", "nope"))
     assert b._subagent_tool_names(declared) == ["read_file"]     # a missing tool is skipped, never invented
+
+
+def test_declared_duplicate_tools_are_sent_once_in_order():
+    backend = _backend(['read_file', 'run_bash'])
+    spec = LocalSubagentSpec('worker', 'Works', 'Work.', ('read_file', 'run_bash', 'read_file'))
+    assert backend._subagent_tool_names(spec) == ['read_file', 'run_bash']

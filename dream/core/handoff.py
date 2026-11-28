@@ -55,28 +55,35 @@ class FileLedger:
     def __len__(self) -> int:
         return len(self._paths)
 
-    def record(self, tool: str, args: Any, workspace: Path | None) -> None:
-        """One successful call of `tool` with `args`; paths resolve the way the tools resolve them, and show
-        relative to the workspace when inside it."""
+    def record(self, tool: str, args: Any, workspace: Path | None, outcome: str = "ok") -> None:
+        """One call of `tool` with `args`; paths resolve the way the tools resolve them, and show relative to
+        the workspace when inside it. `outcome` (DREAM-569): "ok" (the live ledger records only those),
+        "failed" (the tool reported an error: nothing was changed) or "unknown" (no result was recorded)."""
         if not isinstance(args, dict):
             return
+
+        def said(verb: str) -> str:
+            if outcome == "failed":
+                return _FAILED.get(verb, verb + " failed")
+            return verb if outcome == "ok" else verb + " (outcome not recorded)"
+
         name = tool.rsplit("__", 1)[-1]
         if name == "write_file":
-            self._add(args.get("path"), "appended" if args.get("append") is True else "wrote", workspace)
+            self._add(args.get("path"), said("appended" if args.get("append") is True else "wrote"), workspace)
         elif name == "str_replace_edit":
-            self._add(args.get("path"), "edited", workspace)
+            self._add(args.get("path"), said("edited"), workspace)
         elif name == "delete_file":
             paths = args.get("paths")
             for raw in paths if isinstance(paths, list) else ():
-                self._add(raw, "deleted", workspace, follow=False)   # delete_file acts on a link, not its target
+                self._add(raw, said("deleted"), workspace, follow=False)   # delete_file acts on a link, not its target
         elif name == "copy_files":
             files = args.get("files")
             for entry in files if isinstance(files, list) else ():
                 if isinstance(entry, dict):
                     moved = bool(entry.get("move"))
-                    self._add(entry.get("dest"), "moved" if moved else "copied", workspace)
+                    self._add(entry.get("dest"), said("moved" if moved else "copied"), workspace)
                     if moved:
-                        self._add(entry.get("src"), "moved away", workspace)
+                        self._add(entry.get("src"), said("moved away"), workspace)
 
     def _add(self, raw: Any, verb: str, workspace: Path | None, *, follow: bool = True) -> None:
         if not isinstance(raw, str) or not raw or "\0" in raw:
@@ -108,26 +115,92 @@ class FileLedger:
         return [f"- {_clip(shown_path(path), _PATH_CHARS)} — {', '.join(verbs)}" for path, verbs in items]
 
 
+# DREAM-569: how a call that the tool refused is said in the list.
+_FAILED = {"wrote": "write failed", "appended": "append failed", "edited": "edit failed",
+           "deleted": "delete failed", "copied": "copy failed", "moved": "move failed", "moved away": "move failed"}
+_FILE_TOOLS = ("write_file", "str_replace_edit", "delete_file", "copy_files")
+_LEDGER_ROWS = 4000      # the newest file-tool rows a resume reads; the ledger keeps far fewer paths
+
 # A tool_use row the Engine cut at 2,000 characters is not JSON; the path is read from its head.
 _PATH_ARG = re.compile(r'"path"\s*:\s*"((?:[^"\\]|\\.)*)"')
 _APPEND_ARG = re.compile(r'"append"\s*:\s*true\b')
 
 
 def ledger_from_transcript(store: Any, session_id: str, workspace: Path | None) -> FileLedger:
-    """A past session's FileLedger, rebuilt from its transcript's tool_use rows (DREAM-120, /resume). The Engine logs
-    each call as json.dumps(input)[:2000] under the tool's name, so a write_file whose body ran past the cut is not
-    JSON any more: its `path` and `append` are read from the head of the row (a body logged before the path hides
-    it). A call is logged when it is made, not when it succeeds, so a write the tool refused is listed too."""
+    """A past session's FileLedger, rebuilt from its transcript (DREAM-120, /resume). The Engine logs each call as
+    json.dumps(input)[:2000] under the tool's name, so a write_file whose body ran past the cut is not JSON any
+    more: its `path` and `append` are read from the head of the row (a body logged before the path hides it).
+
+    DREAM-569: a call is logged when it is made, so each is paired with the result recorded after it: one the tool
+    refused is listed as failed, one with no recorded result (the session ended inside it) as not confirmed. Only
+    the newest _LEDGER_ROWS file-tool rows are read, not every call the session ever made."""
+    from collections import deque
+    from .transcript import TOOL_ERROR_MARK
+
     ledger = FileLedger()
+    exact, suffixed = list(_FILE_TOOLS), [f"%__{name}" for name in _FILE_TOOLS]
+    where = " OR ".join(["tool_name=?"] * len(exact) + ["tool_name LIKE ?"] * len(suffixed))
     with store._lock:
         rows = store._conn.execute(
-            "SELECT tool_name, content FROM turns WHERE session_id=? AND role='tool_use' ORDER BY id",
-            (session_id,)).fetchall()
-    for tool, content in rows:
+            "SELECT id, role, tool_name, content FROM turns WHERE session_id=? AND role IN ('tool_use', "
+            f"'tool_result') AND ({where}) ORDER BY id DESC LIMIT ?",
+            (session_id, *exact, *suffixed, _LEDGER_ROWS)).fetchall()
+        if len(rows) == _LEDGER_ROWS:
+            # DREAM-590: the limit can fall inside a turn, between a call and its result; a result whose call
+            # was cut off then answered the next call of that name. Read that oldest turn to its start, or
+            # leave it out when it is too long for that.
+            oldest = rows[-1][0]
+            started = store._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id=? AND role='user' AND id < ?",
+                (session_id, oldest)).fetchone()[0]
+            more = store._conn.execute(
+                "SELECT id, role, tool_name, content FROM turns WHERE session_id=? AND role IN ('tool_use', "
+                f"'tool_result') AND ({where}) AND id > ? AND id < ? ORDER BY id DESC LIMIT ?",
+                (session_id, *exact, *suffixed, started, oldest, _LEDGER_ROWS + 1)).fetchall()
+            if len(more) <= _LEDGER_ROWS:
+                rows = list(rows) + list(more)
+            else:
+                later = store._conn.execute(
+                    "SELECT COALESCE(MIN(id), 0) FROM turns WHERE session_id=? AND role='user' AND id > ?",
+                    (session_id, oldest)).fetchone()[0]
+                # DREAM-591: with no later message the over-long turn is the last one, and none of what was
+                # kept of it can be paired either.
+                rows = [row for row in rows if later and row[0] > later]
+        # DREAM-588: where the owner's messages fall between those rows -- their ids only. Reading the messages
+        # themselves with the rows counted them against the limit, and enough follow-ups emptied the list.
+        turns_at = ([r[0] for r in store._conn.execute(
+            "SELECT id FROM turns WHERE session_id=? AND role='user' AND id BETWEEN ? AND ? ORDER BY id",
+            (session_id, rows[-1][0], rows[0][0]))] if rows else [])
+    # DREAM-582: read oldest first. Results are recorded in the order their calls were made, so a result answers
+    # the OLDEST call of the same tool that has none yet. (Pairing from the newest gave a lone result to the
+    # wrong call when two were made together and the session stopped after the first result.) A result whose
+    # call lies before the rows that were read answers nothing.
+    waiting: dict[str, deque] = {}
+    calls: list[list[str]] = []
+    boundary = 0
+    for row_id, role, tool, content in reversed(rows):
+        # DREAM-585: a new message from the owner ends the turn. A call still unanswered then stays
+        # unanswered: a same-named call of a LATER turn must not hand it its result.
+        crossed = False
+        while boundary < len(turns_at) and turns_at[boundary] < row_id:
+            boundary += 1
+            crossed = True
+        if crossed:
+            waiting.clear()
+        short = str(tool or "").rsplit("__", 1)[-1]
+        if role == "tool_result":
+            queue = waiting.get(short)
+            if queue:
+                queue.popleft()[2] = "failed" if str(content or "").startswith(TOOL_ERROR_MARK) else "ok"
+            continue
+        entry = [str(tool or ""), str(content or ""), "unknown"]
+        calls.append(entry)
+        waiting.setdefault(short, deque()).append(entry)
+    for tool, content, outcome in calls:                    # oldest first: the ledger keeps the newest paths
         try:
-            args = json.loads(content or "")
+            args = json.loads(content)
         except ValueError:
-            found = _PATH_ARG.search(content or "")
+            found = _PATH_ARG.search(content)
             if not found:
                 continue
             try:
@@ -136,7 +209,7 @@ def ledger_from_transcript(store: Any, session_id: str, workspace: Path | None) 
                 continue
             args = {"path": path, "append": bool(_APPEND_ARG.search(content))}
         if tool:
-            ledger.record(tool, args, workspace)
+            ledger.record(tool, args, workspace, outcome)
     return ledger
 
 
@@ -148,6 +221,7 @@ class Parts:
     reply: str = ""
     tasks: list[str] = field(default_factory=list)
     plan: bool = False
+    plan_name: str = "PLAN.md"         # DREAM-598: the conversation's plan file, as read_file takes it
     lessons: list[str] = field(default_factory=list)   # PLAN.md's "## Lessons" (DREAM-123)
     session_id: str | None = None
 
@@ -160,10 +234,13 @@ def gather(context: Any) -> Parts:
         return parts
     store, session_id, workspace = context.store, context.session_id, context.workspace
     parts.session_id = session_id
-    parts.plan = workspace is not None and (Path(workspace) / "PLAN.md").is_file()
+    plan_file = _plan_file(workspace, context)
+    parts.plan = plan_file is not None and plan_file.is_file()
     if parts.plan:
+        from . import plan_store
         from ..tools.project import plan_lessons
-        parts.lessons = plan_lessons(Path(workspace) / "PLAN.md")
+        parts.plan_name = plan_store.shown_name(plan_file, workspace)
+        parts.lessons = plan_lessons(plan_file)
     if store is None:
         return parts
     from . import system_prompt
@@ -294,33 +371,57 @@ def compose(parts: Parts, ledger: FileLedger, notes: list[int], automatic: dict 
     out += ["", "## Open tasks (task_list has their notes)", *(parts.tasks or ["(none open)"])]
     if parts.lessons:
         out += ["", f"## {LESSONS_HEAD}", *(f"- {lesson}" for lesson in parts.lessons)]
-    out += ["", "## To recover detail"]
+    recover = ["", "## To recover detail"]
     if parts.plan:
-        out.append("- PLAN.md in the workspace holds the phased plan: read it before the next step.")
+        # DREAM-598: the conversation's own file is named, with a word on why it is not PLAN.md.
+        recover.append(f"- {parts.plan_name} in the workspace holds the phased plan: read it before the next step."
+                       + ("" if parts.plan_name == "PLAN.md" else
+                          " (PLAN.md there is another conversation's plan, not yours.)"))
     if parts.session_id:
-        out.append(f'- This session\'s transcript before the Handoff stays readable: '
-                   f'read_session(id="{parts.session_id}").')
+        recover.append(f'- This session\'s transcript before the Handoff stays readable: '
+                       f'read_session(id="{parts.session_id}").')
     if notes:
-        out.append(f"- {len(notes)} earlier message bodies were saved as working notes ({note_ranges(notes)}): "
-                   'read_notes(query="#<id>") opens one.')
-    text = "\n".join(out)
+        recover.append(f"- {len(notes)} earlier message bodies were saved as working notes ({note_ranges(notes)}): "
+                       'read_notes(query="#<id>") opens one.')
     limit = HANDOFF_MAX_CHARS + (_AUTOMATIC_EXTRA_CHARS if automatic is not None else 0)
-    if len(text) > limit:
-        text = text[: limit - 40].rsplit("\n", 1)[0] + "\n[the handoff was cut to fit]"
-    return text
+    # DREAM-596: the pointers above are how everything that is cut gets found again, so the cut never
+    # takes them. It was made at the end of the text, which is where they are.
+    text, tail = "\n".join(out), "\n".join(recover)
+    if len(text) + 1 + len(tail) > limit:
+        text = text[: max(0, limit - len(tail) - 41)].rsplit("\n", 1)[0] + "\n[the handoff was cut to fit]"
+    return text + "\n" + tail
 
 
 LESSONS_HEAD = "Lessons (PLAN.md: facts learned the hard way; do not re-learn them)"
 LESSONS_NOTE_OPEN = "[Dream, not from the user: the conversation was just compacted. " + LESSONS_HEAD
 
 
-def lessons_note(workspace: Path | None) -> str | None:
-    """What a compaction leaves the model of PLAN.md's lessons (DREAM-123): the lessons verbatim, as Dream's own note,
-    so they arrive without a tool call; None when the workspace's PLAN.md has none."""
+def _plan_file(workspace: Any, context: Any) -> Path | None:
+    """DREAM-598: the plan file of the conversation `context` belongs to (core/plan_store.py), which is not PLAN.md
+    while another live conversation in the folder holds that; None when there is none to read. A helper agent or
+    a bot keeps no plan of its own (it has no update_plan): it reads the plan of the conversation it works beside
+    and never takes PLAN.md from it. So does a caller that gives no context."""
     if workspace is None:
         return None
+    from . import plan_store
+    keeps_a_plan = context is not None and getattr(context, "bot", None) is None
+    return plan_store.plan_path(workspace, getattr(context, "session_id", None) if keeps_a_plan else None)
+
+
+def lessons_note(workspace: Path | None, context: Any = None) -> str | None:
+    """What a compaction leaves the model of PLAN.md's lessons (DREAM-123): the lessons verbatim, as Dream's own note,
+    so they arrive without a tool call; None when the plan has none. `context` (DREAM-598): the conversation asking,
+    so the lessons are those of its own plan file and never another conversation's."""
+    return lessons_of(_plan_file(workspace, context))
+
+
+def lessons_of(plan_file: Path | None) -> str | None:
+    """That note for a plan file the caller has already found (DREAM-611: /resume quotes the plan a SAVED session
+    left, which it looks up without taking anything); None when there is no file or it has no lessons."""
+    if plan_file is None:
+        return None
     from ..tools.project import plan_lessons
-    lessons = plan_lessons(Path(workspace) / "PLAN.md")
+    lessons = plan_lessons(plan_file)
     if not lessons:
         return None
     return (LESSONS_NOTE_OPEN + ":]\n" + "\n".join(f"- {lesson}" for lesson in lessons))

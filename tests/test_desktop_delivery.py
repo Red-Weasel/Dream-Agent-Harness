@@ -72,7 +72,9 @@ def test_latest_explicit_show_replays_after_hello_on_each_connection():
                     "op": "show", "path": "latest.html", "content": "<p>latest</p>",
                 }}
                 srv.bus.publish(Event("system", "after replay"))
-                assert ws.receive_json() == {"kind": "system", "data": "after replay"}
+                live = ws.receive_json()        # a live frame also says where it stands in the event stream
+                assert type(live.pop("event_sequence")) is int
+                assert live == {"kind": "system", "data": "after replay"}
 
 
 def test_reconnect_replays_history_permission_and_show_in_order():
@@ -81,36 +83,52 @@ def test_reconnect_replays_history_permission_and_show_in_order():
     srv.bus.publish(event)
     show = {"op": "show", "path": "latest.html", "content": "<p>preview</p>"}
     srv.retain_show(Event("studio", show))
+    pending = None
     with TestClient(srv.app, base_url="http://127.0.0.1") as client:
-        with client.websocket_connect(f"ws://127.0.0.1/ws?token={srv.token}") as ws:
-            assert ws.receive_json() == {"kind": "hello", "data": {}}
-            assert ws.receive_json() == {"kind": "studio", "data": show}
-            pending = client.portal.start_task_soon(
-                srv.request_permission, "write_file", {"path": "a.txt"},
-                "Allow file edit", {"y": "Allow once", "n": "Deny"},
-            )
-            permission = ws.receive_json()
-            assert permission["kind"] == "permission"
-        assert srv.client_count == srv.bus.subscriber_count == 0
-        assert not pending.done()
-        with client.websocket_connect(f"ws://127.0.0.1/ws?token={srv.token}&history=1") as ws:
-            assert ws.receive_json() == {"kind": "hello", "data": {}}
-            assert ws.receive_json() == {"kind": "history", "data": {
-                "events": [{"kind": "text_delta", "data": "retained answer"}], "trimmed": False,
-            }}
-            assert ws.receive_json() == permission
-            assert ws.receive_json() == {"kind": "studio", "data": show}
+        try:
+            with client.websocket_connect(f"ws://127.0.0.1/ws?token={srv.token}") as ws:
+                assert ws.receive_json() == {"kind": "hello", "data": {}}
+                assert ws.receive_json() == {"kind": "studio", "data": show}
+                pending = client.portal.start_task_soon(
+                    srv.request_permission, "write_file", {"path": "a.txt"},
+                    "Allow file edit", {"y": "Allow once", "n": "Deny"},
+                )
+                permission = ws.receive_json()
+                assert permission["kind"] == "permission"
+            assert srv.client_count == srv.bus.subscriber_count == 0
             assert not pending.done()
-            response = client.post(
-                "/api/permission", headers={"X-Dream-Token": srv.token},
-                json={"id": permission["data"]["id"], "choice": "n"},
-            )
-            assert response.status_code == 200
-            assert pending.result(timeout=2) == "n"
-            assert ws.receive_json() == {"kind": "permission_done", "data": {
-                "id": permission["data"]["id"],
-            }}
-        assert srv.client_count == srv.bus.subscriber_count == 0
+            with client.websocket_connect(f"ws://127.0.0.1/ws?token={srv.token}&history=1") as ws:
+                assert ws.receive_json() == {"kind": "hello", "data": {}}
+                # The replayed history says where it stands in the event stream, so a view can tell what it missed.
+                history = ws.receive_json()
+                # the permission request above was an event too, so the stream stands past the one shown
+                assert history["data"].pop("event_sequence") >= history["data"]["display_event_sequence"] == 1
+                assert history == {"kind": "history", "data": {
+                    "events": [{"kind": "text_delta", "data": "retained answer"}], "trimmed": False,
+                    "display_event_sequence": 1,
+                }}
+                # replayed to the returning view: the same request, without a place in the live stream
+                assert ws.receive_json() == {key: value for key, value in permission.items()
+                                             if key != "event_sequence"}
+                assert ws.receive_json() == {"kind": "studio", "data": show}
+                assert not pending.done()
+                response = client.post(
+                    "/api/permission", headers={"X-Dream-Token": srv.token},
+                    json={"id": permission["data"]["id"], "choice": "n"},
+                )
+                assert response.status_code == 200
+                assert pending.result(timeout=2) == "n"
+                done = ws.receive_json()
+                done.pop("event_sequence", None)
+                assert done == {"kind": "permission_done", "data": {
+                    "id": permission["data"]["id"],
+                }}
+            assert srv.client_count == srv.bus.subscriber_count == 0
+        finally:
+            # DREAM-545: an open permission request keeps the client's shutdown waiting for ever. Whatever happened
+            # above, it is withdrawn here, so a failure in this test is a failure and not a suite that never ends.
+            if pending is not None and not pending.done():
+                pending.cancel()
 
 
 def test_show_sequence_counts_explicit_handoffs_only_and_never_replay():

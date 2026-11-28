@@ -15,7 +15,7 @@ def test_private_native_toolbar_rendering():
     with tempfile.TemporaryDirectory(prefix='dream-toolbar-display-') as runtime:
         env = dict(os.environ, XDG_RUNTIME_DIR=runtime, GDK_BACKEND='broadway',
                    BROADWAY_DISPLAY=':27', NO_AT_BRIDGE='1',
-                   DREAM_TOOLBAR_NATIVE_SHOTS='/tmp/dream271-native-toolbar')
+                   DREAM_TOOLBAR_NATIVE_SHOTS=str(Path(runtime) / 'shots'))
         with open(Path(runtime) / 'display.log', 'w+') as log:
             display = subprocess.Popen(['/usr/bin/broadwayd', '--unixsocket', runtime + '/http.socket', ':27'],
                                        env=env, stdout=log, stderr=log)

@@ -141,7 +141,8 @@ class NativeNavigation(unittest.TestCase):
         from dream import computer
         from dream.desktop import window as module
 
-        with patch.object(module.Gtk, 'init_check', return_value=(True, [])), patch.object(module, 'DreamWindow'), \
+        with patch.dict('os.environ', {'DREAM_DESKTOP_SINGLE_SESSION': '1'}), \
+             patch.object(module.Gtk, 'init_check', return_value=(True, [])), patch.object(module, 'DreamWindow'), \
              patch.object(module.Gtk, 'main'), patch.object(module, 'crash_log_arm_window'), \
              patch.object(sys, 'argv', ['window', '--python', 'py', '--cwd', '.']):
             module.main()
@@ -191,6 +192,17 @@ class NativeNavigation(unittest.TestCase):
         source = inspect.getsource(DreamWindow.__init__)
         self.assertIn("('studio', 'Artifacts',", source)
         self.assertNotIn("'Studio', 'applications-graphics-symbolic'", source)
+
+    def test_running_workspace_choice_opens_projects_without_restarting_session(self):
+        window = self.window()
+        window.engine_busy = False
+        window.engine_loader = None
+        window.running = True
+        self.assertTrue(DreamWindow.open_setup(window, focus_workspace=True))
+        window.navigate.assert_called_once_with('projects')
+        window.start_terminal.assert_not_called()
+        window.launch_selection.assert_not_called()
+
 
 
 if __name__ == '__main__':

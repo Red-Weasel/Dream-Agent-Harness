@@ -2,8 +2,7 @@
 installed dependency trees it skips.
 
 Owner, 2026-09-24, after the compact map of a 952-file workspace took hours (893 of the files were installed tools:
-597 Playwright browser files, 296 pip-installed libraries): "this should only have to be done once. Is there a way that
-once this is done for a repo, it doesnt have to be completed again?" -- and "yes" to making the big-repo shortcut part
+597 Playwright browser files, 296 pip-installed libraries): [feedback] -- and a yes to making the big-repo shortcut part
 of the skill.
 
 Every plugin script and every glue command here runs through the real run_bash (DREAM-105; on the host, without a

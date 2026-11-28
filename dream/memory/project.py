@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -56,29 +57,42 @@ def register(workspace: Path | str) -> str:
     """Record which folder a key stands for (memory/projects/<key>/.workspace), so a project can
     be named by its folder and the migration knows its workspaces. Returns the key."""
     ws = Path(workspace).expanduser().resolve()
-    marker = project_dir(ws) / WORKSPACE_MARKER
+    from . import longterm
+    key = project_key(ws)
     try:
-        if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != str(ws):
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text(str(ws), encoding="utf-8")
-    except OSError:
+        with longterm.memory_edit_lock() as root:
+            with longterm.memory_directory(PROJECTS_DIR_NAME, key, root_fd=root, create=True) as directory:
+                try:
+                    raw, _ = longterm.read_memory_entry(directory, WORKSPACE_MARKER)
+                    same = raw.decode("utf-8").strip() == str(ws)
+                except (FileNotFoundError, UnicodeError):
+                    same = False
+                if not same:
+                    longterm.write_memory_entry(directory, WORKSPACE_MARKER, str(ws))
+    except (OSError, ValueError):
         pass  # the key still works; only naming the project by its folder needs the marker
-    return project_key(ws)
+    return key
 
 
 def known() -> dict[str, str]:
     """Every project Dream has recorded a workspace for: {key: workspace path}."""
     out: dict[str, str] = {}
-    root = projects_dir()
-    if not root.is_dir():
-        return out
-    for marker in sorted(root.glob(f"*/{WORKSPACE_MARKER}")):
-        try:
-            path = marker.read_text(encoding="utf-8").strip()
-        except OSError:
-            continue
-        if path and valid_owner(marker.parent.name):
-            out[marker.parent.name] = path
+    from . import longterm
+    try:
+        with longterm.memory_directory(PROJECTS_DIR_NAME) as root:
+            for key in sorted(os.listdir(root)):
+                if not valid_owner(key):
+                    continue
+                try:
+                    with longterm.memory_directory(key, root_fd=root) as directory:
+                        raw, _ = longterm.read_memory_entry(directory, WORKSPACE_MARKER)
+                    path = raw.decode("utf-8").strip()
+                except (OSError, ValueError, UnicodeError):
+                    continue
+                if path:
+                    out[key] = path
+    except OSError:
+        pass
     return out
 
 
@@ -141,16 +155,23 @@ def is_project(workspace: Path | str | None) -> bool:
 
 
 def add_note(workspace: Path | str, text: str, *, replace: bool = False) -> Path:
+    from . import longterm
     path = notebook(workspace)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    (path.parent / WORKSPACE_MARKER).write_text(str(Path(workspace).expanduser().resolve()), encoding="utf-8")
-    if replace or not path.exists():
-        head = f"# Project memory: {Path(workspace).expanduser().resolve().name}\n\n"
-        body = text.strip() + "\n" if replace else f"- {datetime.now():%Y-%m-%d}: {text.strip()}\n"
-        path.write_text(head + body, encoding="utf-8")
-    else:
-        with path.open("a", encoding="utf-8") as f:
-            f.write(f"- {datetime.now():%Y-%m-%d}: {text.strip()}\n")
+    with longterm.memory_edit_lock() as root:
+        with longterm.memory_directory(PROJECTS_DIR_NAME, path.parent.name, root_fd=root, create=True) as directory:
+            longterm.write_memory_entry(directory, WORKSPACE_MARKER, str(Path(workspace).expanduser().resolve()))
+            try:
+                raw, _ = longterm.read_memory_entry(directory, NOTEBOOK)
+                previous = raw.decode("utf-8")
+            except FileNotFoundError:
+                previous = None
+            if replace or previous is None:
+                head = f"# Project memory: {Path(workspace).expanduser().resolve().name}\n\n"
+                body = text.strip() + "\n" if replace else f"- {datetime.now():%Y-%m-%d}: {text.strip()}\n"
+                updated = head + body
+            else:
+                updated = previous + f"- {datetime.now():%Y-%m-%d}: {text.strip()}\n"
+            longterm.write_memory_entry(directory, NOTEBOOK, updated)
     return path
 
 
@@ -159,8 +180,11 @@ def prompt_section(workspace: Path | str | None) -> str:
         return ""
     path = notebook(workspace)
     try:
-        text = path.read_text(encoding="utf-8").strip()
-    except OSError:
+        from . import longterm
+        with longterm.memory_directory(PROJECTS_DIR_NAME, path.parent.name) as directory:
+            raw, _ = longterm.read_memory_entry(directory, NOTEBOOK)
+        text = raw.decode("utf-8").strip()
+    except (OSError, ValueError, UnicodeError):
         return ""
     if not text:
         return ""

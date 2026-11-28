@@ -9,6 +9,7 @@ scripted session of tests/test_chat_artifact_panel.py. Real Chromium; no model, 
 from __future__ import annotations
 
 import re
+import pytest
 
 from playwright.async_api import expect
 
@@ -60,7 +61,7 @@ async def test_the_nav_entry_reads_artifacts_and_its_home_says_what_will_appear(
     for control in ("#art-filters", "#art-search", "#art-view-grid"):                   # nothing to filter, search or lay out yet
         await expect(page.locator(control)).to_be_hidden()
     await expect(page.locator("#dream-output-tools")).to_be_hidden()                    # the canvas's tools wait for an artifact
-    await expect(page.locator("#input")).to_be_visible()                                # asking for one is right there
+    await expect(page.locator("#input")).to_be_hidden()                                 # creation belongs in Chat
     assert g["panel"]["w"] >= g["split"]["w"] - 4, g                                    # the whole tab
     await shot(page, "tab-home-empty-1100x800.png")
     # the command palette and the classic bar name the same place
@@ -95,9 +96,9 @@ async def test_the_list_shows_what_was_built_newest_first_with_kind_versions_age
     for item in (shop, notes):                                                          # the item itself opens it in the tab
         await expect(item.get_by_role("button", name="Open", exact=True)).to_have_count(1)
     assert [" ".join(t.split()) for t in await shop.locator(".acts > *").all_text_contents()] == [
-        "Open beside chat", "Open in browser ↗", "Download"]
+        "Open beside chat", "Open in browser ↗", "Download", "Add to design board"]
     assert [" ".join(t.split()) for t in await notes.locator(".acts > *").all_text_contents()] == [
-        "Open beside chat", "Open in app", "Download"]
+        "Open beside chat", "Open in app", "Download", "Add to design board"]
     await menu(shop)
     link = shop.get_by_role("link", name="Open in browser ↗")
     href = await link.get_attribute("href")
@@ -144,7 +145,7 @@ async def test_open_shows_it_in_the_tab_at_full_width_and_the_nav_entry_and_clos
     await page.locator("#artprev").click()
     await expect(frame.locator("#h")).to_have_text("Beans & Steam")
     await expect(page.locator("#dream-output-expand")).to_be_visible()                  # the tab's tools are here
-    await expect(page.locator("#input")).to_be_visible()
+    await expect(page.locator("#input")).to_be_hidden()
     await shot(page, "tab-viewer-1100x800.png")
     # the nav entry is the way back to the list; the page stays loaded under it
     await page.click("#dream-nav-studio")
@@ -218,7 +219,7 @@ async def test_earlier_sessions_of_this_project_are_listed_below_and_open_their_
     old = row(page, "Old Shop")
     await expect(old.locator(".gone")).to_have_text("The file is no longer in the workspace.")
     assert await old.locator("a").count() == 0, "no link to a file that is gone"
-    assert await old.locator(".acts > *").all_text_contents() == ["Open beside chat"]   # its stored version still opens
+    assert await old.locator(".acts > *").all_text_contents() == ["Open beside chat", "Add to design board"]
     await expect((await menu(row(page, "Kept notes"))).get_by_role("link", name="Download")).to_be_visible()
     await page.keyboard.press("Escape")
     await shot(page, "tab-home-earlier-1100x800.png")
@@ -230,7 +231,8 @@ async def test_earlier_sessions_of_this_project_are_listed_below_and_open_their_
     g = await page.evaluate(GEOMETRY)
     assert g["view"] == "studio" and g["main"]["w"] == 0, g
     await expect(page.locator("#artext")).to_be_hidden()                                # nothing to open in a browser
-    # a message sent with it open names no artifact to the model: the id is another session's
+    # Return to Chat to ask; the other session's artifact is not attached as this session's.
+    await page.click("#dream-nav-chat")
     await page.locator("#input").fill("what is this page?")
     await page.locator("#send").click()
     await expect(page.locator("#stream .msg.you .body").last).to_have_text("what is this page?")
@@ -260,10 +262,11 @@ async def test_a_show_from_another_view_opens_the_tabs_viewer_and_a_question_bri
     assert g["view"] == "chat" and g["nav"] == "dream-nav-chat" and g["drawer"], g      # from the list: the Chat view
 
 
-async def test_a_message_sent_from_the_list_goes_to_chat_where_the_build_opens_beside_it(build):
+async def test_go_to_chat_from_the_list_then_build_opens_beside_it(build):
     scripted, page, prompts, _ = build
     await page.click("#dream-nav-studio")
     await expect(page.locator("#studio-empty")).to_contain_text("Nothing built yet")
+    await page.locator("#studio-empty").get_by_role("button",name="Go to Chat",exact=True).click()
     await page.locator("#input").fill("build a landing page for a coffee shop")
     await page.locator("#send").click()
     await expect(page.locator("#stream .msg.you .body").last).to_have_text("build a landing page for a coffee shop")
@@ -362,3 +365,20 @@ async def test_a_sheet_that_is_showing_keeps_what_the_model_shows_next(build):
     g = await page.evaluate(GEOMETRY)
     assert g["view"] == "chat" and g["chatArt"] and g["panelShown"], g                # it stays where it was showing
     assert await page.evaluate("getComputedStyle(document.getElementById('artpanel')).position") == "absolute"
+
+
+@pytest.mark.parametrize('width,height', [(1440,1000),(390,844)])
+async def test_artifacts_has_no_composer_and_return_to_chat_preserves_draft(build,width,height):
+    _,page,prompts,_=build
+    await page.set_viewport_size({'width':width,'height':height})
+    await page.locator('#input').fill('Keep my Chat draft')
+    await page.click('#dream-nav-studio')
+    await expect(page.locator('footer')).to_be_hidden()
+    await expect(page.locator('.studio-foot')).to_be_hidden()
+    await expect(page.locator('#input')).to_be_hidden()
+    await expect(page.locator('#studio-empty').get_by_role('heading',name='Artifacts',exact=True)).to_be_visible()
+    await page.screenshot(path=f'/tmp/dream418-artifacts-{width}.png')
+    await page.locator('#studio-empty').get_by_role('button',name='Go to Chat',exact=True).click()
+    await expect(page.locator('#input')).to_be_visible()
+    await expect(page.locator('#input')).to_have_value('Keep my Chat draft')
+    assert prompts==[]

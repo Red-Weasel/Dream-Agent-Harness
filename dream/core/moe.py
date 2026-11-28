@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from dataclasses import asdict, dataclass, field
 import os
 import stat
@@ -51,11 +52,27 @@ class MoeConfig:
     orchestrator: str        # provider key: codex | grok | gemini | anthropic | machx
     advisors: list[str]      # provider keys consulted
     max_concurrency: int = 3
-    timeout_seconds: float = 90.0
+    timeout_seconds: float | None = None
     legal_review: bool = False
     advisor_models: dict[str, str] = field(default_factory=dict)
     orchestrator_effort: str | None = None
     advisor_efforts: dict[str, str] = field(default_factory=dict)
+
+
+def _finite_json_number(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("it contains a non-finite JSON number")
+    return number
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("it contains a duplicate JSON key")
+        result[key] = value
+    return result
 
 
 def _read_config() -> object:
@@ -79,7 +96,22 @@ def _read_config() -> object:
         data = source.read(MAX_SETTINGS_BYTES + 1) if info.st_size <= MAX_SETTINGS_BYTES else b""
     if info.st_size > MAX_SETTINGS_BYTES or len(data) > MAX_SETTINGS_BYTES:
         raise ValueError(f"it is larger than {MAX_SETTINGS_BYTES:,} bytes")
-    return json.loads(data.decode("utf-8"))
+    parsed = json.loads(data.decode("utf-8"), parse_float=_finite_json_number,
+                        parse_constant=_finite_json_number, object_pairs_hook=_unique_json_object)
+    # JSON escape syntax permits lone surrogate code points, but these cannot be
+    # sent as UTF-8. Check keys as well as values before field validation. Duplicate
+    # keys are rejected during parsing so an overwritten invalid value cannot hide.
+    pending = [parsed]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str) and any(0xD800 <= ord(c) <= 0xDFFF for c in value):
+            raise ValueError("it contains an unpaired Unicode surrogate")
+    return parsed
 
 
 def load_config() -> MoeConfig | None:
@@ -400,6 +432,19 @@ async def _consult_openai(provider: Provider, prompt: str, *, cwd: str | None = 
     return await _run_backend(backend, prompt)
 
 
+def _consultation_timeout(timeout, provider_key=None):
+    """Explicit deadline wins; omitted cloud deadlines are unlimited, local 90s."""
+    value = timeout if timeout is not None else os.environ.get('DREAM_COUNCIL_TIMEOUT')
+    if value is None:
+        return 90.0 if provider_key == 'machx' else None
+    if isinstance(value, bool):
+        raise ValueError('Advisor timeout must be between 0 and 3600 seconds')
+    seconds = float(value)
+    if not math.isfinite(seconds) or not 0 < seconds <= 3600:
+        raise ValueError('Advisor timeout must be between 0 and 3600 seconds')
+    return seconds
+
+
 async def consult_advisor(
     provider_key: str, question: str, context: str = "", *, cwd: str | None = None,
     model: str | None = None, timeout: float | None = None, effort: str | None = None,
@@ -419,9 +464,7 @@ async def consult_advisor(
         provider = get_provider(provider_key)
         label = provider.label
         prompt = f"{context}\n\n{question}" if context else question
-        seconds = float(timeout if timeout is not None else os.environ.get('DREAM_COUNCIL_TIMEOUT', '90'))
-        if not 0 < seconds <= 3600:
-            raise ValueError('Advisor timeout must be between 0 and 3600 seconds')
+        seconds = _consultation_timeout(timeout, provider_key)
         kwargs = {'cwd': cwd}
         if model is not None:
             kwargs['model'] = model
@@ -466,15 +509,15 @@ async def council(
     models: dict[str, str] | None = None, efforts: dict[str, str] | None = None, legal: bool = False, sources: list[dict] | None = None,
     mode: str | None = None,
 ) -> list[dict]:
-    """Bounded independent consultations; preserve every answer and its dissent.
+    """Concurrency-bounded consultations; preserve every answer and its dissent.
 
     Legal sources are explicit local artifacts, inspected before fan-out. Advisors
     never see other advisors' answers. No vote count is presented as verification.
     """
     limit = int(max_concurrency if max_concurrency is not None else os.environ.get('DREAM_COUNCIL_CONCURRENCY', '3'))
-    seconds = float(timeout if timeout is not None else os.environ.get('DREAM_COUNCIL_TIMEOUT', '90'))
-    if not 1 <= limit <= 32 or not 0 < seconds <= 3600 or len(advisors) > 32:
-        raise ValueError('Council requires 1–32 concurrent calls, at most 32 advisors, and a bounded timeout')
+    seconds = _consultation_timeout(timeout)
+    if not 1 <= limit <= 32 or len(advisors) > 32:
+        raise ValueError('Council requires 1–32 concurrent calls and at most 32 advisors')
     inspected = {}
     if legal:
         inspected, contract = prepare_sources(sources, cwd or str(config.ROOT))
@@ -483,14 +526,15 @@ async def council(
     async def one(key):
         async with semaphore:
             try:
-                kwargs = {'cwd': cwd, 'timeout': seconds}
+                member_seconds = _consultation_timeout(seconds, key)
+                kwargs = {'cwd': cwd, 'timeout': member_seconds}
                 if models and key in models:
                     kwargs['model'] = models[key]
                 if efforts and key in efforts:
                     kwargs['effort'] = efforts[key]
                 if mode is not None:
                     kwargs['mode'] = mode
-                answer = await asyncio.wait_for(consult_advisor(key, question, context, **kwargs), timeout=seconds + 6)
+                answer = await asyncio.wait_for(consult_advisor(key, question, context, **kwargs), timeout=None if member_seconds is None else member_seconds + 6)
             except Exception as exc:
                 answer = f'[{_label_for(key)}: unavailable — {type(exc).__name__}: {exc}]'
             result = {'advisor': key, 'label': _label_for(key), 'answer': answer,

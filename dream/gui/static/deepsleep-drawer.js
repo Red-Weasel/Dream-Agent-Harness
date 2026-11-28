@@ -10,9 +10,12 @@
     const close=el('button','×');close.type='button';close.setAttribute('aria-label','Close session details');
     header.append(brand,folder,close);
     const label=el('p',title,'ds-session-title');
+    const repository=el('p',workspace||'Repository unavailable','ds-session-repo-path');repository.setAttribute('aria-label','Session repository path');
+    const repoHelp=el('p','Repository fixed at launch.','ds-session-note');
+    repoHelp.title='Directory changes do not retarget this session or other sessions.';
     const status=el('p','Loading session details…','ds-session-status');status.setAttribute('role','status');
     const body=el('div',null,'ds-session-body');
-    element.append(header,label,status,body);
+    element.append(header,label,repository,repoHelp,status,body);
     const sections=new Map();let open=false,disposed=false,generation=null,sessionId='';
     for(const [key,name] of [['changes','Changes'],['outputs','Outputs'],['agents','Subagents'],['sources','Sources']]) {
       const section=el('details',null,'ds-session-section');

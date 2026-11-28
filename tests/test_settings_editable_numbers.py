@@ -61,7 +61,7 @@ def test_dream_applies_the_saved_numbers_when_it_starts(monkeypatch):
     applied = config.apply_saved_numeric()
     assert set(applied) == {"DREAM_FREQUENCY_PENALTY", "DREAM_SEARXNG_PORT"}       # the unusable one is skipped
     assert config.FREQUENCY_PENALTY == 0.0 and config.SEARXNG_URL.endswith(":9999")
-    assert config.MAX_TOOL_ROUNDS == 100
+    assert config.MAX_TOOL_ROUNDS is None
 
 
 def test_the_settings_tab_edits_numbers_and_the_profile_limits():

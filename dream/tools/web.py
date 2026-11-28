@@ -18,14 +18,15 @@ from .context import ctx, err, in_thread, ok, untrusted_web_content
 _SEARCH_SCHEMA = {
     "type": "object",
     "properties": {
-        "query": {"type": "string", "description": "What to search for."},
+        "query": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "What to search for."},
         "category": {
             "type": "string",
             "description": "SearXNG category: general, news, science, it, images, videos. Default general.",
         },
-        "limit": {"type": "integer", "description": "Max results (default 8)."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 25, "description": "Max results (default 8)."},
         "time_range": {
             "type": "string",
+            "enum": ["day", "week", "month", "year"],
             "description": "Optional recency filter: day, week, month, year.",
         },
     },
@@ -45,7 +46,7 @@ async def web_search(args: dict[str, Any]) -> dict[str, Any]:
         res = await searxng.search(
             args["query"],
             categories=args.get("category", "general"),
-            limit=int(args.get("limit", 8)),
+            limit=args.get("limit", 8),
             time_range=args.get("time_range"),
         )
     except searxng.SearxngUnavailable as e:
@@ -54,17 +55,32 @@ async def web_search(args: dict[str, Any]) -> dict[str, Any]:
         return err(f"Search failed: {type(e).__name__}: {e}")
 
     lines = [f"Search: {res['query']}"]
-    for a in res.get("answers", []):
-        lines.append(f"  answer: {a}")
+    sources = []
+    if res.get("status") == "degraded":
+        lines.append("Search coverage is degraded; check the engine and response diagnostics below.")
+    if res.get("engines"):
+        sources.append("Result engines: " + ", ".join(res["engines"]))
+    for failure in res.get("unresponsive_engines", []):
+        sources.append(f"Unavailable engine: {failure['engine']} ({failure['reason']})")
+    lines.extend(res.get("warnings", []))
     if not res["results"]:
-        lines.append("(no results)")
+        lines.append("No usable results returned. This is not evidence that sources do not exist.")
+    lines.append("Results are source leads, not verified evidence. Browse relevant returned URLs; if coverage is "
+                 "weak, refine the query or use an independently known source. Do not invent source URLs.")
+    # Keep third-party answers/snippets distinct from Dream's diagnostics.
+    for a in res.get("answers", []):
+        sources.append(f"  answer: {a}")
     for i, r in enumerate(res["results"], 1):
-        lines.append(f"\n{i}. {r['title']}  [{r['engine']}]")
-        lines.append(f"   {r['url']}")
+        sources.append(f"\n{i}. {r['title']}  [{r['engine']}]")
+        sources.append(f"   {r['url']}")
         if r["content"]:
-            lines.append(f"   {r['content']}")
+            sources.append(f"   {r['content']}")
     if res.get("suggestions"):
-        lines.append("\nsuggestions: " + ", ".join(res["suggestions"]))
+        sources.append("\nsuggestions: " + ", ".join(res["suggestions"]))
+    if res.get("corrections"):
+        sources.append("\nsearch corrections: " + ", ".join(res["corrections"]))
+    if sources:
+        lines.append(untrusted_web_content("\n".join(sources)))
     return ok("\n".join(lines))
 
 
@@ -203,7 +219,7 @@ async def browse(args: dict[str, Any]) -> dict[str, Any]:
     # The page is data; Dream's own lines to the model stay outside the block.
     lines = [untrusted_web_content(page)]
     if res.get("screenshot"):
-        hint = "  (call `see` with this path to look at it)" if c.multimodal else ""
+        hint = "  (call `view_image` with this path to look at it)" if c.multimodal else ""
         lines.append(f"screenshot: {res['screenshot']}{hint}")
     if res.get("sealed_off"):
         lines.append("local page opened sealed off from the internet; not loaded: " + ", ".join(res["sealed_off"]))

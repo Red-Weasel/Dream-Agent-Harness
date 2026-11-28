@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 
 from .environment import NumericEnvironmentError, read_numeric
+from .settings_paths import configured_path
 
 # --- Filesystem layout -------------------------------------------------------
 
@@ -76,7 +77,7 @@ LIBRARY_BLOBS = LIBRARY_DIR / "blobs"
 # External MCP servers Dream consumes (the inbound direction; dream.mcp is the
 # outbound one). {"servers": [{name, command, args, env}]} — the same shape Dream
 # emits when registering itself into a CLI agent, so one vocabulary covers both.
-MCP_CONFIG_PATH = Path(os.environ.get("DREAM_MCP_CONFIG", str(ROOT / "mcp.json")))
+MCP_CONFIG_PATH = configured_path("DREAM_MCP_CONFIG", ROOT / "mcp.json")
 
 # Dream's compact workflow catalog. External clients' catalogs are opt-in and
 # remain searchable rather than being inserted wholesale into model context.
@@ -84,7 +85,7 @@ CURATED_SKILLS = ('coding', 'research', 'writing', 'documents', 'data-analysis',
                   'media', 'library', 'verifying', 'computer-use', 'blender-animation',
                   'brainstorming', 'debugging', 'gated-build', 'frontend-design',
                   'grill-me', 'handoff', 'understand', 'understand-dashboard', 'understand-domain',
-                  'thinking-out-loud')
+                  'thinking-out-loud', 'go', 'blindspot-pass', 'diff-quiz')
 
 
 def bundled_skill_dirs() -> list[Path]:
@@ -151,14 +152,29 @@ MODEL = os.environ.get("DREAM_MODEL") or None
 # so an environment override cannot silently bypass Dream's current mode.
 PERMISSION_MODE = os.environ.get("DREAM_PERMISSION_MODE", "default")
 
-# Semantic (vector) memory via a local CPU embedding model. Falls back to keyword
-# recall automatically if disabled or if fastembed isn't available.
-# SIDELINED by default (2026-07-10): the vector stack (embeddings + reranker) and
-# the agentic exit-consolidation were heavyweight for a young corpus and weren't
-# earning their keep. Memory still works via keyword/FTS + the markdown mirror.
-# Re-enable the vector layer with DREAM_SEMANTIC_MEMORY=1 (and DREAM_RERANK=1).
-SEMANTIC_MEMORY = os.environ.get("DREAM_SEMANTIC_MEMORY", "0") == "1"
-EMBED_MODEL = os.environ.get("DREAM_EMBED_MODEL", "BAAI/bge-small-en-v1.5")  # or bge-large-en-v1.5
+# Owner enabled Gemma retrieval on 2026-10-18. CPU only; no implicit checkpoint
+# download. Missing optional runtime/weights leave keyword recall available.
+SEMANTIC_MEMORY = os.environ.get("DREAM_SEMANTIC_MEMORY", "1") == "1"
+EMBED_MODEL = os.environ.get("DREAM_EMBED_MODEL", "google/embeddinggemma-2")
+EMBED_REVISION = os.environ.get("DREAM_EMBED_REVISION") or None
+EMBED_CACHE = os.environ.get("DREAM_EMBED_CACHE", str(ROOT / "var" / "cache" / "embeddings"))
+TOOL_SEMANTIC_SEARCH = os.environ.get("DREAM_TOOL_SEMANTIC_SEARCH", "1") == "1"
+
+
+def _embed_threads(environ=None) -> int:
+    """DREAM-665, DREAM-669: the MOST threads the local embedding model computes on; it uses fewer when other
+    work holds the processors (memory.embeddings.embed_thread_count). Measured on a busy 20-processor machine, 203
+    one-liners took 2.9 s on 8 threads and did not finish in about 170 s on all 20: one thread per processor
+    (PyTorch's default) stalls when other work holds the processors. 0 leaves PyTorch's default."""
+    raw = (os.environ if environ is None else environ).get("DREAM_EMBED_THREADS", "")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 8
+    return value if 0 <= value <= 256 else 8
+
+
+EMBED_THREADS = _embed_threads()
 
 # Cross-encoder reranker over the top hybrid candidates (biggest precision win).
 RERANK = os.environ.get("DREAM_RERANK", "0") == "1"
@@ -268,8 +284,8 @@ MAX_OUTPUT_TOKENS_OVERRIDE: int | None = None
 # an identical-call spiral.
 SUBAGENT_MAX_ROUNDS = read_numeric("DREAM_SUBAGENT_ROUNDS")
 
-# Max tool ROUNDS (model generations) in one lead turn. High backstop — the loop
-# guard is what actually stops a spiral; this just prevents a truly infinite turn.
+# Optional model-request cap for a lead turn. Unlimited by default; explicit
+# owner budgets, Stop and the repetition guard still apply.
 MAX_TOOL_ROUNDS = read_numeric("DREAM_MAX_TOOL_ROUNDS")
 TOOL_RESULT_CAP = int(os.environ.get("DREAM_TOOL_RESULT_CAP", "24000"))
 
@@ -362,7 +378,7 @@ def apply_saved_numeric() -> list[str]:
     """Apply the Settings tab's saved numbers to this process (see NUMERIC_ATTRS); returns the variables applied."""
     try:
         node = json.loads((DATA_DIR / "runtime-settings.json").read_text(encoding="utf-8")).get("numeric")
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, RecursionError):
         return []
     if not isinstance(node, dict):
         return []

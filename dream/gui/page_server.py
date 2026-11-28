@@ -12,7 +12,7 @@ read Dream's responses either.
 The rules, each one a line below:
 - its own port on 127.0.0.1 (not configurable), and a request under any other host name is
   refused (a DNS-rebinding page cannot borrow it);
-- an unguessable per-session token as the first path segment, different from Dream's;
+- an unguessable per-project-opening token as the first path segment, different from Dream's;
 - read-only (GET), files only: no directory listing, nothing hidden (a dot-segment), 404 for
   anything outside the workspace -- `..`, encoded or not, an absolute path, a symlink whose
   target is outside (realpath check), and a file swapped for a symlink after that check (the
@@ -30,7 +30,7 @@ import secrets
 import stat
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import quote
 
 from starlette.background import BackgroundTask
@@ -80,9 +80,9 @@ def confined(workspace: Path, raw: str) -> Path | None:
 def _open_pinned(root: Path, rel: Path) -> tuple[int, os.stat_result]:
     """Open ``root/rel`` one component at a time without following a symlink, so a path
     swapped for a link after the realpath check is refused, not read."""
-    folder = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    folder = os.open(root.anchor, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in rel.parts[:-1]:
+        for part in (*root.parts[1:], *rel.parts[:-1]):
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
             os.close(folder)
             folder = child
@@ -109,10 +109,9 @@ class PageServer:
 
     host = "127.0.0.1"   # not a parameter: nothing beyond this machine may reach it
 
-    def __init__(self, workspace: Callable[[], Path | None]) -> None:
-        self.token = secrets.token_urlsafe(32)
+    def __init__(self) -> None:
         self.port = 0
-        self._workspace = workspace
+        self.bind_workspace(None)
         self._server: Any = None
         self._task: Any = None
         router = Router(routes=[Route("/{token}/{path:path}", self._serve, methods=["GET"])],
@@ -126,17 +125,26 @@ class PageServer:
             await router(scope, receive, with_headers)
         self.app = app
 
+    def bind_workspace(self, workspace: Path | None) -> None:
+        """Replace the complete credential/root pair on the owner event loop."""
+        self._binding = (secrets.token_urlsafe(32), workspace)
+
+    @property
+    def token(self) -> str:
+        return self._binding[0]
+
     @property
     def ready(self) -> bool:
         return self._task is not None and not self._task.done() and bool(self.port)
 
     @property
     def base_url(self) -> str | None:
-        return f"http://{self.host}:{self.port}/{self.token}/" if self.ready else None
+        token, root = self._binding
+        return f"http://{self.host}:{self.port}/{token}/" if self.ready and root is not None else None
 
     def url_for(self, target: Path) -> str | None:
         """The page-origin URL of a workspace file, or None when it is not served."""
-        ws, base = self._workspace(), self.base_url
+        (_, ws), base = self._binding, self.base_url
         if ws is None or base is None:
             return None
         root = Path(os.path.realpath(ws))
@@ -151,13 +159,12 @@ class PageServer:
         host = request.headers.get("host", "")
         if host not in (f"127.0.0.1:{self.port}", f"localhost:{self.port}"):
             return missing
-        if not secrets.compare_digest(request.path_params["token"].encode(), self.token.encode()):
+        token, root = self._binding
+        if root is None or not secrets.compare_digest(request.path_params["token"].encode(), token.encode()):
             return missing
-        ws = self._workspace()
-        target = confined(ws, request.path_params["path"]) if ws is not None else None
-        if target is None:
+        target = confined(root, request.path_params["path"])
+        if target is None or not target.is_relative_to(root):
             return missing
-        root = Path(os.path.realpath(ws))
         try:
             fd, info = _open_pinned(root, target.relative_to(root))
         except OSError:
@@ -167,7 +174,7 @@ class PageServer:
         return StreamingResponse(_stream(source, info.st_size), media_type=kind,
                                  headers={"content-length": str(info.st_size)}, background=BackgroundTask(source.close))
 
-    async def start(self, *, timeout: float = 3.0) -> str:
+    async def start(self, *, timeout: float = 3.0) -> str | None:
         import uvicorn
 
         config = uvicorn.Config(self.app, host=self.host, port=0, log_level="warning", access_log=False)

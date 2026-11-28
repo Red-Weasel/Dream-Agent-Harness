@@ -16,7 +16,7 @@ async def unused_handler(args):
 
 
 def backend(enabled, metadata, *, include_see=True):
-    tool = SimpleNamespace(name='see', description='Fixture image tool',
+    tool = SimpleNamespace(name='view_image', description='Fixture image tool',
         input_schema={'type': 'object', 'properties': {}}, handler=unused_handler)
     return OpenAICompatBackend(provider=SimpleNamespace(key='machx', label='fixture',
         base_url='http://fixture.invalid/v1', multimodal=enabled), model='first',
@@ -57,9 +57,9 @@ def test_reported_vision_does_not_enable_or_disable_adapter(monkeypatch, enabled
     assert active['tool_images_enabled']['known'] is True
     assert active['tool_images_enabled']['value'] is enabled
     assert active['tool_images_enabled']['source'] == 'Adapter configuration; not reported support'
-    assert active['see_registered']['known'] is True
-    assert active['see_registered']['value'] is (enabled and include_see)
-    assert active['see_registered']['source'] == 'Backend tool registration; not execution permission'
+    assert active['view_image_registered']['known'] is True
+    assert active['view_image_registered']['value'] is (enabled and include_see)
+    assert active['view_image_registered']['source'] == 'Backend tool registration; not execution permission'
     reported = metadata.get('vision') if metadata else None
     assert caps['vision']['known'] is (type(reported) is bool)
     assert caps['vision']['value'] is (reported if type(reported) is bool else None)
@@ -72,11 +72,11 @@ def test_reported_vision_does_not_enable_or_disable_adapter(monkeypatch, enabled
         assert warnings == []
     assert b.__dict__ == before
     assert 'private' not in json.dumps([caps, active], allow_nan=False)
-    assert ('see' in b.tools_by_name) is (enabled and include_see)
+    assert ('view_image' in b.tools_by_name) is (enabled and include_see)
 
 
 @pytest.mark.parametrize('enabled', [False, True])
-async def test_model_switch_invalidates_report_and_warning_but_keeps_configuration_and_effort(enabled):
+async def test_model_switch_invalidates_old_images_and_report_but_keeps_effort(enabled):
     b = backend(enabled, {'vision': not enabled})
     b.set_effort('high')
     first = b.capability_status()
@@ -88,8 +88,9 @@ async def test_model_switch_invalidates_report_and_warning_but_keeps_configurati
         await b.set_model(model)
         caps = b.capability_status()
         assert not caps['vision']['known'] and not caps['warnings']
-        assert rows(b)['tool_images_enabled'] == configured['tool_images_enabled']
-        assert rows(b)['see_registered'] == configured['see_registered']
+        assert rows(b)['tool_images_enabled']['value'] is False
+        assert rows(b)['view_image_registered']['value'] is False
+        assert b.vision_status()['state'] == 'unreported'
         assert b._base_effort_params() == {'reasoning_effort': 'high'}
 
 

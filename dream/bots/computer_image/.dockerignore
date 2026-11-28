@@ -1,0 +1,14 @@
+*
+!Dockerfile
+!gateway.py
+!page_browser.py
+!protected_browser.py
+!start.sh
+!RAKAZO-LICENSE
+!launch-browser.sh
+!setup-desktop.sh
+!launch-firefox.sh
+!setup-desktop.py
+!maximize-browser.py
+!desktop.style
+!wallpaper.jpg

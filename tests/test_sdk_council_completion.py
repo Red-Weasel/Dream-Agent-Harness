@@ -299,12 +299,15 @@ async def test_actual_app_and_engine_retain_advisor_outcome_and_healthy_sibling(
     engine._moe = moe.MoeConfig('machx', ['anthropic', 'openai'], timeout_seconds=.05 if ending == 'timeout' else 2,
                                 advisor_models={'anthropic': 'fixture-sdk', 'openai': 'healthy-fixture'},
                                 advisor_efforts={'anthropic': 'high', 'openai': 'medium'})
-    app = App.__new__(App)
-    app.engine, app.workspace, app.mode = engine, tmp_path, 'ask'
-    app.bus = EventBus()
-    app.renderer = SimpleNamespace(console=Console(record=True, width=240))
+    # The app's own consult control is retired (test_council_retirement.py). What it was made of is not: the
+    # engine's bounded conversation context, the fan-out the council and consult tools call, and the
+    # engine's saving of the rows. They are used here in the order the control used them.
+    cfg = engine._moe
     async with asyncio.timeout(3):
-        rows = (await app._consult_council('Review this'))['results']
+        rows = await moe.council(cfg.advisors, 'Review this', engine.council_context(), cwd=str(tmp_path),
+                                 timeout=cfg.timeout_seconds, models=cfg.advisor_models,
+                                 efforts=cfg.advisor_efforts, mode='ask')
+        await engine.record_council_results('Review this', rows)
     sdk_row, sibling = rows
     assert sdk_row['advisor'] == 'anthropic' and sdk_row['model'] == 'fixture-sdk' and sdk_row['effort'] == 'high'
     if ending == 'success':
@@ -339,10 +342,6 @@ async def test_actual_app_and_engine_retain_advisor_outcome_and_healthy_sibling(
     assert json.loads(saved['content']) == {'question': 'Review this', 'advisors': rows}
     pending, = engine._pending_council
     assert pending.turn == saved['id'] and pending.session == engine.session_id and pending.content == saved['content']
-    displayed = app.renderer.console.export_text()
-    bus = str(app.bus.conversation.snapshot())
-    for row in rows:
-        assert row['answer'] in displayed and row['answer'] in bus
     assert engine.model == 'original-model' and engine.provider.key == 'machx'
 
 

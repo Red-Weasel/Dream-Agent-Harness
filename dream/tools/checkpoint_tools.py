@@ -12,11 +12,14 @@ from typing import Any
 from claude_agent_sdk import tool
 
 from ..core import checkpoints
-from .context import err, in_thread, ok
+from .context import bound_context, err, in_thread, ok
 
 
 def _store() -> checkpoints.CheckpointStore:
-    return checkpoints.default_store()
+    context = bound_context()
+    if context is None:
+        raise RuntimeError("Checkpoint tools require an owning session workspace.")
+    return checkpoints.default_store(session=context.session_id, workspace=context.workspace)
 
 
 _LIST_SCHEMA = {
@@ -36,7 +39,12 @@ _LIST_SCHEMA = {
     _LIST_SCHEMA,
 )
 async def checkpoint_list(args: dict[str, Any]) -> dict[str, Any]:
-    rows = await in_thread(_store().list, int(args.get("limit", 8)))
+    try:
+        rows = await in_thread(_store().list, int(args.get("limit", 8)))
+    except OSError as exc:
+        return err(f"Cannot read checkpoints: {type(exc).__name__}: {exc}")
+    except (RuntimeError, ValueError, TypeError) as exc:
+        return err(str(exc))
     if not rows:
         return ok("No checkpoints recorded.")
     lines = ["Recent checkpoints (newest first):"]
@@ -75,10 +83,12 @@ _RESTORE_SCHEMA = {
     _RESTORE_SCHEMA,
 )
 async def checkpoint_restore(args: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(args.get("force", False), bool):
+        return err("force must be a boolean")
     try:
         report = await in_thread(
             _store().restore, args["checkpoint_id"], bool(args.get("force", False))
         )
-    except KeyError as e:
+    except (KeyError, RuntimeError) as e:
         return err(str(e))
     return ok(report.summary())

@@ -1,14 +1,12 @@
-"""Nested Dream phase 12 (DREAM-199): the orchestrator's footer, the Agents / Workflows tabs and the Workflows stub.
+"""Nested Dream phase 12 (DREAM-199): the orchestrator's footer, the Agents / Missions tabs and mission entrypoint.
 nested-footer.js mounts under the composer: the permission-mode chip (the chat's own control, tui/app.py
 _runtime_control 'permission_mode' through /api/control), Read ×2 (the chat's stored preference, sent as read_twice
 on /api/prompt), and prefill, decode and context from real `stats` events, computed as the chat's perf() does and blank
-until data arrives. The tabs follow the ARIA tabs pattern; nested-workflows.js is an honest empty state pointing at
-Create → Guided tasks. Real StudioServer and EventBus with the app's mode control answered by a fixture; no model, no
+until data arrives. The tabs follow the ARIA tabs pattern; nested-workflows.js shows saved workspace missions when a workspace is confirmed. Real StudioServer and EventBus with the app's mode control answered by a fixture; no model, no
 engine, no Dream process."""
 from __future__ import annotations
 
 import contextlib
-import os
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,12 +72,13 @@ def studio(monkeypatch):
 async def test_mode_chip_shows_the_confirmed_mode_and_cycles_through_the_control(studio):
     async with studio() as s:
         page = await open_nested(s)
-        chip = page.locator('#nd-mode')
+        chip = page.locator('#chat-mode')
         await expect(chip).to_have_text(policy.MODE_LABEL['ask'])
         await expect(chip).to_be_visible()
         assert await chip.evaluate('e => e.closest(".nd-orch .nd-composer") !== null')
         await expect(chip).to_have_attribute('data-mode', 'ask')
-        chip_actions = lambda: [a for a in s.actions if a['action'] != 'settings_get']   # noqa: E731 (the Agents control, DREAM-197, reads its setting too)
+        # the Agents control (DREAM-197) reads its setting and the Ctx Rewrite control reads its status: not the chip's
+        chip_actions = lambda: [a for a in s.actions if a['action'] not in ('settings_get', 'context_management')]   # noqa: E731
         assert chip_actions() == [{'action': 'permission_mode_status'}]
         await chip.click()
         await expect(chip).to_have_text(policy.MODE_LABEL['accept-edits'])
@@ -92,30 +91,33 @@ async def test_mode_chip_shows_the_confirmed_mode_and_cycles_through_the_control
         assert s.prompts == [] and s.errors == []
     async with studio(controls=False) as s:      # no runtime control in this session: no chip, nothing invented
         page = await open_nested(s)
-        await expect(page.locator('#nd-read-twice')).to_be_visible()
-        await expect(page.locator('#nd-mode')).to_be_hidden()
+        await expect(page.locator('#nd-read-twice')).to_be_hidden()
+        await expect(page.locator('#attach')).to_be_visible()
+        await expect(page.locator('#chat-mode')).to_have_text('Mode unavailable')
         assert s.errors == []
 
 
 # --- (b) Read ×2: the chat's stored preference, mirrored both ways --------------------------------------------------
 
-async def test_read_twice_chip_mirrors_the_chats_toggle_and_the_chat_doubles_its_next_message(studio):
+async def test_read_twice_chip_mirrors_the_chats_toggle_and_the_chat_window_sends_once(studio):
     async with studio() as s:
         page = await open_nested(s)
         chip, chat = page.locator('#nd-read-twice'), s.page.locator('#read-twice')
         await expect(chip).to_have_attribute('aria-pressed', 'false')
         # until nested.js sends read_twice from its own composer, the chip says whose composer it applies to
         assert (await chip.get_attribute('title')).endswith('(applies to the chat composer for now)')
-        await chip.click()
+        # Read twice remains a saved legacy preference, hidden from the composer.
+        await expect(chip).to_be_hidden()
+        await chat.evaluate('(n)=>n.click()')
         await expect(chip).to_have_attribute('aria-pressed', 'true')
         await expect(chat).to_have_attribute('aria-pressed', 'true')
         assert await s.page.evaluate("localStorage.getItem('dream.readTwice')") == '1'
-        # the chat's composer sends read_twice: the server stores the words doubled
+        # DREAM-652: no Read ×2 switch is on screen in the chat window, so the remembered "on" is not applied
         await s.page.locator('#dream-nav-chat').click()
         await s.page.locator('#input').fill('Keep the change small.')
         await s.page.locator('#send').click()
         await expect(s.page.locator('#stream .you')).to_have_count(1)
-        assert s.prompts == ['Keep the change small.' + READ_AGAIN + 'Keep the change small.']
+        assert s.prompts == ['Keep the change small.']
         await expect(s.page.locator('#stream .you')).to_contain_text('Keep the change small.')
         await expect(s.page.locator('#stream .you')).not_to_contain_text('Read the request above again')   # shown once
         # the preference survives a reload, and the chat's own button moves the chip
@@ -155,15 +157,16 @@ async def test_stats_render_prefill_decode_and_context_as_the_chat_does_and_are_
         assert s.errors == []
 
 
-# --- (d) the tabs: the ARIA pattern; Workflows an honest empty state -----------------------------------------------
+# --- (d) the tabs: ARIA pattern and a truthful unconnected Missions view -----------------------------------------------
 
-async def test_tabs_follow_the_aria_pattern_and_workflows_is_an_honest_empty_state(studio):
+async def test_tabs_follow_the_aria_pattern_and_missions_wait_for_workspace(studio):
     async with studio() as s:
         page = await open_nested(s)
         tabs = page.locator('.nd-orch .nd-head [role=tablist]')                   # the orchestrator's header row (v2 mockup)
         await expect(tabs).to_have_attribute('aria-label', 'Views')
         agents, workflows = page.locator('#nd-tab-agents'), page.locator('#nd-tab-workflows')
-        await expect(tabs.locator('[role=tab]')).to_have_text(['Agents', 'Workflows'])
+        evaluations = page.locator('#nd-tab-evaluations')
+        await expect(tabs.locator('[role=tab]')).to_have_text(['Agents', 'Missions', 'Evaluations', 'Train'])      # DREAM-747
         await expect(agents).to_have_attribute('aria-selected', 'true')
         await expect(agents).to_have_attribute('tabindex', '0')
         await expect(workflows).to_have_attribute('aria-selected', 'false')
@@ -186,36 +189,40 @@ async def test_tabs_follow_the_aria_pattern_and_workflows_is_an_honest_empty_sta
         await expect(wf).to_be_visible()
         await expect(main).to_be_hidden()
         await expect(page.locator('#nd-drawer')).to_be_hidden()                     # a panel switch closes it
-        empty = wf.locator('.nd-wf-empty')
-        await expect(empty).to_contain_text('No workflows here yet')                # what
-        await expect(empty).to_contain_text('no backend')                            # why
-        await expect(empty).to_contain_text('Create → Guided tasks')                 # next
-        for sample in ['Frontier review loop', 'Run again', 'Save as template', 'Personas', 'judges score']:
-            await expect(empty).not_to_contain_text(sample)
+        await expect(page.locator('#nd-pane-workers')).to_have_text('Missions')
+        await expect(page.locator('#nd-prev')).to_be_hidden()
+        await expect(wf.locator('.nd-mission-notice')).to_have_text('Waiting for a confirmed workspace and conversation.')
+        await expect(wf.get_by_role('button', name='New mission', exact=True)).to_be_disabled()
+        await expect(wf.locator('.nd-mission-task')).to_have_count(0)
         assert await wf.evaluate('e => e.scrollWidth <= e.clientWidth')
-        await shot(s.page, 'nested-workflows-1600.png')
-        # the pointer is a real door: Create opens on its Guided tasks
-        await wf.locator('#nd-wf-create').click()
-        await expect(s.page.locator('#dream-create')).to_have_attribute('open', '')
-        await expect(s.page.locator('#mc-guided')).to_be_visible()
-        await expect(s.page.locator('#mc-guided-open')).to_have_attribute('aria-expanded', 'true')
-        await s.page.locator('#mc-close').click()
-        await expect(s.page.locator('#dream-create')).not_to_have_attribute('open', '')
-        await expect(wf.locator('#nd-wf-create')).to_be_focused()                 # Create's own button is in a bar this view hides: the door gets the focus back
+        await shot(s.page, 'nested-missions-unconnected-1600.png')
         # the keyboard: arrows move selection and focus, Home and End reach the ends
         await workflows.focus()
         await s.page.keyboard.press('ArrowLeft')
         await expect(agents).to_have_attribute('aria-selected', 'true')
         await expect(agents).to_be_focused()
         await expect(main).to_be_visible()
+        await expect(page.locator('#nd-pane-workers')).to_have_text('Workers')
         await s.page.keyboard.press('ArrowRight')
         await expect(workflows).to_have_attribute('aria-selected', 'true')
         await expect(workflows).to_be_focused()
+        await s.page.keyboard.press('ArrowRight')
+        await expect(evaluations).to_have_attribute('aria-selected', 'true')
+        await expect(evaluations).to_be_focused()
+        await expect(page.locator('#nd-evaluations')).to_be_visible()
+        await expect(wf).to_be_hidden()
+        await s.page.keyboard.press('ArrowRight')                                   # DREAM-747: Train is the last tab
+        await expect(page.locator('#nd-tab-train')).to_have_attribute('aria-selected', 'true')
+        await expect(page.locator('#nd-train')).to_be_visible()
+        await expect(page.locator('#nd-evaluations')).to_be_hidden()
         await s.page.keyboard.press('ArrowRight')                                   # wraps
         await expect(agents).to_have_attribute('aria-selected', 'true')
         await s.page.keyboard.press('End')
-        await expect(workflows).to_have_attribute('aria-selected', 'true')
-        await expect(wf).to_be_visible()
+        await expect(page.locator('#nd-tab-train')).to_have_attribute('aria-selected', 'true')
+        await expect(page.locator('#nd-train')).to_be_visible()
+        await s.page.keyboard.press('ArrowLeft')
+        await expect(evaluations).to_have_attribute('aria-selected', 'true')
+        await expect(page.locator('#nd-evaluations')).to_be_visible()
         await s.page.keyboard.press('Home')
         await expect(agents).to_have_attribute('aria-selected', 'true')
         await expect(agents).to_be_focused()
@@ -229,18 +236,20 @@ async def test_footer_and_top_row_tighten_in_a_narrow_column_and_recover(studio)
     async with studio(width=901, height=760) as s:
         page = await open_nested(s)
         s.srv.bus.publish(Event('stats', dict(STATS)))
-        foot = page.locator('#nd-foot')
-        await expect(foot.locator('.nd-cx')).to_be_visible()
-        await expect(foot.locator('.nd-pp')).to_be_hidden()                         # prefill gives way first
-        await expect(foot).to_have_class(re.compile(r'\bnd-tight1\b'))
+        foot = page.locator('#cw-dock')
+        await expect(foot.locator('#cw-context')).to_be_visible()
+        await expect(foot.locator('#cw-context')).to_have_text('ctx 9.2%')
+        await expect(foot.locator('#perf')).to_have_text(PERF)
+        await expect(foot.locator('#chat-design-board')).to_be_visible()
+        await expect(foot.locator('.cw-provider')).to_have_count(4)
         assert await foot.evaluate('e => e.scrollWidth <= e.clientWidth + 1')
         assert await page.evaluate('e => e.scrollWidth <= e.clientWidth')
         assert await page.locator('#nd-tab-agents').evaluate('e => parseFloat(getComputedStyle(e).paddingLeft)') == 8
         # the owner's desktop: the column is wide enough for the whole row again
         await s.page.set_viewport_size({'width': 1920, 'height': 953})
-        await expect(foot.locator('.nd-pp')).to_be_visible()
-        await expect(foot.locator('.nd-dd')).to_be_visible()
-        await expect(foot).not_to_have_class(re.compile(r'\bnd-tight'))
+        await expect(foot.locator('#perf')).to_be_visible()
+        await expect(foot.locator('#cw-context')).to_be_visible()
+        assert await foot.evaluate('e => e.scrollWidth <= e.clientWidth + 1')
         await expect(page.locator('#nd-perf')).to_have_text(PERF)
         assert await page.locator('#nd-tab-agents').evaluate('e => parseFloat(getComputedStyle(e).paddingLeft)') == 12
         assert s.errors == []
@@ -264,15 +273,15 @@ async def test_the_full_column_fits_at_the_owner_desktop_sizes(studio):
         s.srv.bus.publish(_activity('r-4', 'writer', 'status', status='failed', text='Subagent timed out; work is incomplete.'))
         s.srv.bus.publish(Event('stats', dict(STATS)))
         await expect(page.locator('.nd-pips .nd-pip')).to_have_count(5)
-        await expect(page.locator('#nd-mode')).to_have_text(policy.MODE_LABEL['ask'])
+        await expect(page.locator('#chat-mode')).to_have_text(policy.MODE_LABEL['ask'])
         await expect(page.locator('#nd-perf')).to_have_text(PERF)
         for width, height in [(1920, 953), (2554, 1338)]:
             await s.page.set_viewport_size({'width': width, 'height': height})
             await expect(page.locator('.nd-pnow .nd-pk')).to_have_text('Phase 2 of 4')
             assert await s.page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
             assert await page.evaluate('e => e.scrollWidth <= e.clientWidth'), width
-            foot = page.locator('#nd-foot')
-            await expect(foot.locator('.nd-pp')).to_be_visible()
+            foot = page.locator('#cw-dock')
+            await expect(foot.locator('#perf')).to_be_visible()
             assert await foot.evaluate('e => e.scrollWidth <= e.clientWidth + 1'), width
             await shot(s.page, f'nested-footer-{width}x{height}.png')
             await page.locator('#nd-plan-toggle').click()
@@ -289,16 +298,16 @@ async def test_mounts_survive_a_side_swap_and_a_reset_layout(studio):
         s.srv.bus.publish(plan(PHASES))
         s.srv.bus.publish(Event('stats', dict(STATS)))
         await expect(page.locator('#nd-perf')).to_have_text(PERF)
-        await expect(page.locator('#nd-mode')).to_have_text(policy.MODE_LABEL['ask'])
+        await expect(page.locator('#chat-mode')).to_have_text(policy.MODE_LABEL['ask'])
         left = 'e => e.getBoundingClientRect().left'
         orch, main, wf = page.locator('.nd-orch'), page.locator('#nd-agents'), page.locator('#nd-workflows')
 
         async def mounted():
             await expect(page.locator('.nd-orch #nd-plan')).to_be_visible()
             await expect(page.locator('.nd-pnow .nd-pk')).to_have_text('Phase 2 of 4')
-            await expect(page.locator('.nd-orch .nd-composer #nd-foot')).to_be_visible()
+            await expect(page.locator('.nd-orch .nd-composer #cw-dock')).to_be_visible()
             await expect(page.locator('#nd-perf')).to_have_text(PERF)
-            await expect(page.locator('.nd-orch .nd-head [role=tablist] [role=tab]')).to_have_count(2)
+            await expect(page.locator('.nd-orch .nd-head [role=tablist] [role=tab]')).to_have_count(4)      # DREAM-747: Train
             assert await page.locator('#nd-tab-agents').evaluate('e => e.previousElementSibling === null && e.parentElement.previousElementSibling === null && e.parentElement.parentElement.classList.contains("nd-head")')
 
         await mounted()

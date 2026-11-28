@@ -11,7 +11,7 @@ rewritten to fit an existing one.
 ## Method
 
 1. Collect samples the owner considers on-brand (and a few that are not): web pages with `browse`, documents with
-   `read_file`, images of printed material with `see`. Note audience and channel for each.
+   `read_file`, images of printed material with `view_image`. Note audience and channel for each.
 2. Describe what the good samples have in common, with evidence: sentence length, vocabulary level, person (we, you),
    formality, humour, how they handle claims and numbers, words they use and avoid, punctuation habits.
 3. Distil three to five voice traits, each as "this, not that" (for example "direct, not blunt"), with one example

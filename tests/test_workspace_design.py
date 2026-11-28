@@ -1,20 +1,36 @@
 """Workspace navigation keeps the current session and unsent work intact."""
+import asyncio
+
+import pytest
+
 from test_desktop_chat import chat
 from playwright.async_api import expect
 from chat_more import more
 
 async def test_home_palette_and_navigation_preserve_draft(chat):
     _, page, prompts, controls = chat
-    await page.locator('#input').fill('Keep my rocket changes')
+    draft = 'Keep my rocket changes'
+    await page.locator('#input').fill(draft)
     await page.locator('#dream-nav-home').click()
-    await expect(page.locator('#dream-home')).to_be_visible()
-    await expect(page.locator('#dream-home')).to_contain_text('Your ideas')
+    home = page.locator('#dream-home')
+    await expect(home).to_be_visible()
+    await expect(home.get_by_role('heading', level=1)).to_have_text('Welcome to Dream.')
+    await expect(home.locator('#dream-home-session')).to_have_text('Connected to this chat')
     await page.keyboard.press('Control+k')
-    await page.locator('#dream-command-search').fill('chat')
-    await page.locator('#dream-command-list button').first.click()
-    await expect(page.locator('#input')).to_have_value('Keep my rocket changes')
+    palette = page.get_by_role('dialog', name='Command palette')
+    await palette.get_by_role('searchbox', name='Find a destination').fill('chat')
+    await palette.get_by_role('button', name='Chat', exact=True).click()
+    await expect(home).to_be_hidden()
+    await expect(page.locator('#input')).to_be_visible()
+    await expect(page.locator('#input')).to_have_value(draft)
     assert prompts == []
-    assert controls == [{'action': 'permission_mode_status'}]
+    mode = {'action': 'permission_mode_status'}
+    context = {'action': 'context_management', 'op': 'status', 'session_id': 'chat-test'}
+    async with asyncio.timeout(3):
+        while mode not in controls or context not in controls:
+            await asyncio.sleep(.01)
+    assert controls.count(mode) == 1 and context in controls
+    assert all(call in (mode, context) for call in controls)
 
 async def test_native_view_messages_require_matching_session(chat):
     _, page, _, _ = chat
@@ -46,16 +62,16 @@ async def test_output_compare_does_not_overwrite_or_send(chat):
     await expect(page.locator('#dream-compare')).to_contain_text('second preserved version')
     assert prompts == []
 
-async def test_home_and_chat_visual_fixtures(chat):
+async def test_home_and_chat_visual_fixtures(chat, tmp_path):
     _,page,_,_=chat
     for width,height in [(1600,1000),(1280,800),(720,520),(390,844)]:
         await page.set_viewport_size({'width':width,'height':height})
         await page.locator('#dream-nav-home').click()
         await page.evaluate("async()=>{const i=new Image();i.src='/assets/dream-eclipse.png';await i.decode();}")
-        await page.screenshot(path=f'/tmp/dream-home-{width}.png')
+        await page.screenshot(path=str(tmp_path / f'dream-home-{width}.png'))
         assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         await page.locator('#dream-resume').click()
-        await page.screenshot(path=f'/tmp/dream-chat-{width}.png')
+        await page.screenshot(path=str(tmp_path / f'dream-chat-{width}.png'))
         await expect(page.locator('#input')).to_be_visible()
 
 async def test_classic_switch_preserves_unsent_draft_without_reload(chat):
@@ -69,6 +85,7 @@ async def test_classic_switch_preserves_unsent_draft_without_reload(chat):
     await expect(page.locator('#dream-nav')).to_be_visible()
     assert prompts==[]
 
+@pytest.mark.skip(reason='The Council activity inspector was retired. This test exercised its live and replayed rows.')
 async def test_council_activity_reconnect_does_not_repeat_work(chat):
     from dream.core.backends.base import Event
     srv,page,prompts,_=chat
@@ -81,7 +98,6 @@ async def test_council_activity_reconnect_does_not_repeat_work(chat):
     assert prompts==[]
 
 async def test_context_overlay_cannot_hide_new_approval(chat):
-    import asyncio
     srv,page,_,_=chat
     await page.set_viewport_size({'width':390,'height':844})
     await more(page,'dream-inspect-toggle')

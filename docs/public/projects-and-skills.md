@@ -16,14 +16,36 @@ Design and Checkpoints under **Tools**. Classic presentation keeps its original 
 
 ## Return to a project
 
-1. Open **Projects → New project**. Name it, choose its existing workspace folder,
-   and optionally add project instructions. Saving the current workspace links
-   the current conversation to that project.
-2. Select a saved project to see its conversations, documents, memory, files,
-   and instructions.
+1. Open **Projects → New project** and give it a name. Dream can create a private
+   working folder for it, or you can choose an existing absolute folder. Add an
+   optional description and project instructions. Existing-folder creation links
+   the current conversation only when it belongs to that same workspace;
+   managed-folder creation does not guess a conversation association.
+2. Select a saved project to see its conversations and shared sources, with
+   instructions nearby. Project notes, memory and workspace tools remain available.
 3. Choose **New chat in project**, or open an archived conversation and choose
    **Continue conversation**. Dream requires an idle session and an empty chat
    draft before switching. Pending work is never redirected to another folder.
+
+Projects opens with recently changed projects first. Search and the favorite/archive
+filters help organize the library. Archiving hides a project from the ordinary
+list; restore it from the archive. It does not delete files or conversations, stop
+the active session, or remove the instructions that session receives.
+
+A project's conversation list supports search and title, pin and archive actions.
+A display title does not rewrite the original transcript. Archived conversations
+can be shown and restored. Search is bounded; read its coverage/partial notice
+rather than assuming every historical record was scanned. Open a conversation to
+read it, use the earlier-message controls for more of its bounded archive, and
+return to the conversation list without leaving the project.
+
+Moving a conversation requires an explicit destination and confirmation. It
+changes its saved project association, not its workspace files, private project
+notes or underlying memory records. Source-linked summaries and memory views
+follow the associated conversation; merged legacy records can still contain other
+session material. The current active conversation cannot be moved through this
+organization action. Close/reopen a changed project when a revision conflict is
+reported. Moving never starts a model response or replays tools.
 
 Continuing restores a bounded saved summary and recent exchanges into a **new
 agent session**. It does not reopen a provider's exact internal context or replay
@@ -48,6 +70,31 @@ Older conversations lack a reliable workspace field. Use **Link past conversatio
 to explicitly assign an unassigned conversation to the correct project. Dream does
 not guess ownership from its text. Linking makes its existing summary and linked
 memory records visible; it does not rewrite the archived conversation.
+
+## Shared sources and working files
+
+Use the project source picker or drop files onto the source area to import a
+shared reference. Imports accept at most2MiB per file, up to100sources per project. Dream stores a private
+original and records its digest and extraction result. Supported text/PDF/Office
+extraction is bounded. PDF extraction covers at most the first three pages; Office
+extraction also has explicit size/time limits. Scanned-image OCR is not added.
+A partial or unreadable result stays visible; an uploaded
+file is not proof that its full contents were read. Reimporting the same content
+reuses the saved source and does not replace owner edits to its extracted note.
+
+Extracted text becomes a private reference document. It starts **outside project
+context**. Open the linked reference to review it and explicitly select **Include
+in project context** when appropriate. The existing combined6,000-character note
+allowance applies, including headings. For longer material, save a reviewed excerpt
+rather than assuming the entire file fits. Uploaded sources are not automatic
+semantic retrieval or an expanded knowledge window.
+
+The working folder remains separate. Workspace file search and pins operate on
+the currently active project; use the existing project-opening action to switch
+before accessing another project's working files. Project context preview now
+shows the saved instructions, selected notes and pins prepared for ordinary chat
+turns. It excludes global memory and the ongoing conversation, so it is not a
+complete provider-request inspector. Changed/unavailable pins remain labelled.
 
 ## Documents and project memory
 
@@ -128,17 +175,51 @@ does not make all model consolidation instantaneous or start an indexing worker
 in the background after Dream has closed.
 
 The project catalog lives under Dream's data directory as `project-library.json`.
+Managed working folders live under `project-workspaces/<project-id>`; shared
+source originals and extraction records remain in private project source storage.
 Private notes live in `project-documents/<project-id>/*.md`. Each file starts with a
 small metadata comment identifying the note and its context selection. Session and
 consolidation data remain in the existing database. Keep all of these out of source
 releases and back them up privately.
+
+## Choose active skills and save profiles
+
+**Skills** has aligned **All Skills** and **Active Skills** columns. Use the
+right-hand activation control on a row; a green check means that skill is active
+for the main session. Changes require an idle turn. Refresh after a session or
+revision conflict. Disabled/unavailable skills cannot be selected.
+
+Active means eligible for routing and loading as needed; activating a skill does
+not insert every skill's full instructions immediately. Fresh sessions with no
+explicit saved startup profile begin with no active skills. Existing explicitly
+selected startup profiles remain respected. Tool/MCP permissions and bot skill
+settings are separate. Removing a skill does not erase instructions already read
+into the conversation.
+
+**Save profile** stores the current selection. **Apply profile** selects only its
+skills for this session; it does not change tool groups, plugins, MCP selections
+or the startup default. The preset selector is no longer on the creative Chat
+composer. The familiar editor remains available by opening a skill.
+
+An edited bundled skill legitimately overrides its original. For example, an
+edited private `handoff` is identified as **Using your edited handoff skill**;
+both files remain intact. Unrelated root collisions still report warnings.
 
 ## Edit or build a skill
 
 Open **Skills**, choose an entry, and read its full `SKILL.md`. Edit the Markdown and
 save it, or choose **New skill** and fill in the supplied template. A skill needs YAML
 frontmatter with a matching name and nonempty description. New names use lowercase
-letters, digits, and hyphens. **Use in chat** prepares a message; it does not send it.
+letters, digits, and hyphens. **Draft a task** prepares a message; it does not activate
+the skill or send the message.
+
+When creating a skill, pasting its full metadata and body can fill an empty
+name field from `name:`. A valid header with a closing `---` but missing its opening
+fence is repaired on explicit Save, with a notice. CRLF and BOM headers are
+accepted. YAML errors identify the line and explain when a description needs
+quoting. An error remains beside the editor and preserves the draft. Saved
+content is reloaded from the canonical stored version. These conveniences do not
+bypass name matching, safe publication, revision checks or bundle restrictions.
 
 Edits to bundled or imported skills create a private override under the data
 directory's `skills/` folder. Originals remain untouched. Safe supporting files

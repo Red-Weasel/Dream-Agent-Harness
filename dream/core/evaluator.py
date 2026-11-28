@@ -31,37 +31,70 @@ from .review_usage import attributed_meter
 class ReviewSettings:
     provider: Provider
     model: str | None
-    timeout: float = 120.0
+    timeout: float | None = None
     profile: RuntimeProfile | None = None
     runtime_meter: Any = field(default=None, repr=False, compare=False)
     # Dream's permission mode; a CLI or Claude reviewer's tool posture follows it (DREAM-136, DREAM-137).
     mode: str | None = None
+    shared_signin: bool = False
+
+    def __post_init__(self):
+        if self.timeout is None and self.provider.key == 'machx':
+            object.__setattr__(self, 'timeout', 120.0)
 
     @classmethod
-    def resolve(cls, engine, *, provider=None, model=None, timeout=None, role='evaluator'):
-        """Argument > environment > the saved role > the worker, field by field. `role` names the runtime-settings
-        row read after the environment (DREAM-145): 'evaluator' (the loop; DREAM_EVALUATOR_PROVIDER/MODEL come
-        first), 'reviewer' (/review; it has no environment variables) or None for neither -- the prompt optimizer
-        passes roles.evaluator's fields as arguments with role=None, so it reads no environment variables. An
-        unusable settings file raises: the caller reports it, nothing falls back."""
+    def resolve(cls, engine, *, provider=None, model=None, timeout=None, role='evaluator', with_profile=True):
+        """Argument > environment > owner-global evaluator role > worker.
+
+        Saved models stay with their configured provider (or the worker when no
+        provider is saved). A higher-priority provider change uses its own default,
+        never a different provider's saved model. Reviewer roles retain project
+        precedence; role=None reads no role or evaluator environment. Tool-free
+        goal grading sets with_profile=False: its bounded requests do not use
+        runtime profiles, so unrelated profile corruption must not block an
+        otherwise complete evaluator override.
+        """
         worker = getattr(engine, 'provider', 'anthropic')
         worker = get_provider(worker) if isinstance(worker, str) else worker
-        saved = (runtime_settings.role(role) or {}) if role else {}
         env = os.environ if role == 'evaluator' else {}
-        selected = provider or env.get('DREAM_EVALUATOR_PROVIDER') or saved.get('provider') or worker
+        explicit_provider = provider or env.get('DREAM_EVALUATOR_PROVIDER')
+        # Read the saved role only when it could supply the provider/model pair.
+        paired_override = ((provider and model) or
+                           (env.get('DREAM_EVALUATOR_PROVIDER') and
+                            (not provider or getattr(provider, 'key', provider) == env['DREAM_EVALUATOR_PROVIDER']) and
+                            (model or env.get('DREAM_EVALUATOR_MODEL'))))
+        saved = ((runtime_settings.role(role) or {})
+                 if role and not (role == 'evaluator' and paired_override) else {})
+        selected = explicit_provider or saved.get('provider') or worker
         selected = get_provider(selected) if isinstance(selected, str) else selected
-        chosen_model = model or env.get('DREAM_EVALUATOR_MODEL') or saved.get('model')
+        saved_provider = saved.get('provider') or worker.key
+        # An explicitly selected provider must not inherit another provider's model,
+        # including an environment model paired with an overridden env provider.
+        env_provider = env.get('DREAM_EVALUATOR_PROVIDER') or saved_provider
+        chosen_model = model or (env.get('DREAM_EVALUATOR_MODEL')
+                                 if selected.key == env_provider else None)
+        if not chosen_model and (role != 'evaluator' or selected.key == saved_provider):
+            chosen_model = saved.get('model')
         if not chosen_model:
             chosen_model = (getattr(engine, 'model', None) if selected.key == worker.key
                             else selected.default_model)
-        seconds = float(timeout if timeout is not None else os.environ.get('DREAM_EVALUATOR_TIMEOUT', '120'))
-        if not 0 < seconds <= 3600:
+        from .shared_completion import PROVIDERS
+        shared = bool(getattr(engine, 'shared_signin', False) and selected.key in PROVIDERS)
+        if shared:
+            from dataclasses import replace
+            from .bench_calls import shared_model
+            selected = replace(selected, kind='openai', cli_cmd=None)
+            chosen_model = shared_model(selected.key, chosen_model)
+        configured = timeout if timeout is not None else os.environ.get('DREAM_EVALUATOR_TIMEOUT')
+        seconds = None if configured is None else float(configured)
+        if isinstance(configured, bool) or (seconds is not None and not 0 < seconds <= 3600):
             raise ValueError('Evaluator timeout must be between 0 and 3600 seconds')
         profile = (getattr(engine, 'profile', None) if selected.key == worker.key
                    and chosen_model == getattr(engine, 'model', None) else None)
         mode_getter = getattr(engine, '_mode_getter', None)
-        return cls(selected, chosen_model, seconds, profile or resolve_profile(selected, model=chosen_model),
-                   getattr(engine, 'runtime_meter', None), mode_getter() if mode_getter else None)
+        profile = (profile or resolve_profile(selected, model=chosen_model)) if with_profile else None
+        return cls(selected, chosen_model, seconds, profile,
+                   getattr(engine, 'runtime_meter', None), mode_getter() if mode_getter else None, shared)
 
 
 class ScopedReader:
@@ -351,9 +384,14 @@ class SDKReviewBackend:
 
 def review_backend(settings, tools, system_prompt, cwd, *, sdk_query=None):
     if settings.provider.kind == 'openai':
+        options = {}
+        if getattr(settings, 'shared_signin', False):
+            from .backends.direct import make_transport
+            import uuid
+            options['transport'] = make_transport(settings.provider, settings.model, session_id='review-'+uuid.uuid4().hex)
         backend = IsolatedOpenAIBackend(provider=settings.provider, model=settings.model or 'default',
                                      tools=tools, system_prompt=system_prompt, permission_cb=None,
-                                     subagents=None, temperature=0.0, profile=settings.profile)
+                                     subagents=None, temperature=0.0, profile=settings.profile, **options)
         backend.runtime_meter = attributed_meter(settings.provider, scope='evaluator', meter=settings.runtime_meter)
         return backend
     if settings.provider.kind == 'anthropic':
@@ -364,7 +402,7 @@ def review_backend(settings, tools, system_prompt, cwd, *, sdk_query=None):
     raise ValueError(f'{settings.provider.key} has no isolated reviewer contract')
 
 
-async def collect_review(backend, prompt: str, timeout: float) -> str:
+async def collect_review(backend, prompt: str, timeout: float | None) -> str:
     async def collect():
         parts = []
         try:
@@ -374,10 +412,12 @@ async def collect_review(backend, prompt: str, timeout: float) -> str:
                     raise RuntimeError(f'Reviewer failed: {event.data}')
                 if event.kind == 'assistant_done' and event.data:
                     parts.append(str(event.data))
-            text = '\n'.join(parts).strip()
-            if not text:
+            text = '\n'.join(parts)
+            if not text.strip():
                 raise ValueError('Reviewer returned no assessment')
-            return text
+            # DREAM-582: blank lines around the reply go; the first line keeps its indentation, which is how
+            # the verdict reader tells a quoted (indented) verdict from the reviewer's own.
+            return text.strip('\r\n').rstrip()
         finally:
             await asyncio.wait_for(backend.disconnect(), timeout=5)
     return await asyncio.wait_for(collect(), timeout=timeout)

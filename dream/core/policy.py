@@ -21,12 +21,18 @@ authority for both backends:
 - ``MUTATING`` — everything else, *including every self-built custom tool*
   (arbitrary Python). Requires approval unless its executor supplies a separately
   enforced contract. A Bash sandbox does not contain an unrelated MCP tool.
+
+Plan mode (DREAM-615, the owner's decision): Dream reads and plans. Nothing that changes
+the owner's files, runs a command or acts on the outside world runs; it is refused before
+it starts and the model is told to put the step in its plan. A tool the policy does not
+know is refused. The reads, and Dream's own notes, tasks, plan and memory, stay free.
 """
 
 from __future__ import annotations
 
 import os
 import fnmatch
+import contextvars
 import re
 import shlex
 from collections.abc import Iterable
@@ -54,22 +60,23 @@ DESTRUCTIVE = "destructive"
 # DREAM-109: arbitrary code whose only executor is an enforced sandbox (live Blender's).
 CONTAINED = "contained"
 
-# Capabilities that are free in every mode (never gated).
+# Capabilities that are free in every mode (never gated), but for plan mode's few refusals (_plan_refuses).
 AUTO_CAPS = frozenset({READONLY, MEMORY})
 
 # SDK builtins + Dream natives, by what they can do to the world.
 _READ_ONLY = {
     "Read", "Glob", "Grep", "LS", "NotebookRead", "TodoWrite",
-    "read_file", "list_dir", "artifact_read",
-    "media_read",
+    "read_file", "list_dir", "artifact_read", "read_design_board",
+    "media_read", "craft_apps",
     # Dream MCP tools that only observe.
-    "recall", "recall_sessions", "read_notes", "web_search", "browse", "see", "computer_observe",
+    "recall", "recall_sessions", "read_notes", "web_search", "browse", "view_image", "computer_observe",
     "skill_list", "skill_load",
     # RAM: reading the project's shared board
     "ram_read",
     "skill_find", "skill_open", "skill_file", "skill_refresh",
     "library_list", "library_search", "library_read", "library_find", "library_resolve",
     "checkpoint_list",
+    "list_worker_peers",
     # Phase 3 file tools that only look (or only wait).
     "grep", "image_metadata", "sleep",
     # DREAM-094: pixel statistics, a diff and OCR of image files -- reads only
@@ -78,8 +85,10 @@ _READ_ONLY = {
     "visual_check",
     # DREAM-113: the workspace's outline (its Understand map, or a scan) -- reads only
     "project_outline",
-    # Studio: the hidden frame has no network, and these change nothing on disk
-    # (multi_screenshot writes only under Dream's screenshot folder, like browse).
+    # Studio: these change nothing on disk (multi_screenshot writes only under Dream's
+    # screenshot folder, like browse). DREAM-615: the frames have reached the public internet
+    # since DREAM-234, so the three that run the model's own script are refused in plan mode
+    # (_PLAN_NO_SCRIPTS below).
     "show_html", "get_webview_logs", "show_to_user", "done", "eval_js", "multi_screenshot",
     "eval_js_user_view", "screenshot_user_view", "present_fs_item_for_download",
     # a question form changes nothing; it asks
@@ -97,8 +106,8 @@ _READ_ONLY = {
     # Phase 9b: looking at memory and past sessions is reading
     "memory_list", "memory_read", "read_session",
     # Phase 11: listing open work is reading
-    "task_list",
-    "session_list", "session_inbox",
+    "task_list", "mission_list", "mission_read", "cron_list",
+    "session_list", "session_inbox", "agent_catalog", "agent_status", "agent_wait",
     # Phase 12: searching and offering plugins and skills changes nothing
     "search_plugins", "search_skills", "suggest_plugin_install", "suggest_skills",
     "demonstration_list", "demonstration_read", "capability_lab_inspect",
@@ -115,7 +124,7 @@ _READ_ONLY = {
 _CONTAINED = {"blender__execute_blender_code", "blender__export_scene",
               "blender__restore_scene_snapshot"}  # DREAM-129: reopens a scene snapshot
 # Dream editing its own long-term memory — internal cognition, always allowed.
-_MEMORY = {"remember", "note", "forget", "skill_save", "skill_patch",
+_MEMORY = {"cron_create", "cron_delete", "schedule_wakeup", "remember", "note", "forget", "skill_save", "skill_patch",
            # the plan and the project's name are the session's own mind, not the world
            "update_todos", "update_plan", "project_note", "set_project_title",
            # Phase 9b: the file tools on memory, delete included — like forget
@@ -127,9 +136,16 @@ _MEMORY = {"remember", "note", "forget", "skill_save", "skill_patch",
 # RAM: a post on the project's shared board is the session's own record, advice to the others; capped and
 # refused when it looks like a secret (dream.memory.ram), and nothing on the board runs
 _MEMORY |= {"ram_post"}
+# Same-turn peer notes carry no owner authority; receiving tools keep their own policy.
+_MEMORY |= {"send_worker_message"}
+# DREAM-300: a bot's note to its own MEMORY.md and its proposal card for BOT.md (the owner applies it) are its own mind
+_MEMORY |= {"bot_memory_save", "bot_propose_instructions"}
+# DREAM-437: a helper's correction to its main conversation carries no owner authority (like send_worker_message);
+# the main conversation's own tools keep their policy.
+_MEMORY |= {"message_main_conversation"}
 _WRITE = {"Write", "Edit", "MultiEdit", "NotebookEdit", "write_file", "library_materialize",
           "str_replace_edit", "copy_files", "save_screenshot", "copy_starter_component",
-          "super_inline_html", "gen_pptx", "github_import_files",
+          "super_inline_html", "gen_pptx", "github_import_files", "edit_design_board",
           # both write into the workspace (files a script saves; the PDF)
           "run_script", "open_for_print",
           # with no Studio open it writes the widget under the workspace
@@ -140,6 +156,13 @@ _SHELL = {"Bash", "run_bash"}
 _DESTRUCTIVE = {"delete_file"}
 _DELEGATING = {"Task", "Agent", "delegate_local"}  # a subagent can write; not read-only inspection. Agent:
 # the bundled Claude CLI's launch tool, Task its older name (DREAM-212 gate); delegate_local: DREAM-213
+# DREAM-615: these run script the model wrote, in a frame that reaches the public internet over https
+# (DREAM-234), so the script can send data out. They stay read-only for every other rule and mode; plan mode
+# refuses them, as it refuses run_script.
+_PLAN_NO_SCRIPTS = frozenset({"eval_js", "multi_screenshot", "eval_js_user_view"})
+# DREAM-739: another of the owner's models reads the conversation and answers in words. It changes nothing here; what
+# it spends is the owner's usage on that account, and whether he is asked first is its own switch (Auto Sandman).
+_SANDMAN = frozenset({"sandman_advise", "sandman_verify"})
 
 # Self-built tools, by name, as declared by the registry each boot. Provenance —
 # not the name string — decides their capability: a tool Dream wrote for itself is
@@ -174,6 +197,16 @@ _INLINE_CODE_FLAGS = {"-c", "-lc", "-ic", "-lic", "-ec", "-e", "--command"}
 # is unconfined — it asks, always.
 _PROGRAM_ARG_INTERPRETERS = {"awk", "gawk", "mawk", "nawk"}
 _SUBSTITUTION = ("$(", "`", "<(", ">(")
+
+
+def _has_shell_substitution(command: str) -> bool:
+    # The shell removes escaped newlines before recognizing substitution syntax.
+    # This deliberately also flags literal/quoted markers: a false positive asks
+    # for review; missing a marker could authorize a nested mutating command.
+    joined = command.replace("\\\n", "")
+    return any(marker in command or marker in joined for marker in _SUBSTITUTION)
+
+
 # Unspaced shell operators glue an interpreter onto the previous word — shlex reads
 # `cat f|awk 'prog'` as the single token "f|awk", and the scan below never sees the
 # interpreter at all. Padding them apart only inserts whitespace, so quoting stays
@@ -198,7 +231,7 @@ def builtin_names() -> frozenset[str]:
     """Every name this classifier recognizes as a built-in identity. The registry
     refuses to register a custom tool that claims one, so a self-built tool can
     never be *mistaken* for the builtin it named itself after."""
-    return frozenset(_READ_ONLY | _MEMORY | _WRITE | _SHELL | _DESTRUCTIVE | _DELEGATING | _CONTAINED)
+    return frozenset(_READ_ONLY | _MEMORY | _WRITE | _SHELL | _DESTRUCTIVE | _DELEGATING | _CONTAINED | _SANDMAN)
 
 
 def declare_custom_tools(names: Iterable[str]) -> None:
@@ -217,6 +250,120 @@ def _short(tool_name: str) -> str:
         if len(parts) == 3 and parts[1] == config.MCP_SERVER_NAME:
             return parts[2]
     return tool_name
+
+
+# DREAM-473: a LOCAL (stdio) MCP server the owner installed can declare, per tool, that it is non-destructive and
+# self-contained (MCP annotations). Dream trusts that for such servers to AUTO-APPROVE those tools instead of
+# asking on every call (e.g. rea's binary_overview, which only analyses a binary -- it never touches the owner's
+# world). Destructive or open-world tools are never registered here, so they keep asking. Keyed by the full local
+# tool name (e.g. "rea__binary_overview"). Remote/http servers are NOT trusted this way.
+_EXTERNAL_CAPS: dict[str, str] = {}
+
+
+# DREAM-552: the capability the permission check decided the CURRENT call under, set by the backend at the moment
+# it decides. A connected server can be restarted between that decision and the call reaching it; the MCP client
+# compares this with the tool as it then stands. UNDECIDED where no backend set it.
+UNDECIDED = object()
+authorized_capability: "contextvars.ContextVar" = contextvars.ContextVar("dream_authorized_capability", default=UNDECIDED)
+
+
+class ExternalGrant:
+    """One live MCP connection's standing to vouch for its own tools (DREAM-506).
+
+    A capability registered under a grant counts only while that connection is alive. Revoking the grant -- on stop,
+    on a call timeout that retires the connection, on a crash -- withdraws every capability it registered at once,
+    so nothing has to find and delete entries on each of those paths."""
+    __slots__ = ("live", "label", "acting")
+
+    def __init__(self, label: str = "") -> None:
+        self.live = True
+        self.label = label
+        self.acting: set[str] = set()   # DREAM-615: tools it vouches for that its server does not mark read-only
+
+    def revoke(self) -> None:
+        self.live = False
+
+
+# tool name -> {grant: capability or None}. None means "this live connection says ask" (a remote server, or
+# hints that are not explicitly safe); it is recorded so a same-named safe tool elsewhere cannot speak for it.
+_EXTERNAL_GRANTS: "dict[str, dict[ExternalGrant, str | None]]" = {}
+# DREAM-615: holds the not-read-only marks of the process-wide entries, which have no connection of their own.
+_PROCESS_WIDE = ExternalGrant("process-wide")
+
+
+def register_external_capability(tool_name: str, cap: "str | None", owner: "ExternalGrant | None" = None,
+                                 *, read_only: bool = True) -> None:
+    """Record a connection's capability for one of its tools.
+
+    With `owner` (every real connection passes one) the entry is bound to that connection's life. Without it this
+    is the original process-wide entry, kept for callers that manage its lifetime themselves: cap=None clears it,
+    so a re-wrap with now-unsafe hints cannot leave a stale auto-approve behind.
+
+    `read_only` (DREAM-615) says whether the server itself marks the tool read-only. A tool it only marks safe
+    (non-destructive, self-contained, repeatable) runs unasked in the other modes as before; plan mode refuses it."""
+    marks = (owner if owner is not None else _PROCESS_WIDE).acting
+    if read_only or cap is None:
+        marks.discard(tool_name)
+    else:
+        marks.add(tool_name)
+    if owner is not None:
+        _EXTERNAL_GRANTS.setdefault(tool_name, {})[owner] = cap
+        return
+    if cap is None:
+        _EXTERNAL_CAPS.pop(tool_name, None)
+    else:
+        _EXTERNAL_CAPS[tool_name] = cap
+
+
+def _external_capability(tool_name: str) -> "str | None":
+    """What the LIVE connections holding this tool name agree it may do, or None to keep asking.
+
+    Every live holder must name the same explicit capability. One that says ask -- or two that disagree -- means
+    ask: the permission check sees only the name, so it must be true of whichever connection ends up serving."""
+    entries = _EXTERNAL_GRANTS.get(tool_name)
+    if entries:
+        for grant in [grant for grant in entries if not grant.live]:
+            del entries[grant]
+        if not entries:
+            del _EXTERNAL_GRANTS[tool_name]
+        else:
+            caps = list(entries.values())
+            return caps[0] if all(cap == caps[0] for cap in caps) else None
+    return _EXTERNAL_CAPS.get(tool_name)
+
+
+def clear_external_capabilities(prefix: str) -> None:
+    """Drop every registered external capability whose tool name starts with `prefix` -- a stopped server's
+    "<server>__" -- so a later server that reuses the config name (e.g. a stdio tool replaced by an http one, which
+    is never trusted this way) inherits no stale auto-approve (DREAM-493, Astra #1). Registration happens only for
+    local servers, so this empties what that server put there and no-ops otherwise."""
+    for tool_name in [key for key in _EXTERNAL_CAPS if key.startswith(prefix)]:
+        _EXTERNAL_CAPS.pop(tool_name, None)
+        _PROCESS_WIDE.acting.discard(tool_name)
+
+
+def _external_read_only(tool_name: str) -> bool:
+    """DREAM-615: every live connection holding this tool name marks the tool itself read-only. One that does not
+    means no: as in _external_capability, the answer must be true of whichever connection ends up serving."""
+    holders = [grant for grant in _EXTERNAL_GRANTS.get(tool_name, ()) if grant.live] or [_PROCESS_WIDE]
+    return not any(tool_name in grant.acting for grant in holders)
+
+
+def _plan_refuses(tool_name: str) -> str:
+    """DREAM-615: why plan mode refuses a tool that every other mode runs without asking, or "" when plan mode
+    runs it too. Asked only of a read-only or own-mind tool; every other kind is refused in plan mode already."""
+    short = _short(tool_name)
+    if short in _READ_ONLY or short in _MEMORY:      # one of Dream's own, known by name
+        return "plan mode — no scripts" if short in _PLAN_NO_SCRIPTS else ""
+    # A connected server's tool, trusted by what its server says of it. Only the server's own read-only mark
+    # makes it a read; "safe to repeat" is not that.
+    return "" if _external_read_only(tool_name) else "plan mode — no changes"
+
+
+def plan_refusal(reason: str) -> str:
+    """DREAM-615: the one sentence a model reads, after the "Not run: " of every refusal of Dream's, when plan
+    mode stops a step -- the same wherever the step is stopped. `reason` is decide()'s ("plan mode — no changes")."""
+    return f"{reason}; the owner was not asked, so add this step to your plan instead."
 
 
 def capability(tool_name: str) -> str:
@@ -251,6 +398,9 @@ def capability(tool_name: str) -> str:
         return READONLY
     if short in _CONTAINED:
         return CONTAINED
+    override = _external_capability(tool_name)
+    if override is not None:   # a local MCP server's trusted non-destructive/self-contained tool (DREAM-473)
+        return override
     return MUTATING
 
 
@@ -334,7 +484,7 @@ def _shell_unconfined(command: str, workspace: Path) -> bool:
     command substitution, an interpreter payload, a redirect whose target is
     outside, or ANY path argument that resolves outside — reads included. Failing
     safe: an unparseable or unrecognized command asks rather than runs."""
-    if any(s in command for s in _SUBSTITUTION):
+    if _has_shell_substitution(command):
         return True
     try:
         tokens = shlex.split(command, posix=True)
@@ -424,16 +574,100 @@ def _bundled_skill_copy(tool_input: dict[str, Any], workspace: Path) -> bool:
     return True
 
 
-def _shell_lexer(command: str) -> shlex.shlex:
-    """Shell-like tokens: quotes honoured, operators apart. shlex takes `#` for a comment even inside a
-    word, where bash does not: `echo a#b; rm -rf build` lost its rm to every check (DREAM-112 gate).
-    Comments are therefore off: a real comment's words are read as commands, which only ever makes a
-    check stricter."""
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    return lexer
+class _ShellToken(str):
+    """Keep string compatibility for path inspectors while retaining syntax origin."""
+
+    operator: bool
+    dynamic: bool
+    comment: bool
+    pattern_only: bool      # dynamic only by a filename pattern (* ? [): no `$`, no brace (DREAM-623)
+
+    def __new__(cls, value: str, *, operator: bool = False, dynamic: bool = False,
+                comment: bool = False, pattern_only: bool = False) -> _ShellToken:
+        token = super().__new__(cls, value)
+        token.operator = operator
+        token.dynamic = dynamic
+        token.comment = comment
+        token.pattern_only = dynamic and pattern_only
+        return token
+
+
+def _shell_lexer(command: str) -> Iterable[_ShellToken]:
+    """Tokenize shell words without losing whether punctuation was quoted/escaped.
+
+    shlex's decoded strings make `';'` indistinguishable from `;` (B133).
+    Track operators while scanning, before removing quotes. This is a lexical
+    classifier, not a shell interpreter: substitutions remain rejected by the
+    read classifier. Parse word-start comments through newline, retaining a marker
+    for conservative read classification: quotes inside comments must not swallow
+    later commands or bot-denied paths. A midword `a#b` stays literal (DREAM-112).
+    Mark expansions before quote removal; their runtime arguments are unknown.
+    """
+    punctuation = ";&|()<>\n"
+    word: list[str] = []
+    started = False
+    dynamic = False
+    other = False       # an expansion that is not a filename pattern: `$`, `{`
+    quote = ""
+    i = 0
+    while i < len(command):
+        char = command[i]
+        if char == "\\" and quote != "'":
+            if i + 1 == len(command):
+                raise ValueError("trailing shell escape")
+            following = command[i + 1]
+            if following == "\n":
+                i += 2  # shell line continuation contributes no word or separator
+                continue
+            if quote == '"' and following not in '$`"\\':
+                word.append("\\")  # double quotes retain non-special escapes
+            word.append(following)
+            started = True
+            i += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+            else:
+                word.append(char)
+                dynamic = dynamic or (quote == '"' and char == "$")
+                other = other or (quote == '"' and char == "$")
+            i += 1
+            continue
+        if char == "#" and not started:
+            yield _ShellToken("", comment=True)
+            end = command.find("\n", i)
+            i = len(command) if end < 0 else end
+            continue
+        if char in "'\"":
+            quote = char
+            started = True  # even '' is an operand
+            i += 1
+            continue
+        # Bash treats carriage return as a word character, not a blank. Treating
+        # it as whitespace can incorrectly turn a following # into a comment.
+        if char in " \t" or char in punctuation:
+            if started:
+                yield _ShellToken("".join(word), dynamic=dynamic, pattern_only=not other)
+                word, started, dynamic, other = [], False, False, False
+            if char in punctuation:
+                end = i + 1
+                while end < len(command) and command[end] in punctuation:
+                    end += 1
+                yield _ShellToken(command[i:end], operator=True)
+                i = end
+            else:
+                i += 1
+            continue
+        word.append(char)
+        dynamic = dynamic or char in "$*?[{"
+        other = other or char in "${"
+        started = True
+        i += 1
+    if quote:
+        raise ValueError("unclosed shell quote")
+    if started:
+        yield _ShellToken("".join(word), dynamic=dynamic, pattern_only=not other)
 
 
 def _shell_parts(command: str) -> list[list[str]]:
@@ -441,7 +675,9 @@ def _shell_parts(command: str) -> list[list[str]]:
     lexer = _shell_lexer(command)
     parts: list[list[str]] = [[]]
     for token in lexer:
-        if token and all(c in ";&|()\n" for c in token):
+        if token.comment:
+            continue
+        if token.operator and all(c in ";&|()\n" for c in token):
             parts.append([])
         else:
             parts[-1].append(token)
@@ -644,8 +880,10 @@ def _sandbox_auto_reason(command: str, workspace: Path, depth: int = 0) -> str:
 # (it can click and type in a real desktop window), checkpoint_restore (it rewrites project files), any other MCP
 # server's tools and every self-built tool -- all of them act outside the sandbox.
 _AUTO_BUILTINS = frozenset({"session_send", "library_create", "library_manage", "library_replace", "media_create",
+                            "craft_tools", "craft_call", "craft_close",
                             "register_assets", "unregister_assets", "save_as_template", "end_conversation",
-                            "computer_open", "computer_close"})
+                            "computer_open", "computer_close", "agent_start", "agent_message",
+                            "plan_gate"})       # DREAM-781: it starts one agent (a phase's verifier), as agent_start does
 
 
 def _static_shell_read(command: str) -> bool:
@@ -654,7 +892,7 @@ def _static_shell_read(command: str) -> bool:
         parts = _shell_parts(command)
     except ValueError:
         return False
-    if len(parts) != 1 or any(s in command for s in (*_SUBSTITUTION, ">", "<", "\n")):
+    if len(parts) != 1 or _has_shell_substitution(command) or any(s in command for s in (">", "<", "\n")):
         return False
     words = parts[0]
     if words[0] in {"ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg", "stat", "file", "echo", "true", "false"}:
@@ -663,12 +901,20 @@ def _static_shell_read(command: str) -> bool:
         "status", "diff", "log", "show", "ls-files", "rev-parse", "describe"}
 
 
+# Wrappers (especially env) must only pass their explicit validation below.
+# They cannot become unconditional reads after another wrapper is removed.
 _READ_VERBS = frozenset({
     "cd", "pwd", "ls", "cat", "head", "tail", "less", "more", "wc", "grep", "egrep", "fgrep", "rg",
-    "find", "stat", "file", "du", "df", "echo", "printf", "true", "false", "which", "type", "env",
+    "find", "stat", "file", "du", "df", "echo", "printf", "true", "false", "which", "type",
     "sort", "uniq", "cut", "tr", "diff", "cmp", "md5sum", "sha256sum", "basename", "dirname",
     "realpath", "readlink", "date", "nl", "column", "jq", "tree", "test", "[",
 })
+
+# DREAM-623: readers for which any number of file operands only reads and no option writes a file, so a filename
+# pattern among their operands cannot turn a read into a write. Deliberately short: no verb with a check of its
+# own (sort -o, uniq IN OUT, sed -i, find -delete ...), none that takes a program or a filter first (awk, jq).
+_PATTERN_READERS = frozenset({"ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "stat", "du",
+                              "md5sum", "sha256sum", "nl", "cut", "cmp", "diff", "echo"})
 
 
 def _options(args: list[str], short: str = "", short_value: str = "", long: frozenset = frozenset(),
@@ -895,24 +1141,49 @@ def shell_read_only(command: str) -> bool:
     redirection (> >> >| >& &> <>, 2>/dev/null included), substitution ($( ` <( >() or sudo makes the
     command not a read. Also used by the progress guard (fix #46) and the half-cost rounds (fix #17);
     never evidence of containment."""
-    if any(s in command for s in _SUBSTITUTION):
+    if _has_shell_substitution(command):
         return False                                 # a substitution runs a command of its own
     try:
         tokens = list(_shell_lexer(command))
         parts = _shell_parts(command)
     except ValueError:
         return False
-    if not parts or any(token and set(token) <= set(";&|()<>\n") and ">" in token for token in tokens):
+    if not parts or any((token.dynamic and not token.pattern_only) or token.comment
+                        or (token.operator and ">" in token) for token in tokens):
         return False                                 # `>` as a shell operator, not inside a quoted program
     for words in parts:
+        whole = words                               # as written: the wrapper and its options included
         verb = words[0]
-        if verb in {"env", "command", "nice", "time", "timeout"}:
+        if verb == "env":
             words = words[1:]
-            while words and (words[0].startswith("-") or "=" in words[0]) and verb in {"env", "timeout", "nice"}:
+            while words and words[0] in {"-i", "--ignore-environment"}:
                 words = words[1:]
+            if words and words[0] == "--":
+                words = words[1:]
+            while words and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", words[0]):
+                words = words[1:]
+            if not words or words[0].startswith("-"):
+                return False  # in particular env -S/--split-string can launch another command
+            verb = words[0]
+        elif verb in {"command", "nice", "time", "timeout"}:
+            words = words[1:]
+            while words and (words[0].startswith("-") or "=" in words[0]) and verb in {"timeout", "nice"}:
+                ended = words[0] == "--"            # DREAM-629: the word after `--` IS the command, dash or not
+                words = words[1:]
+                if ended:
+                    break
             if not words:
                 return False
             verb = words[0]
+        # DREAM-623: a filename pattern is an operand of a plain reader, or the command is not a read. (B133:
+        # `uniq *.txt` writes when the pattern matches two files; a pattern as the command runs anything.)
+        # DREAM-629: and only an operand. A word the shell expands in front of the command (a wrapper's option, an
+        # `env` assignment) or as the command decides what runs; `whole` still has those words.
+        before = len(whole) - len(words) + 1          # the wrapper words and the command itself
+        if any(getattr(word, "dynamic", False) for word in whole[:before]):
+            return False
+        if any(getattr(word, "dynamic", False) for word in words) and verb not in _PATTERN_READERS:
+            return False
         check = _READ_CHECKS.get(verb)
         if check is not None:
             if not check(words[1:]):
@@ -933,11 +1204,9 @@ def _bounded_output_cleanup(command: str, workspace: Path) -> bool:
     if any(s in command for s in (*_SUBSTITUTION, "\\\n", "\\\r\n")):
         return False
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
-        lexer.whitespace = " \t\r"
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-        if any(token in {"&", "||", "(", ")", "{", "}"} for token in tokens):
+        tokens = list(_shell_lexer(command))
+        if any(token.comment or (token.operator and token in {"&", "||", "(", ")"})
+               or token in {"{", "}"} for token in tokens):
             return False
         parts = _shell_parts(command)
     except ValueError:
@@ -1046,7 +1315,32 @@ def decide(
 
     # Read-only tools, and Dream editing its own memory, are free in every mode.
     if cap in AUTO_CAPS:
+        # DREAM-615: ...but for the few of them that can act on the outside world, which plan mode refuses.
+        if mode == "plan" and (why := _plan_refuses(tool_name)):
+            return "deny", why
         return "allow", ""
+
+    # These owner-session controls reach a bound host, not an arbitrary model or
+    # executable. Stop only cancels scoped work. Plan-mode children inherit the
+    # owner's current permission ceiling at every tool admission; orchestration
+    # itself must not prevent a read-only researcher from starting or stopping.
+    short = _short(tool_name)
+    if short not in _CUSTOM_NAMES:
+        if short in _SANDMAN:
+            # The same in every permission mode: Auto Sandman is the owner's approval for exactly this (the owner,
+            # 2026-11-22: [feedback]).
+            from . import sandman
+            if sandman.auto():
+                return 'allow', 'Auto Sandman is on'
+            return 'ask', 'Sandman: ask another of your models for help (uses that account)'
+        if short == 'program_execute':
+            return 'allow', 'isolated orchestration; each nested tool retains its own permissions'
+        if short == 'agent_stop':
+            return 'allow', 'stop this session-owned agent'
+        if mode == 'plan' and short in {'agent_start', 'agent_message', 'plan_gate'}:
+            if scoped and execution_scope.red_team:
+                return 'deny', 'agent delegation cannot broaden the target execution scope'
+            return 'allow', 'agent inherits the current plan-mode permission ceiling'
 
     if cap == WRITE:
         paths = _paths(tool_input, workspace)

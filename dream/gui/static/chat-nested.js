@@ -1,6 +1,6 @@
 /* The desktop page without its bars (DREAM-240 for Chat and Artifacts, DREAM-242 for every view; chat-nested.css
    hides them, as nested.css does in the Nested view). What the bars held sits under the composer: the model, Effort,
-   Vision and the internet switch as chips, the page's status, and a More menu (New chat, Controls, Council, Create, Context, Design,
+   Vision and the internet switch as chips, the page's status, and a More menu (New chat, Create, Context, Design,
    Checkpoints, Metrics). Every one mirrors the page's own control and clicks it, so there is one path and one truth
    for each. Beside an open preview the chat is a column with a resize edge: by pointer and by the arrow keys, bounded,
    remembered in this browser (the page is the same with storage refused). Presentation only. */
@@ -15,10 +15,10 @@
   // --- the chips: the work bar's Effort and Vision, the header's internet switch and status, mirrored -------------
   const mirror=(chip,source,sync)=>{ new MutationObserver(sync).observe(source,{childList:true,characterData:true,subtree:true,attributes:true}); sync(); chip.onclick=()=>source.click(); };
   const perf=$('perf'), before=n=>{ if(perf&&perf.parentNode===hint) hint.insertBefore(n,perf); else hint.append(n); };
-  for(const [id,theirs,title] of [['cn-model','dream-model','The model of this session. Click to open Council, where the main model changes between turns.'],['cn-effort','dream-effort','Reasoning effort for this session. Click to open Controls.'],['cn-vision','dream-vision','Image input for this session. Click to open Controls.']]){
+  for(const [id,theirs,title] of [['cn-model','dream-model','The model of this session. Click to choose the main model between turns.'],['cn-effort','dream-effort','Reasoning effort for this session. Click to open Controls.'],['cn-vision','dream-vision','Image input for this session. Click to open Controls.']]){
     const source=$(theirs); if(!source) continue;
     const chip=el('button','cn-chip',{type:'button',id,title}); before(chip);
-    mirror(chip,source,()=>{ chip.textContent=source.textContent; chip.hidden=/unreported$/i.test(source.textContent); });
+    mirror(chip,source,()=>{ chip.textContent=source.textContent; chip.hidden=id!=='cn-vision'&&/unreported$/i.test(source.textContent); if(id==='cn-vision'){chip.dataset.state=source.dataset.state||'unreported';chip.title=source.title;} });
   }
   const net=$('netpill');
   if(net){
@@ -39,10 +39,10 @@
   }
 
   // --- the More menu: a row clicks the page's own control; a click outside or Escape closes it ------------------
-  const MENU=[['New chat','studio-new'],['Controls','dream-controls-open'],['Council','dream-council-open'],['Create','dream-create-open'],
-    ['Context','dream-inspect-toggle'],['Design','studio-design'],['Checkpoints','studio-checkpoints'],['Metrics','railtoggle']];
+  const MENU=[['New chat','studio-new'],['Create','dream-create-open'],
+    ['Optimize prompt','dream-optimize-open'],['Context','dream-inspect-toggle'],['Design','studio-design'],['Checkpoints','studio-checkpoints'],['Metrics','railtoggle']];
   const menu=el('details','cn-menu',{id:'chat-menu'});
-  const summary=el('summary','cn-chip',{'aria-label':'More: new chat, controls, council, create, context, design, checkpoints, metrics',title:'More'}); summary.textContent='More';
+  const summary=el('summary','cn-chip',{'aria-label':'More: new chat, create, context, design, checkpoints, metrics',title:'More'}); summary.textContent='More';
   const list=el('div','cn-menu-list',{role:'menu'});
   for(const [label,id] of MENU){ const b=el('button','',{type:'button',role:'menuitem','data-proxy':id}); b.textContent=label; list.append(b); }
   menu.append(summary,list); before(menu);
@@ -114,7 +114,7 @@
     if(raf) return;
     raf=requestAnimationFrame(()=>{
       raf=0;
-      const on=wide.matches&&root.dataset.dreamView==='chat'&&root.classList.contains('dream-design')&&body.classList.contains('has-artifact');
+      const on=!body.classList.contains('chat-tools-open')&&wide.matches&&root.dataset.dreamView==='chat'&&root.classList.contains('dream-design')&&body.classList.contains('has-artifact');
       if(!on){ if(body.classList.contains('cn-column')){ body.classList.remove('cn-column'); body.style.removeProperty('--cn-foot-w'); body.style.removeProperty('--cn-foot-h'); } return; }
       const m=main.getBoundingClientRect(), f=footer.getBoundingClientRect(), sw=split.clientWidth;
       if(!m.width||!f.height) return;

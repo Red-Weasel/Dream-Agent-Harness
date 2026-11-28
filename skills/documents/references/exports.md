@@ -9,7 +9,7 @@ layouts, and write real slide content. Do not block on routine style choices.
 
 Use `show_html`, `get_webview_logs` and `multi_screenshot` to check representative
 slides, especially dense ones. Navigate with `goToSlide(0)`, `goToSlide(1)`, etc.
-Inspect captured images with `see` when vision is supported. Optional speaker notes
+Inspect captured images with `view_image` when vision is supported. Optional speaker notes
 are a string array in `<script type="application/json" id="speaker-notes">`.
 
 ## PDF

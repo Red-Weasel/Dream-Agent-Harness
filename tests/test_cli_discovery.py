@@ -207,7 +207,7 @@ async def test_main_cli_backend_spawns_the_fallback_file_that_was_found(home, tm
     events = [event async for event in backend.ask('ping')]
     await backend.disconnect()
 
-    assert [event.kind for event in events] == ['assistant_done', 'result']
+    assert [event.kind for event in events] == ['text_delta', 'assistant_done', 'result']   # text streams since DREAM-478
     assert (record / 'argv0').read_text() == find_cli('codex') == str(fake)
     # Options, sandbox and prompt are where they were; only the program is pinned.
     args = (record / 'args').read_text()
@@ -399,7 +399,7 @@ async def test_main_cli_backend_launches_an_nvm_cli_whose_node_the_launcher_path
     await backend.disconnect()
 
     # The turn completed: the kernel found a node for the `env node` script, and it was the one beside the CLI.
-    assert [event.kind for event in events] == ['assistant_done', 'result']
+    assert [event.kind for event in events] == ['text_delta', 'assistant_done', 'result']   # text streams since DREAM-478
     assert events[-1].data['is_error'] is False
     assert (record / 'program').read_text() == find_cli('codex') == str(cli)
     args = (record / 'args').read_text()

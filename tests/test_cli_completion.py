@@ -122,16 +122,15 @@ def fake_cli(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('wire,preserved', [
     (b'', []),
-    (_SESSION + _PARTIAL, ['assistant_done']),
+    (_SESSION + _PARTIAL, ['text_delta', 'assistant_done']),   # DREAM-478: the answer also streams
     (b'{broken json\n[]\nnull\n', []),
-    (_record({'type': 'turn.failed', 'error': {'message': 'fixture failure'}}), []),
     (_record({'type': 'unrecognized.provider.event'}), []),
     (_record({'type': 'item.started', 'item': {
         'type': 'command_execution', 'id': 'tool-1', 'command': 'fixture-only',
     }}) + _record({'type': 'item.completed', 'item': {
         'type': 'command_execution', 'id': 'tool-1', 'aggregated_output': 'partial evidence',
         'exit_code': 0,
-    }}) + _PARTIAL, ['tool_use', 'tool_result', 'assistant_done']),
+    }}) + _PARTIAL, ['tool_use', 'tool_result', 'text_delta', 'assistant_done']),
 ])
 async def test_zero_exit_without_terminal_evidence_is_error(fake_cli, wire, preserved):
     make, calls = fake_cli
@@ -151,13 +150,30 @@ async def test_zero_exit_without_terminal_evidence_is_error(fake_cli, wire, pres
         assert events[0].data.startswith('STATUS: DONE')
 
 
+@pytest.mark.parametrize('rc', [0, 1])
+async def test_turn_failed_ends_the_turn_as_an_error_carrying_the_reason(fake_cli, rc):
+    # DREAM-514: this record used to be dropped. Exit 0 then read as "no terminal result" and exit 1 as a bare
+    # "ChatGPT · Codex exited 1:", neither with the provider's reason. (It was a case of the test above.)
+    make, calls = fake_cli
+    backend, proc = make([_record({'type': 'turn.failed', 'error': {'message': 'fixture failure'}})], rc=rc)
+    events = [event async for event in backend.ask('fixture request')]
+    assert [event.kind for event in events] == ['error', 'result']
+    assert events[0].data == 'fixture failure'
+    final = events[1].data
+    assert final['is_error'] is True and final['subtype'] == 'error'
+    assert final['error'].startswith('fixture failure') and final['error'].count('fixture failure') == 1
+    assert ('exited 1' in final['error']) is (rc == 1)
+    assert proc.cleaned and backend._proc is None and len(calls) == 1
+    assert proc.terminations == proc.kills == 0
+
+
 @pytest.mark.parametrize('chunk_size,newline', [(1, True), (7, True), (19, False)])
 async def test_split_success_preserves_text_usage_and_session(fake_cli, chunk_size, newline):
     make, calls = fake_cli
     wire = _SESSION + _PARTIAL + (_SUCCESS if newline else _SUCCESS.rstrip(b'\n'))
     backend, proc = make([wire[i:i + chunk_size] for i in range(0, len(wire), chunk_size)])
     events = [event async for event in backend.ask('fixture request')]
-    assert [event.kind for event in events] == ['assistant_done', 'result']
+    assert [event.kind for event in events] == ['text_delta', 'assistant_done', 'result']
     assert events[-1].data['is_error'] is False
     assert events[-1].data['usage']['prompt_tokens'] == 11
     assert events[-1].data['usage']['completion_tokens'] == 7
@@ -183,7 +199,7 @@ async def test_nonzero_without_result_retains_bounded_stderr(fake_cli, stderr):
     make, calls = fake_cli
     backend, proc = make([_PARTIAL], rc=3, stderr=stderr)
     events = [event async for event in backend.ask('fixture request')]
-    assert [event.kind for event in events] == ['assistant_done', 'error']
+    assert [event.kind for event in events] == ['text_delta', 'assistant_done', 'error']
     assert events[-1].data == 'ChatGPT · Codex exited 3: ' + stderr.decode()[-800:]
     assert proc.cleaned and len(calls) == 1
 
@@ -200,14 +216,14 @@ async def test_missing_result_error_waits_for_owned_cleanup(fake_cli):
     task = asyncio.create_task(collect())
     try:
         await asyncio.wait_for(proc.wait_started.wait(), 1)
-        assert [event.kind for event in delivered] == ['assistant_done']
+        assert [event.kind for event in delivered] == ['text_delta', 'assistant_done']
         assert backend._proc is proc and not proc.cleaned
         proc.release_cleanup.set()
         await asyncio.wait_for(task, 1)
     finally:
         proc.release_cleanup.set()
         await asyncio.gather(task, return_exceptions=True)
-    assert [event.kind for event in delivered] == ['assistant_done', 'error']
+    assert [event.kind for event in delivered] == ['text_delta', 'assistant_done', 'error']
     assert backend._proc is None and proc.cleaned and len(calls) == 1
 
 

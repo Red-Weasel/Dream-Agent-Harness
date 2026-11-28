@@ -3,7 +3,8 @@ from copy import deepcopy
 from pathlib import Path
 import pytest
 from playwright.async_api import expect
-from test_deepsleep_ui import board_page, add
+from test_deepsleep_ui import board_page, add, sync
+from deepsleep_display import close_message_label, display, message_label, set_display, sync_workspace  # noqa: F401
 
 
 async def channel_setup(page,api):
@@ -18,8 +19,8 @@ async def channel_setup(page,api):
                     'receipts':[{'id':body['id']+target,'target':target,'state':'queued','result':'','error':''} for target in body['targets']]})
         await api.route(request)
     await page.route('**/api/deepsleep',route)
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await page.get_by_role('button',name='Show connections and delivery activity').click()
+    await sync(page)
+    await page.get_by_role('button',name='Message Board: show connections and delivery activity').click()
     return page.get_by_label('Board channel message',exact=True),page.get_by_role('button',name='Send board channel message')
 
 
@@ -34,7 +35,7 @@ async def test_channel_mentions_exact_receiver_result_failure_and_keyboard(board
     call=api.calls[-1];assert call['action']=='channel_send' and call['targets']==['node-2']
     assert call['prompt']=='@Codex Review the change' and call['id'].startswith('channel-')
     row=api.state['channel'][0];row['state']='completed';row['receipts'][0].update(state='completed',result='<b>Real recorded reply</b>')
-    await page.get_by_role('button',name='Refresh workspace').click()
+    await sync(page)
     await expect(page.locator('.ds-channel-history')).to_contain_text('<b>Real recorded reply</b>')
     assert await page.locator('.ds-channel-history b').count()==0
     await draft.fill('@Claude Keep this on failure');api.fail='channel_send';await send.click()
@@ -59,7 +60,7 @@ async def test_everyone_is_explicit_and_native_is_never_submitted(board_page):
     await expect(draft).to_have_value('')
     assert api.calls[-1]=={'action':'board_post','text':'No receiver'};count=len(api.calls)
     await draft.fill('@Gemini task');await send.click();assert len(api.calls)==count
-    await expect(page.locator('.ds-channel-status')).to_contain_text('reads the board')   # a native CLI (2026-10-10)
+    await expect(page.locator('.ds-channel-status')).to_contain_text('is a native CLI: type in its terminal')   # never submitted to
     await draft.fill('@G');await expect(page.get_by_role('button',name='Mention Gemini')).to_be_disabled()
     await draft.fill('@everyone Compare notes');await send.click()
     await expect(draft).to_have_value('')
@@ -81,10 +82,10 @@ async def test_channel_close_drag_full_height_and_no_link_autoopen(board_page,wi
     await expect(page.locator('.ds-activity')).to_be_hidden()
     source=page.locator('.ds-node').first
     await expect(source.get_by_label('Handoff receiver for Claude')).to_have_count(0)   # Forward selected text went (2026-10-10)
-    await page.get_by_role('button',name='Show connections and delivery activity').click()
+    await page.get_by_role('button',name='Message Board: show connections and delivery activity').click()
     await draft.fill('@everyone Check the shared task');await send.click();await expect(draft).to_have_value('')
     item=api.state['channel'][0];item['state']='failed';item['receipts'][0].update(state='completed',result='Source files inspected. The connection points use exact terminal IDs.');item['receipts'][1].update(state='failed',error='Receiver disconnected before accepting the task. Retry from its terminal after reconnecting.')
-    await page.get_by_role('button',name='Refresh workspace').click()
+    await sync(page)
     await expect(page.locator('.ds-channel-history')).to_contain_text('Receiver disconnected')
     panel=page.locator('.ds-activity');before=await panel.bounding_box()
     handle=page.get_by_role('button',name='Move board channel; arrow keys move, Home resets')
@@ -99,7 +100,7 @@ async def test_channel_close_drag_full_height_and_no_link_autoopen(board_page,wi
     Path('/tmp/dream284-ui-evidence').mkdir(exist_ok=True)
     await page.screenshot(path=f'/tmp/dream284-ui-evidence/board-channel-{width}.png')
     await handle.press('Escape');await expect(panel).to_be_hidden()
-    await expect(page.get_by_role('button',name='Show connections and delivery activity')).to_be_focused()
+    await expect(page.get_by_role('button',name='Message Board: show connections and delivery activity')).to_be_focused()
     assert not errors
 
 
@@ -107,7 +108,7 @@ async def test_mention_email_and_reserved_terminal_name_do_not_misroute(board_pa
     page,api,errors=board_page
     draft,send=await channel_setup(page,api)
     api.state['nodes'][0]['title']='everyone'
-    await page.get_by_role('button',name='Refresh workspace').click()
+    await sync(page)
     await expect(page.locator('.ds-node').first.locator('h2')).to_have_text('everyone')
     await draft.fill('@eve')
     await page.get_by_role('button',name='Mention everyone · node-1',exact=True).click()
@@ -126,8 +127,8 @@ async def test_broadcast_retry_keeps_original_id_and_receivers(board_page):
     await expect(page.locator('.ds-channel-status')).to_contain_text('Terminal is busy')
     attempt=deepcopy(api.calls[-1]);assert attempt['targets']==['node-1','node-2']
     api.state['nodes'][2]['profile']='dream'
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(page.get_by_role('button',name='Refresh workspace')).to_be_enabled()
+    await sync(page)
+    await expect(page.get_by_role('button',name='Sync workspace',include_hidden=True)).to_be_enabled()
     api.fail=None;await send.click();await expect(draft).to_have_value('')
     assert api.calls[-1]==attempt
     assert not errors
@@ -139,7 +140,7 @@ async def test_cleared_mention_resolves_current_name_without_stale_binding(board
     await draft.fill('@Cod');await page.get_by_role('button',name='Mention Codex',exact=True).click()
     await draft.fill('')
     api.state['nodes'][1]['title']='Research';api.state['nodes'][0]['title']='Codex'
-    await page.get_by_role('button',name='Refresh workspace').click()
+    await sync(page)
     await expect(page.locator('.ds-node').first.locator('h2')).to_have_text('Codex')
     await draft.fill('@Codex Current receiver');await send.click();await expect(draft).to_have_value('')
     assert api.calls[-1]['targets']==['node-1']
@@ -151,7 +152,7 @@ async def test_active_selected_mention_keeps_exact_id_after_rename(board_page):
     draft,send=await channel_setup(page,api)
     await draft.fill('@Cod');await page.get_by_role('button',name='Mention Codex',exact=True).click()
     api.state['nodes'][1]['title']='Research';api.state['nodes'][0]['title']='Codex'
-    await page.get_by_role('button',name='Refresh workspace').click()
+    await sync(page)
     await expect(page.locator('.ds-node').first.locator('h2')).to_have_text('Codex')
     await draft.type(' Keep the selected receiver');await send.click();await expect(draft).to_have_value('')
     assert api.calls[-1]['targets']==['node-2']
@@ -165,14 +166,14 @@ async def test_channel_draft_and_attempt_are_isolated_by_workspace(board_page):
     api.fail='channel_send';await draft.fill('@Codex Alpha draft');await send.click()
     await expect(page.locator('.ds-channel-status')).to_contain_text('Terminal is busy')
     attempt=deepcopy(api.calls[-1]);api.state['workspace']='/fixture/beta'
-    await page.get_by_role('button',name='Refresh workspace').click();await expect(draft).to_have_value('')
+    await sync(page);await expect(draft).to_have_value('')
     await draft.fill('@Claude Beta draft')
     api.state['workspace']='/fixture/alpha'
-    await page.get_by_role('button',name='Refresh workspace').click();await expect(draft).to_have_value('@Codex Alpha draft')
+    await sync(page);await expect(draft).to_have_value('@Codex Alpha draft')
     api.fail=None;await send.click();await expect(draft).to_have_value('')
     assert api.calls[-1]==attempt
     api.state['workspace']='/fixture/beta'
-    await page.get_by_role('button',name='Refresh workspace').click();await expect(draft).to_have_value('@Claude Beta draft')
+    await sync(page);await expect(draft).to_have_value('@Claude Beta draft')
     assert not errors
 
 
@@ -180,19 +181,19 @@ async def test_channel_poll_preserves_selected_text_and_closed_history_position(
     page,api,errors=board_page
     draft,send=await channel_setup(page,api)
     api.state['channel']=[{'id':str(i),'source':'owner','targets':['node-1'],'text':'Recorded message '+str(i)+'\n'+('Long recorded text. '*20),'state':'completed','receipts':[]} for i in range(15)]
-    await page.get_by_role('button',name='Refresh workspace').click()
+    await sync(page)
     history=page.locator('.ds-channel-history')
     await expect(history.locator('article')).to_have_count(15)
     await history.evaluate('(e)=>e.scrollTop=125')
     await history.locator('article').first.locator('p').evaluate('(e)=>{const r=document.createRange();r.selectNodeContents(e);const s=getSelection();s.removeAllRanges();s.addRange(r)}')
     selected=await page.evaluate('getSelection().toString()')
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(page.get_by_role('button',name='Refresh workspace')).to_be_enabled()
+    await sync(page)
+    await expect(page.get_by_role('button',name='Sync workspace',include_hidden=True)).to_be_enabled()
     assert await page.evaluate('getSelection().toString()')==selected
     assert await history.evaluate('(e)=>e.scrollTop')==125
     await page.get_by_role('button',name='Close board channel').click()
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(page.get_by_role('button',name='Refresh workspace')).to_be_enabled()
-    await page.get_by_role('button',name='Show connections and delivery activity').click()
+    await sync(page)
+    await expect(page.get_by_role('button',name='Sync workspace',include_hidden=True)).to_be_enabled()
+    await page.get_by_role('button',name='Message Board: show connections and delivery activity').click()
     assert await history.evaluate('(e)=>e.scrollTop')==125
     assert not errors

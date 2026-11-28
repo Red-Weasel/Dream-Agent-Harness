@@ -9,6 +9,10 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 PermissionCallback = Callable[[str, dict[str, Any]], Awaitable[bool]]
 
 
+class ProviderDisconnectedError(RuntimeError):
+    """The provider connection ended; recovery must not replay a request."""
+
+
 @dataclass
 class Event:
     """A rendered event from the agent's turn, consumed by the TUI and memory logging."""
@@ -45,6 +49,11 @@ class Backend:
     callback, then logs whatever the backend yields."""
 
     provider_label: str = "backend"
+    supports_reconnect: bool = False
+
+    async def reconnect(self, *, allow_fresh: bool = False) -> dict[str, Any]:
+        """Explicit owner recovery, never prompt submission or automatic retry."""
+        raise ValueError("This backend does not support reconnect. Start a new session explicitly.")
 
     async def connect(self) -> None:  # pragma: no cover - interface
         raise NotImplementedError

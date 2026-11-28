@@ -1,4 +1,6 @@
-"""Lucid Control (DREAM-183): one place for the files that shape what Dream knows and how it answers."""
+"""Memories (DREAM-183): one place for the files that shape what Dream knows and how it answers."""
+from pathlib import Path
+
 import httpx
 import pytest
 
@@ -6,9 +8,6 @@ from dream import config
 from dream.core import settings
 from dream.gui.bus import EventBus
 from dream.gui.server import StudioServer
-
-pytestmark = pytest.mark.asyncio
-
 
 @pytest.fixture
 def lucid(tmp_path, monkeypatch):
@@ -124,13 +123,16 @@ async def test_the_lucid_control_page_shows_the_board_edits_a_file_and_picks_a_s
             errors = []
             page.on("pageerror", lambda e: errors.append(str(e)))
             await page.goto(url.replace("/#", "/?companion=1#"))
-            await expect(page.locator("#dream-nav-memory")).to_contain_text("Lucid Control")
+            await expect(page.locator("#dream-nav-memory")).to_contain_text("Memories")
             await page.locator("#dream-nav-memory").click()
             lucid = page.locator("#dream-memory-page")
-            await expect(lucid.locator("h1")).to_have_text("Lucid Control")
+            await expect(lucid.locator("h1")).to_have_text("Memories")
             await expect(lucid.locator(".lucid-column")).to_have_count(2)
             await expect(lucid.locator(".lucid-file")).to_have_count(7)
             await expect(lucid.locator(".lucid-style")).to_have_count(5)
+            screenshots = Path(__file__).resolve().parents[1] / "artifacts/dream-lucid-schema-review-20261019"
+            screenshots.mkdir(parents=True, exist_ok=True)
+            await page.screenshot(path=str(screenshots / f"memories-{width}.png"))
             overflow = await page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
             assert not overflow
             # the easter egg shows its weasel facts, never its text
@@ -146,7 +148,7 @@ async def test_the_lucid_control_page_shows_the_board_edits_a_file_and_picks_a_s
             await lucid.locator(".lucid-editor button", has_text="Save").click()
             await expect(lucid.locator(".library-status")).to_contain_text("Saved")
             assert (root / "INSTRUCTIONS.md").read_text() == "Plain English, please.\n"
-            await lucid.locator(".lucid-editor button", has_text="Back to Lucid Control").click()
+            await lucid.locator(".lucid-editor button", has_text="Back to Memories").click()
             await expect(lucid.locator(".lucid-board")).to_be_visible()
             # a read-only file cannot be edited
             await lucid.locator(".lucid-file[data-key='project/claude-md']").click()
@@ -321,7 +323,7 @@ async def test_typing_during_a_save_stays_unsaved_and_a_late_board_never_replace
                 dialogs.append(dialog.message)
                 await dialog.dismiss()
             page.on("dialog", dismiss)
-            await lucid.locator(".lucid-editor button", has_text="Back to Lucid Control").click()
+            await lucid.locator(".lucid-editor button", has_text="Back to Memories").click()
             await expect(editor).to_have_value("AB")                     # the unsaved B asked first, and stayed
             assert dialogs and "unsaved" in dialogs[0]
             # a board answer that arrives after an editor opened does not replace it
@@ -348,7 +350,8 @@ def test_new_files_get_owner_only_globally_and_ordinary_modes_in_the_project(luc
     lucid_routes.save("global", "instructions", {"text": "mine", "stamp": None})
     lucid_routes.save("project", "plan", {"text": "plan", "stamp": None})
     assert (os.stat(root / "INSTRUCTIONS.md").st_mode & 0o777) == 0o600
-    umask = os.umask(0o022); os.umask(umask)
+    umask = os.umask(0o022)
+    os.umask(umask)
     assert (os.stat(ws / "PLAN.md").st_mode & 0o777) == 0o666 & ~umask
 
 
@@ -411,7 +414,7 @@ async def test_the_memories_column_groups_this_project_first(page_server):
                 "THIS PROJECT · ROCKET", "EVERYWHERE", "FALCON"] or \
                 [t.split(" (")[0].lower() for t in await groups.all_inner_texts()][:3] == [
                 "this project · rocket", "everywhere", "falcon"]
-            await page.get_by_label("Filter lucid control").select_option("current")
+            await page.get_by_label("Filter memories").select_option("current")
             await expect(page.locator("#dream-memory-page .memory-row")).to_have_count(1)
             await browser.close()
     finally:
@@ -696,9 +699,10 @@ async def test_the_effective_context_panel_reads_on_refresh_only_and_shows_every
             # below the two columns, before the response styles
             order = await page.evaluate("[...document.querySelector('.lucid-board').children].map(n =>"
                                         " n.classList.contains('lucid-column') ? 'column' :"
+                                        " n.classList.contains('lucid-live-context') ? 'live' :"
                                         " n.classList.contains('lucid-context') ? 'context' :"
                                         " n.querySelector('.lucid-style-grid') ? 'styles' : 'other')")
-            assert order == ["column", "column", "context", "styles"]
+            assert order == ["column", "column", "live", "context", "styles"]
             await expect(lucid.locator(".lucid-file")).to_have_count(7)
             await page.wait_for_timeout(400)
             assert calls == []                                    # nothing is read until the owner asks
@@ -748,7 +752,7 @@ async def test_the_effective_context_panel_reads_on_refresh_only_and_shows_every
             async def accept(dialog):
                 await dialog.accept()
             page.on("dialog", accept)
-            await lucid.locator(".lucid-editor button", has_text="Back to Lucid Control").click()
+            await lucid.locator(".lucid-editor button", has_text="Back to Memories").click()
             await expect(panel.locator("h2")).to_have_text("Effective context")
             state["hold"] = asyncio.Event()
             await panel.locator(".lucid-context-refresh").click()
@@ -940,7 +944,9 @@ async def test_the_effective_context_panel_never_shows_one_sessions_context_unde
             state["hold"].set()
             await page.wait_for_timeout(400)
             await expect(status).not_to_contain_text("LATE-ERROR-TEXT")
-            await expect(status).to_have_attribute("data-error", "false")
+            await expect(status).to_contain_text("Not read yet")
+            await expect(status).not_to_have_attribute("data-error", "true")
+            await expect(panel.locator("select, details")).to_have_count(0)
             state["hold"], state["fail"] = None, False
             # 7. an editor with unsaved text is never replaced by a late answer or by a session change
             state["session"] = "sess-C"

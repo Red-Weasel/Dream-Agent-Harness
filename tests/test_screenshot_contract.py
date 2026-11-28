@@ -155,11 +155,11 @@ async def test_capture_guidance_matches_session_image_input(monkeypatch, tmp_pat
     assert not result.get('is_error')
     assert 'not visual evidence' in text
     if multimodal:
-        assert 'Call `see`' in text
-        assert 'tool_schema(name="see")' in text
+        assert 'Call `view_image`' in text
+        assert 'tool_schema(name="view_image")' in text
     else:
         assert 'image input is disabled' in text
-        assert 'Call `see`' not in text
+        assert 'Call `view_image`' not in text
 
 
 async def test_disabled_see_refuses_before_resolving_private_file(monkeypatch, tmp_path):
@@ -169,7 +169,7 @@ async def test_disabled_see_refuses_before_resolving_private_file(monkeypatch, t
         raise AssertionError('Disabled image input must not read the requested path')
     monkeypatch.setattr(vision, '_resolve', forbidden)
     with bind_context(SimpleNamespace(workspace=tmp_path, multimodal=False)):
-        result = await vision.see.handler({'path': 'private.png'})
+        result = await vision.view_image.handler({'path': 'private.png'})
     assert result.get('is_error') is True
     assert 'disabled' in result['content'][0]['text']
 
@@ -191,5 +191,5 @@ async def test_user_view_guidance_matches_session_image_input(monkeypatch, tmp_p
     text = result['content'][0]['text']
     assert not result.get('is_error')
     assert 'not visual evidence' in text
-    assert ('Call `see`' in text) is multimodal
+    assert ('Call `view_image`' in text) is multimodal
     assert ('image input is disabled' in text) is (not multimodal)

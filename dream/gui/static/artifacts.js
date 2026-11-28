@@ -28,6 +28,11 @@
   history.type = 'button'; history.title = 'Registered media outputs of this workspace';
   history.onclick = () => $('dream-output-history')?.click();
   head.append(history);
+  const board = el('button', 'art-history', 'Design board');
+  board.type = 'button'; board.id = 'art-design-board';
+  board.title = 'Arrange artifacts and edit cards, text and layouts';
+  board.onclick = () => window.DreamDesignBoard?.open();
+  head.append(board);
   const list = $('art-home-list');
   let library = {session: [], earlier: []}, loading = false, again = false, timer = 0;
 
@@ -145,8 +150,41 @@
       dl.setAttribute('download', '');
       acts.append(dl);
     }
+    const addBoard = el('button', null, 'Add to design board');
+    addBoard.type = 'button';
+    addBoard.onclick = () => addReference(a, said);
+    acts.append(addBoard);
     return acts;
   }
+  async function addReference(a, said) {
+    try {
+      const added = await window.DreamDesignBoard?.addReference({key: a.key, title: String(a.title || 'Artifact').slice(0, 200),
+        kind: a.kind, ...(a.id ? {id: a.id} : {}), ...(a.old && a.session ? {session: a.session} : {}),
+        ...(a.path && !a.path.startsWith('/') ? {path: a.path} : {}), version: String(versionOf(a))});
+      if(added) window.DreamDesignBoard.setDocked(true);
+    } catch(error) { said.textContent = error.message || 'Could not add this artifact to the board.'; }
+  }
+  const viewerBoard = el('button', 'artmode', 'Add to board');
+  viewerBoard.id = 'artifact-design-board'; viewerBoard.type = 'button';
+  viewerBoard.title = 'Keep a reference to this artifact on your design board';
+  viewerBoard.onclick = () => { const a = artifacts.get(artOpen); if(a) addReference(a, $('artnote')); };
+  $('artmenu').append(viewerBoard);       // DREAM-672: last of the bar's actions; in the More menu on a narrow bar
+  window.addEventListener('dream:design-open-artifact', event => {
+    const ref = event.detail?.ref;
+    const artifact = ref && (artifacts.get(ref.key) || earlier.get(ref.key));
+    if(!artifact){
+      event.preventDefault();
+      if(event.detail) event.detail.error = 'This artifact is not in the current repository library. Open Artifacts to refresh it.';
+      return;
+    }
+    window.DreamDesignBoard?.close();
+    if(!document.getElementById('design-board')?.hidden){
+      event.preventDefault();
+      if(event.detail) event.detail.error = 'Finish saving or keep your board open before opening this artifact.';
+      return;
+    }
+    open(artifact, true);
+  });
   const versionOf = a => a.id ? (a.vn || 1) : a.versions.length || 1;
   const stamp = a => a.at > 0 ? a.at : Date.now() / 1000;   // what this page made and the registry has not dated is of now
   const metaText = a => view === 'grid'
@@ -230,6 +268,9 @@
       const none = el('div', 'art-none');
       if(!all.length){
         none.append(el('h2', null, 'Nothing built yet'), el('p', null, 'Ask Dream to build a page, write a report, or make an image, a video or a document. Each one opens beside the chat as it is built and is kept here with its versions.'));
+        const chat=el('button','art-clear','Go to Chat');chat.type='button';
+        chat.onclick=()=>{window.DreamWorkspace.navigate('chat');$('input').focus();};
+        none.append(chat);
       } else {
         const label = KINDS.find(k => k[0] === kind)[1], clear = el('button', 'art-clear', 'Clear');
         none.append(el('h2', null, 'Nothing matches'),

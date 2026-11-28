@@ -1,0 +1,11 @@
+{
+  "format": "dream-skill/v1",
+  "name": "blindspot-pass",
+  "version": "1.0.0",
+  "portable": true,
+  "capabilities": [
+    "read_file",
+    "grep",
+    "run_bash"
+  ]
+}

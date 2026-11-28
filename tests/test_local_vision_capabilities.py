@@ -8,14 +8,14 @@ import pytest
 from dream.core.backends.openai_compat import OpenAICompatBackend
 from dream.core.providers import get_provider
 from dream.tools.context import ToolContext, bind_context
-from dream.tools.vision import see
+from dream.tools.vision import view_image
 from test_compaction import _FakeClient, _tool_round, _text_round
 
 
 def backend(enabled):
     return OpenAICompatBackend(
         provider=replace(get_provider('machx'), multimodal=enabled, base_url='http://fixture.invalid/v1'),
-        model='fixture-vision-model', system_prompt='Fixture', tools=[see],
+        model='fixture-vision-model', system_prompt='Fixture', tools=[view_image],
         permission_cb=None)
 
 
@@ -26,13 +26,13 @@ async def test_actual_see_handler_reaches_http_only_with_explicit_image_configur
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF5kAAAAASUVORK5CYII=')
     (tmp_path / 'fixture.png').write_bytes(pixels)
     b = backend(enabled)
-    b._client = _FakeClient([_tool_round('see', json.dumps({'path': 'fixture.png'})), _text_round()])
+    b._client = _FakeClient([_tool_round('view_image', json.dumps({'path': 'fixture.png'})), _text_round()])
     with bind_context(ToolContext(None, None, None, 'fixture', workspace=tmp_path, multimodal=enabled)):
         events = [event async for event in b.ask('Inspect fixture.png')]
     assert events
     names = {t['function']['name'] for t in b._client.payloads[0].get('tools', [])}
-    assert ('see' in names) is enabled
-    assert ('see' in b.tools_by_name) is enabled
+    assert ('view_image' in names) is enabled
+    assert ('view_image' in b.tools_by_name) is enabled
     parts = [part for message in b._client.payloads[1]['messages']
              if isinstance(message.get('content'), list) for part in message['content']]
     images = [part for part in parts if part.get('type') == 'image_url']
@@ -54,7 +54,7 @@ async def test_disabled_see_refuses_before_resolving_private_path(monkeypatch):
         pytest.fail('A disabled image tool must not resolve or read the requested path')
     monkeypatch.setattr(vision, '_resolve', forbidden)
     b = backend(False)
-    result, failed = await b._exec_tool('See', {'path': '/private/canary.png'})
+    result, failed = await b._exec_tool('View_Image', {'path': '/private/canary.png'})
     assert failed
     assert 'image input' in result.lower()
     assert 'not inspected' in result.lower()
@@ -63,7 +63,7 @@ async def test_disabled_see_refuses_before_resolving_private_path(monkeypatch):
 
 @pytest.mark.parametrize('declared,override,expected', [
     (True, None, True), (False, None, False), (None, None, False),
-    ('true', None, False), (True, False, False), (False, True, True),
+    ('true', None, False), (True, False, False), (False, True, False),
 ])
 async def test_connect_applies_declared_architecture_support_without_claiming_readiness(
         monkeypatch, declared, override, expected):
@@ -85,7 +85,7 @@ async def test_connect_applies_declared_architecture_support_without_claiming_re
             pass
     monkeypatch.setattr(openai_compat.httpx, 'AsyncClient', lambda **kwargs: Client())
     await b.connect()
-    assert ('see' in b.tools_by_name) is expected
+    assert ('view_image' in b.tools_by_name) is expected
     assert b.provider.multimodal is expected
     assert b.capability_status()['vision']['known'] is (type(declared) is bool)
     if type(declared) is bool:
@@ -107,7 +107,7 @@ async def test_launch_declaration_connects_see_and_forwards_pixels_in_actual_htt
             return httpx.Response(200, json={'default_generation_settings': {'n_ctx': 32768}})
         assert request.url.path == '/v1/chat/completions'
         payloads.append(json.loads(request.content))
-        lines = _tool_round('see', '{"path":"fixture.png"}') if len(payloads) == 1 else _text_round()
+        lines = _tool_round('view_image', '{"path":"fixture.png"}') if len(payloads) == 1 else _text_round()
         return httpx.Response(200, text='\n\n'.join(lines) + '\n\n',
                               headers={'content-type': 'text/event-stream'})
     client = httpx.AsyncClient
@@ -117,11 +117,11 @@ async def test_launch_declaration_connects_see_and_forwards_pixels_in_actual_htt
     monkeypatch.setattr(openai_compat.httpx, 'AsyncClient', FixtureClient)
     with session_options({}, 'fixture-vision-model', capabilities={'features': {'vision': True}}):
         b = backend(False)
-    assert 'see' not in b.tools_by_name
+    assert 'view_image' not in b.tools_by_name
     await b.connect()
     with bind_context(ToolContext(None, None, None, 'fixture', workspace=tmp_path, multimodal=True)):
         [event async for event in b.ask('Inspect fixture.png')]
-    assert 'see' in {t['function']['name'] for t in payloads[0]['tools']}
+    assert 'view_image' in {t['function']['name'] for t in payloads[0]['tools']}
     images = [part for message in payloads[1]['messages'] if isinstance(message.get('content'), list)
               for part in message['content'] if part.get('type') == 'image_url']
     assert images == [{'type': 'image_url', 'image_url': {
@@ -130,7 +130,7 @@ async def test_launch_declaration_connects_see_and_forwards_pixels_in_actual_htt
     visual = next(message for message in b.messages if isinstance(message.get('content'), list))
     visual['content'].append({'type': 'text', 'text': 'Preserve neighboring task text.'})
     await b.set_model('different-model')
-    assert not b.provider.multimodal and 'see' not in b.tools_by_name
+    assert not b.provider.multimodal and 'view_image' not in b.tools_by_name
     assert not b.capability_status()['vision']['known']
     assert get_provider('machx').multimodal is False
     with bind_context(ToolContext(None, None, None, 'fixture', workspace=tmp_path, multimodal=False)):
@@ -151,7 +151,7 @@ async def test_conflicting_declarations_do_not_enable_images():
     b._configure_tool_images()
     assert not b.provider.multimodal
     assert b.capability_status()['vision']['source'] == 'conflicting reports'
-    assert 'see' not in b.tools_by_name
+    assert 'view_image' not in b.tools_by_name
 
 
 async def test_image_only_history_becomes_explicit_omission_on_disabled_switch():

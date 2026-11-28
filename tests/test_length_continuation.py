@@ -184,16 +184,19 @@ async def test_an_owner_stop_right_after_the_notice_stops_the_turn_before_the_re
 
 async def test_the_pane_is_told_whose_note_it_is(tmp_path):
     """No new renderer: the notice's receipts carry origin dream:length, which the pane's steeringNotice (the #76
-    path) shows as "Dream's own note, not from you: ..." in the dream-note style; what happened is a `system` line,
-    Dream's like every harness line."""
+    path) shows as Dream's note in the dream-note style; what happened is a `system` line, Dream's like every
+    harness line. Since DREAM-500 (the owner asked to see WHAT Dream adds, not staging chatter) a note Dream wrote
+    carries its text in the receipt and the pane shows that text once, when it is sent."""
     rows, receipts = [], []
     b = _chat_backend(tmp_path, [_cut_round(), _text_round("done")], rows, receipts)
     events = [ev async for ev in b.ask("Build the car")]
     assert [r["status"] for r in receipts] == ["pending", "included", "submitted"]
-    assert {r["origin"] for r in receipts} == {"dream:length"} and all("text" not in r for r in receipts)
+    assert {r["origin"] for r in receipts} == {"dream:length"}
+    assert all(r["text"].startswith("[Dream] Your last reply reached") for r in receipts)   # what was added, in full
     source = GUI.read_text("utf-8")
     assert "receipt.origin.startsWith('dream:')" in source            # every dream: origin is Dream's note
-    assert "sysline(`${who}, not from you: ${said}`" in source and '|| "Dream\'s own note"' in source
+    assert "(added to the model, not from you): ${body}" in source and '|| "Dream\'s own note"' in source
+    assert "receipt.status === 'submitted'" in source                 # shown once, when sent: no staging lines
     told = [e.data for e in events if e.kind == "system" and "automatic continuation" in e.data]
     assert len(told) == 1 and "output ceiling" in told[0] and "nothing ran" in told[0]
     assert "discarded" not in told[0]              # a prose cut stays in the history: the call did not run

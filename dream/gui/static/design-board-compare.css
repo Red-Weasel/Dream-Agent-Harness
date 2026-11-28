@@ -1,0 +1,40 @@
+/* Comparison uses the board's dialog, field and button vocabulary. */
+.db-task-dialog.db-compare-dialog{width:min(1220px,calc(100vw - 28px));max-width:calc(100vw - 28px)}
+.dbc-stamp,.dbc-summary{font-size:13px;color:#eadce8;overflow-wrap:anywhere}
+.dbc-controls{display:grid;grid-template-columns:1fr 1fr;gap:0 18px;align-items:end}
+.dbc-controls>.db-field{min-width:0}.dbc-controls>button{justify-self:start;margin-bottom:14px;min-height:34px}
+.dbc-controls input,.dbc-controls select{width:100%;min-width:0;box-sizing:border-box}
+.dbc-controls [hidden]{display:none!important}
+.dbc-status{color:#d7c8d7;min-height:1.5em;overflow-wrap:anywhere}
+.dbc-panes{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;margin:16px 0}
+.dbc-pane{min-width:0;border:1px solid var(--db-line,#514050);border-radius:8px;overflow:hidden;background:#1d1820}
+.dbc-pane h3{margin:0;padding:9px 12px;border-bottom:1px solid var(--db-line,#514050);font-size:13px;font-weight:500;color:#e5d9e5}
+.dbc-view{position:relative;overflow:auto;min-height:140px;max-height:520px;background:#0e0c11;overscroll-behavior:contain}
+.dbc-view:focus-visible{outline:2px solid var(--db-accent,#f0609e);outline-offset:-3px}
+.dbc-canvas{position:absolute;top:0;left:0;transform-origin:top left;overflow:hidden}
+.dbc-canvas>.db-surface{margin:0;max-width:none;box-sizing:border-box}
+.dbc-canvas>iframe{display:block;border:0;background:#fff;max-width:none}
+.dbc-canvas>img{display:block;width:100%;height:100%;object-fit:contain;background:#0e0c11}
+.dbc-empty{padding:18px;max-width:50ch}
+.dbc-warnings{overflow-wrap:anywhere}.dbc-warnings:empty{display:none}
+.dbc-findings{max-height:350px;overflow:auto;border-top:1px solid var(--db-line,#514050);margin-bottom:18px}
+.dbc-finding{border-bottom:1px solid var(--db-line,#514050);padding:9px 0;overflow-wrap:anywhere}
+.dbc-finding summary{cursor:pointer;font-size:13px;color:#e8dce8;min-height:24px}
+.dbc-finding summary:focus-visible{outline:2px solid var(--db-accent,#f0609e);outline-offset:2px}
+.dbc-finding table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px;table-layout:fixed}
+.dbc-finding th,.dbc-finding td{text-align:left;padding:7px;border-top:1px solid var(--db-line,#514050);overflow-wrap:anywhere;vertical-align:top}
+.dbc-finding th,.dbc-changes th{font-weight:500;color:#d2bed0}.dbc-finding td,.dbc-changes td{color:#eee4ec;font-variant-numeric:tabular-nums}
+.dbc-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.db-compare-dialog textarea{box-sizing:border-box;width:100%;resize:vertical;min-height:65px}
+@media(max-width:760px){.dbc-controls,.dbc-panes{grid-template-columns:minmax(0,1fr)}.dbc-controls{gap:0}.dbc-panes{gap:12px}.db-task-dialog.db-compare-dialog{width:calc(100vw - 24px)}.dbc-finding th,.dbc-finding td{padding:5px}.dbc-view{max-height:360px}}
+.dbc-selection{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:12px 0}
+.dbc-selection button,.dbc-followup>button{min-height:34px}.dbc-selection>.db-hint{flex:1 1 180px;margin:0}
+.dbc-finding input[type=checkbox]{width:18px;height:18px;accent-color:var(--db-accent,#f0609e);cursor:pointer}
+.dbc-finding th:first-child,.dbc-finding td:first-child{width:32px}
+.dbc-followup{border:1px solid var(--db-line,#514050);padding:12px;border-radius:8px;margin:14px 0;min-width:0}
+.dbc-followup[hidden]{display:none}.dbc-followup h3{font-size:14px;margin:0 0 8px}.dbc-followup p{overflow-wrap:anywhere}
+.dbc-changes{overflow:auto;max-height:360px}.dbc-changes table{border-collapse:collapse;width:100%;font-size:12px;table-layout:fixed}
+.dbc-changes th,.dbc-changes td{padding:7px;border-top:1px solid var(--db-line,#514050);text-align:left;overflow-wrap:anywhere;vertical-align:top}
+.dbc-changes th:first-child{width:27%}.dbc-progress-summary{font-size:13px;color:#eadce8}
+.dbc-selection button:focus-visible,.dbc-followup button:focus-visible,.dbc-finding input:focus-visible{outline:2px solid var(--db-accent,#f0609e);outline-offset:3px}
+@media(max-width:760px){.dbc-selection>.db-hint{flex-basis:100%;order:-1}.dbc-changes th,.dbc-changes td{padding:5px}.dbc-followup{padding:8px}}

@@ -30,8 +30,8 @@ async def test_uploaded_file_reaches_agent_and_retained_chat(server):
         response = await client.post('/api/prompt', json={'prompt': 'What is the codename?', 'attachments': [file['id']]})
         assert response.status_code == 200
         assert file['path'] in prompts[0] and 'read_file' in prompts[0]
-        assert 'Use see for visual content' in prompts[0]
-        assert 'view_image' not in prompts[0]
+        assert 'Use view_image for visual content' in prompts[0]
+        assert 'Use see for visual content' not in prompts[0]
         events = srv.bus.conversation.snapshot()['events']
         assert 'notes.txt' in events[-1]['data']
         assert 'read_file' not in events[-1]['data']
@@ -90,7 +90,7 @@ async def test_uploaded_image_is_visible_from_selected_workspace(server):
     import io
     from PIL import Image
     from dream.tools.context import ToolContext, bind_context
-    from dream.tools.vision import see
+    from dream.tools.vision import view_image
     srv, _, ws = server
     buffer = io.BytesIO()
     Image.new('RGB', (2, 2), 'red').save(buffer, format='PNG')
@@ -100,7 +100,7 @@ async def test_uploaded_image_is_visible_from_selected_workspace(server):
         result = await client.post('/api/upload?name=sample.png', content=data)
         assert result.status_code == 200
     with bind_context(ToolContext(None, None, None, 'image-test', workspace=ws)):
-        output = await see.handler({'path': result.json()['path']})
+        output = await view_image.handler({'path': result.json()['path']})
     assert not output.get('is_error'), output
     assert base64.b64decode(output['content'][0]['data']) == data
 
@@ -108,14 +108,14 @@ async def test_uploaded_image_is_visible_from_selected_workspace(server):
 async def test_missing_workspace_image_cannot_read_another_workspace(server, monkeypatch, tmp_path_factory):
     from dream import config
     from dream.tools.context import ToolContext, bind_context
-    from dream.tools.vision import see
+    from dream.tools.vision import view_image
     _, _, ws = server
     other = tmp_path_factory.mktemp('other-images')
     (other / 'uploads').mkdir()
     (other / 'uploads' / 'sample.png').write_bytes(b'other workspace image')
     monkeypatch.setattr(config, 'ROOT', other)
     with bind_context(ToolContext(None, None, None, 'image-test', workspace=ws)):
-        output = await see.handler({'path': 'uploads/sample.png'})
+        output = await view_image.handler({'path': 'uploads/sample.png'})
     assert output.get('is_error'), output
 
 

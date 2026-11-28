@@ -101,6 +101,12 @@ def studio(tmp_path):
         headers = {"x-dream-token": server.token}
 
         def call(payload, status=200):
+            if payload.get("action") == "settings_save":
+                current = client.post("/api/control", headers=headers, json={"action": "settings_get"})
+                assert current.status_code == 200, current.text
+                identity = current.json()["result"]
+                payload = {"expected_workspace": identity["workspace"],
+                           "expected_session_id": identity["session_id"], **payload}
             # The body is sent as a browser would send it -- JSON with non-ASCII escaped (a lone surrogate travels as
             # the six characters \udfff); httpx's own json= cannot UTF-8-encode such a value and would fail client-side.
             reply = client.post("/api/control", headers={**headers, "content-type": "application/json"},
@@ -154,8 +160,11 @@ def test_an_unknown_role_name_with_escapes_never_reaches_a_terminal_raw(workspac
     out = app.renderer.console.file.getvalue()
     assert "PWNED" in out and not _raw(out)
     view = settings_panel.view(provider="machx", model=None)
-    row = next(r for r in _rows(view).values() if "PWNED" in r["key"])
-    assert not _raw(row["label"]) and not _raw(json.dumps(row, ensure_ascii=False))
+    # Role controls moved out of Preferences; hiding a row must not delete the
+    # underlying unknown role, whose CLI/runtime diagnostics were checked above.
+    assert not any(key.startswith("roles.") for key in _rows(view))
+    assert settings.read()["roles"][HOSTILE] == {"model": "m"}
+    assert not _raw(json.dumps(view, ensure_ascii=False))
     assert not any(_raw(w) for w in view["warnings"])
 
 
@@ -233,6 +242,7 @@ def _started_app(monkeypatch, tmp_path, provider, backend):
 
     class Engine:
         store = SimpleNamespace(top_memories=lambda limit: [])
+        session_id = "settings-note-fixture"
 
         def __init__(self):
             self.provider, self.model, self.provider_label, self.backend = get_provider(provider), LEAD, provider, backend

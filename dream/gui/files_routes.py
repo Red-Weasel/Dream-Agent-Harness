@@ -70,10 +70,12 @@ def read(roots: dict[str, Path], root: str, rel: str) -> dict:
     base, target = _resolve(roots, root, rel)
     if not target.is_file():
         raise FileNotFoundError(rel)
-    data = target.read_bytes()[:MAX_READ + 1]
+    with target.open("rb") as fh:                 # DREAM-571: what is shown, not the whole file
+        data = fh.read(MAX_READ + 1)
+    size = target.stat().st_size
     if b"\x00" in data[:8192]:
-        return {"root": root, "path": rel, "binary": True, "size": target.stat().st_size, "text": ""}
-    return {"root": root, "path": rel, "binary": False, "size": target.stat().st_size,
+        return {"root": root, "path": rel, "binary": True, "size": size, "text": ""}
+    return {"root": root, "path": rel, "binary": False, "size": size,
             "truncated": len(data) > MAX_READ, "text": data[:MAX_READ].decode("utf-8", errors="replace")}
 
 

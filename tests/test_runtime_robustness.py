@@ -165,8 +165,9 @@ async def test_oversized_stdout_line_is_streamed_not_fatal(tmp_path, monkeypatch
 
     events = [e async for e in backend.ask("ping")]
 
-    assert [e.kind for e in events] == ["assistant_done", "result"]
-    assert events[0].data == big
+    # DREAM-478: the reply is shown as a text_delta and finalized by assistant_done, like a local model's.
+    assert [e.kind for e in events] == ["text_delta", "assistant_done", "result"]
+    assert events[0].data == big and events[1].data == big
     await backend.disconnect()
 
 

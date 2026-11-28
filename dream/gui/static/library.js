@@ -15,8 +15,10 @@
     const response = await fetch(path, {method:payload === undefined ? 'GET' : 'POST',
       headers:{'X-Dream-Token':TOKEN, ...(payload === undefined ? {} : {'Content-Type':'application/json'})},
       cache:'no-store', ...(payload === undefined ? {} : {body:JSON.stringify(payload)})});
-    const data = await response.json();
-    if (!response.ok) throw Error(data.error || 'Request failed (' + response.status + ')');
+    let data;
+    try { data = await response.json(); }
+    catch { throw Error(response.ok ? 'The server returned an invalid response.' : 'Request failed (' + response.status + ')'); }
+    if (!response.ok) throw Error(data?.error || 'Request failed (' + response.status + ')');
     return data;
   }
   const pages = {};
@@ -74,7 +76,7 @@
     document.querySelectorAll('#dream-nav [aria-current]').forEach(n=>n.removeAttribute('aria-current'));
     $('dream-nav-'+view)?.setAttribute('aria-current','page');p.root.hidden=false;
     document.querySelectorAll('dialog[open]').forEach(d=>d.close());
-    if(!p.loaded)p.refresh();
+    if(!p.loaded||view==='projects')p.refresh();
   }
   function chatDraft(text) {
     hide();$('studio-interactions')?.click();companion?.compose();
@@ -84,133 +86,168 @@
 
   // Skills: raw Markdown remains inert and edits stay in the form while navigating.
   const skills=page('skills','Skills','Read the full instructions, make them your own, or build a reusable skill.');
-  let skillRows=[], selectedSkill=null, skillDraft=false, skillRequest=0;
+  let skillRows=[], selectedSkill=null, skillDraft=false, skillRequest=0, skillSaving=false;
+  const removingSkills=new Set();
   skills.actions.append(button('Refresh',safe(skills,()=>skills.refresh())),button('New skill',()=>newSkill(),{class:'primary'}));
-  // DREAM-171: the Skills workspace -- the library (skills, plugins, MCP servers, tool groups), the preset they are
-  // assigned to (each row's toggle, or drag a row onto the preset: assigning never moves anything), the editor.
-  // DREAM-174: the preset column is the library column again (same builder, same rows), with the preset list on top,
-  // a × instead of the toggle, and the cost and actions below.
-  const KINDS={skills:'Skills',tools:'Tool groups',mcp:'MCP servers',plugins:'Plugins'},DRAG='application/x-dream-item';
-  let presetData=null,presetName=null,extRows=[],selectedItem=null,skillNotes=[];
-  const col=sidebar('skills','Preset','preset','library-preset-col'),presetHead=node('div',null,{class:'library-preset-head'}),presetFoot=node('div',null,{class:'library-preset-foot'});
-  col.aside.prepend(presetHead);col.aside.append(presetFoot);
-  skills.root.querySelector('.library-layout').classList.add('skills-workspace');skills.detail.before(col.aside);
-  const shownPreset=()=>presetData?.presets.find(p=>p.name===presetName)||presetData?.presets[0];
-  const same=(a,b)=>a.toLowerCase()===b.toLowerCase();
-  const has=(p,kind,name)=>!p?.items||(p.items[kind]||[]).some(v=>same(v,name));
-  const via=(p,r)=>r.kind==='skills'&&r.row.plugin&&(p?.items?.plugins||[]).some(v=>same(v,r.row.plugin))?r.row.plugin:null;   // F4
+  // One shared row owns both cells, so search, wrapping and scrolling cannot misalign them.
+  let presetData=null,presetName='',skillNotes=[],selection=null,selectionBusy=false;
+  let skillRefreshBusy=false,skillRefreshRequest=0,presetRequest=0,selectionEpoch=0,selectionTask=null,profileDraftForm=null,profileSaving=false;
+  const selectionPending=()=>selectionBusy||skillRefreshBusy;
+  const layout=skills.root.querySelector('.library-layout');
+  layout.classList.add('skills-workspace','skills-selection-workspace');
+  const workspace=node('div',null,{class:'skills-selection'});
+  const profiles=node('div',null,{class:'skills-profile-toolbar'});
+  const controls=node('div',null,{class:'skills-search-toolbar'});
+  const headings=node('div',null,{class:'skills-pair skills-column-headings'});
+  const allHeading=node('h2','All Skills'),activeHeading=node('h2','Active Skills');
+  headings.append(allHeading,activeHeading);
+  const help=node('p','Available to this session; instructions load when needed.',{class:'skills-help'});
+  const policy=node('p','New sessions start with no skills unless you previously saved a startup profile. Removing a skill does not erase instructions already read in this conversation.',{class:'skills-help'});
+  const count=skills.count;
+  const searchLabel=node('label','Search skills');searchLabel.append(skills.search);
+  controls.append(searchLabel,skills.aside.querySelector('.library-filters'));
+  skills.filter.replaceChildren(...[['all','All skills'],['active','Active skills'],['managed','Your versions'],['installed','Installed originals']].map(([value,label])=>node('option',label,{value})));
+  const table=node('div',null,{class:'skills-table'});table.append(headings,skills.list);
+  workspace.append(profiles,controls,help,count,skills.aside.querySelector('.library-keyboard-hint'),table,policy);
+  skills.aside.replaceWith(workspace);
+  const same=(a,b)=>String(a).toLowerCase()===String(b).toLowerCase();
+  const activeNames=()=>new Set((selection?.names||[]).map(n=>n.toLowerCase()));
   const tokens=c=>`${c.skills} skills · ${c.tools} tools · ~${(c.tokens/1000).toFixed(1)}K tokens`;
-  function libraryRows(f){
-    if(f==='plugins'||f==='mcp')return extRows.filter(r=>r.kind===(f==='mcp'?'mcp':'plugin')).map(r=>({kind:f,name:r.name,key:r.id,description:r.description||r.source||'',sub:KINDS[f].slice(0,-1)+(r.enabled?'':' · Off'),row:r}));
-    if(f==='tools')return (presetData?.groups||[]).map(g=>({kind:'tools',name:g.name,key:'tools:'+g.name,description:g.tools+' tools'+(g.core?' · '+g.core+' always on':''),sub:'Tool group',row:g}));
-    return skillRows.filter(s=>f==='all'||(f==='managed'?s.managed:f==='installed'?!s.managed:f==='enabled'?s.enabled!==false:s.enabled===false))
-      .map(s=>({kind:'skills',name:s.name,key:s.name,description:s.description||'No description',row:s,
-        sub:(s.copy_of?'Your version of '+s.copy_of:({yours:'Yours',copy:'Your version',plugin:'Plugin',builtin:'Built-in'}[s.origin]||(s.managed?'Your version':s.source||'Installed skill')))
-          +(s.enabled===false?' · Off':'')+(skillNotes.some(n=>n.startsWith(`'${s.name}'`))?' · plugin original; the other version is used':'')}));
+  function drawSkills(){
+    if(!skills.loaded){
+      allHeading.textContent='All Skills';activeHeading.textContent='Active Skills';
+      count.textContent=skillRefreshBusy?'Loading skills…':'Skill library unavailable. Refresh to retry.';
+      skills.list.replaceChildren();return;
+    }
+    const focused=document.activeElement,focusKey=skills.list.contains(focused)?focused.dataset.assign||focused.dataset.key:null;
+    const active=activeNames(),query=skills.search.value.trim().toLowerCase(),f=skills.filter.value;
+    const rows=skillRows.filter(s=>(f==='all'||(f==='active'?active.has(s.name.toLowerCase()):f==='managed'?s.managed:!s.managed))
+      &&(s.name+' '+s.description).toLowerCase().includes(query)).sort((a,b)=>a.name.localeCompare(b.name)*(skills.sort.value==='reverse'?-1:1));
+    allHeading.textContent='All Skills · '+skillRows.length;activeHeading.textContent='Active Skills · '+active.size;
+    const draftHelp=skills.detail.querySelector('.skills-draft-help');
+    if(draftHelp)draftHelp.textContent=active.has((selectedSkill?.name||'').toLowerCase())?'Draft a task fills the chat composer; it does not send a message.':'Activate this skill in Active Skills before sending the draft.';
+    count.textContent=rows.length+' of '+skillRows.length+' skills';
+    skills.list.replaceChildren(...rows.map(s=>{
+      const on=active.has(s.name.toLowerCase()),pair=node('div',null,{class:'skills-pair','data-skill':s.name});
+      const cell=node('div',null,{class:'skills-catalog-cell'});
+      const open=button('',safe(skills,()=>openSkill(s.name)),{'data-key':s.name,'aria-current':String(selectedSkill?.name===s.name)});
+      open.append(node('strong',s.name),node('small',s.description||'No description'),node('small',s.managed?'Your version':s.origin==='plugin'?'Plugin':'Installed skill'));
+      cell.append(open);
+      const right=node('div',null,{class:'skills-active-cell'}),copy=node('div',null);
+      if(on){
+        const read=button('',safe(skills,()=>openSkill(s.name)),{class:'skills-active-open','aria-label':'Read '+s.name});
+        read.append(node('strong',s.name));copy.append(read);
+      }else copy.append(node('strong','Not active'));
+      copy.append(node('small',s.enabled===false?'Disabled in Extensions':on?'Available in this session':'Choose to make available'));
+      const toggle=button(on?'✓':'+',safe(skills,()=>changeSelection(s.name,!on)),{class:'library-assign skills-activate','aria-pressed':String(on),
+        'data-assign':s.name,'aria-label':(on?'Deactivate ':'Activate ')+s.name});
+      toggle.disabled=selectionPending()||!selection||s.enabled===false;
+      right.append(copy,toggle);pair.append(cell,right);return pair;
+    }));
+    if(!rows.length)skills.list.append(node('p',f==='active'?'No active skills match. Choose All skills to activate one.':skillRows.length?'No matching skills. Change the search or filter.':'No skills installed. Create a skill to get started.',{class:'skills-list-empty'}));
+    if(focusKey)skills.list.querySelector(`[data-${focused.dataset.assign?'assign':'key'}="${CSS.escape(focusKey)}"]`)?.focus();
   }
-  function presetRows(f,p){
-    const lib=libraryRows(f);
-    if(!p?.items)return lib.filter(r=>r.row.enabled!==false);
-    const kind=KINDS[f]?f:'skills',named=(p.items[kind]||[]).map(n=>lib.find(r=>same(r.name,n))
-      ||(kind==='tools'&&(presetData.groups||[]).some(g=>g.names?.includes(n))?{kind,name:n,key:'tools:'+n,description:'One tool from the '+presetData.groups.find(g=>g.names?.includes(n)).name+' group',sub:'Tool',row:{}}:null)
-      ||(f==='all'||KINDS[f]?{kind,name:n,key:kind+':'+n,description:'Not in the library',sub:'Missing',row:{},missing:true}:null)).filter(Boolean);
-    return [...named,...lib.filter(r=>!named.includes(r)&&via(p,r)).map(r=>({...r,sub:r.sub+' · via plugin '+via(p,r)}))];
+  for(const c of [skills.search,skills.filter,skills.sort])c[c===skills.search?'oninput':'onchange']=drawSkills;
+  async function applyNames(names){
+    if(selectionPending()||!selection)throw Error('Skill selection is unavailable. Refresh to reconnect.');
+    selectionBusy=true;drawSkills();drawPreset();
+    selectionTask=(async()=>{try{
+      selection=await api('/api/skill-selection',{names,revision:selection.revision,session_id:selection.session_id});
+      report(skills,'Active skills updated for the next request. Previously read instructions remain in conversation history.');
+      window.dispatchEvent(new CustomEvent('dream:skills-selection',{detail:selection}));
+    }catch(e){
+      try{selection=await api('/api/skill-selection');}catch{selection=null;}
+      throw e;
+    }finally{selectionBusy=false;drawSkills();drawPreset();}})();
+    try{await selectionTask;}finally{selectionTask=null;}
   }
-  function row(r,action,key,drag){
-    const item=node('div',null,{class:'library-row',...(drag?{draggable:'true'}:{})});
-    const b=button('',safe(skills,()=>r.missing?report(skills,r.name+' is not in the library.',true):r.kind==='skills'?openSkill(r.name):openItem(r)),{'aria-current':String(r.kind==='skills'?selectedSkill?.name===r.name:selectedItem===r.key),'data-key':key});
-    b.append(node('strong',r.name),node('small',r.description),node('small',r.sub));
-    if(drag)item.ondragstart=e=>{e.dataTransfer.setData(DRAG,JSON.stringify({kind:r.kind,name:r.name}));e.dataTransfer.effectAllowed='copy';};
-    item.append(b);if(action)item.append(action);return item;
-  }
-  function fill(c,all,total,action,prefix,drag,none){
-    const a=document.activeElement,keep=c.list.contains(a)?(a.dataset.key?`[data-key="${CSS.escape(a.dataset.key)}"]`:a.dataset.assign?`[data-assign="${CSS.escape(a.dataset.assign)}"]`:null):null;
-    const query=c.search.value.trim().toLowerCase();
-    const rows=all.filter(r=>(r.name+' '+r.description).toLowerCase().includes(query)).sort((x,y)=>x.name.localeCompare(y.name)*(c.sort.value==='reverse'?-1:1));
-    c.count.textContent=rows.length+' of '+total;
-    c.list.replaceChildren(...rows.map(r=>row(r,action(r),prefix+r.key,drag)));
-    if(!rows.length)c.list.append(node('p',query||c.filter.value!=='all'?'No matching items. Change the search or filter.':none));
-    if(keep)c.list.querySelector(keep)?.focus();
-  }
-  function toggle(r){
-    const p=shownPreset(),on=has(p,r.kind,r.name),v=!on&&via(p,r);
-    const t=button(on||v?'✓':'+',safe(skills,()=>assign(r.kind,r.name,!on,r.key)),{class:'library-assign','aria-pressed':String(on||!!v),'data-assign':r.key,
-      'aria-label':'In '+(p?.name||'Default')+': '+r.name+(v?' (via plugin '+v+')':''),title:!p?.items?'Default includes everything that is on':v?'In '+p.name+' via plugin '+v:(on?'In ':'Add to ')+p.name});
-    t.disabled=!p?.items||!!v;return t;
-  }
-  function removal(r){
-    const p=shownPreset();
-    return p?.items&&has(p,r.kind,r.name)?button('×',safe(skills,()=>assign(r.kind,r.name,false)),{class:'library-assign','aria-label':'Remove '+r.name+' from '+p.name,title:'Remove from '+p.name}):null;
-  }
-  function drawSkills() {
-    const f=skills.filter.value,all=libraryRows(f),p=shownPreset(),pf=col.filter.value,mine=presetRows(pf,p);
-    fill(skills,all,KINDS[f]?all.length+' '+KINDS[f].toLowerCase():skillRows.length+' skills',toggle,'',true,'No skills saved yet.');
-    fill(col,mine,mine.length+' '+(KINDS[pf]||'skills').toLowerCase(),removal,'preset:',false,p?.items?'Nothing assigned yet. Drag a row here, or use its + button.':'Nothing is on.');
-  }
-  for(const c of [skills,col]){c.search.oninput=drawSkills;c.filter.onchange=drawSkills;c.sort.onchange=drawSkills;}
-  async function presetOp(body){
-    try{presetData=await api('/api/presets',{...body,sha256:presetData.sha256});window.dispatchEvent(new CustomEvent('dream:presets',{detail:'skills'}));}
-    catch(e){presetData=await api('/api/presets');throw e;}
-    finally{drawSkills();drawPreset();}
-  }
-  async function assign(kind,name,on,key){
-    const p=shownPreset();await presetOp({op:'assign',preset:p.name,kind,item:name,on});
-    report(skills,(on?'Added '+name+' to ':'Removed '+name+' from ')+p.name+'. It applies to sessions started with '+p.name+'.');
-    if(key)skills.list.querySelector(`[data-assign="${CSS.escape(key)}"]`)?.focus();
+  async function changeSelection(name,on){
+    const names=(selection.names||[]).filter(n=>!same(n,name));if(on)names.push(name);
+    await applyNames(names);skills.list.querySelector(`[data-assign="${CSS.escape(name)}"]`)?.focus();
   }
   function drawPreset(){
-    const p=shownPreset();if(!p)return;presetName=p.name;
-    const sel=node('select',null,{'aria-label':'Preset'}),label=node('label','Preset');label.append(sel);
-    for(const x of presetData.presets)sel.append(node('option',x.name+(x.name===presetData.active?' · next session':''),{value:x.name}));
-    sel.append(node('option','Add new…',{value:''}));sel.value=p.name;
-    sel.onchange=()=>{if(!sel.value){sel.value=p.name;presetForm();return;}presetName=sel.value;drawSkills();drawPreset();};
-    const origin={default:'Default filters nothing and takes no drops',builtin:'Built-in',edited:'Built-in · edited by you',user:'Yours'}[p.origin];
-    presetHead.replaceChildren(label,node('p',origin+(p.name===presetData.active?' · active for new sessions':'')+' · this session: '+presetData.session,{class:'library-meta'}));
-    const bar=node('div',null,{class:'library-actions'}),active=p.name===presetData.active;
-    const use=button(active?'Active for new sessions':'Use for next session',safe(skills,async()=>{await presetOp({op:'use',preset:p.name});report(skills,'New sessions start with '+p.name+'. This session keeps '+presetData.session+'.');}),{class:'primary'});
-    use.disabled=active;bar.append(use);
-    if(p.origin==='user')bar.append(button('Rename',()=>presetForm(p.name)),button('Delete',safe(skills,async()=>{if(!confirm('Delete the preset "'+p.name+'"? Its skills stay in the library.'))return;await presetOp({op:'delete',preset:p.name});report(skills,'Preset '+p.name+' deleted.');})));
-    if(p.origin==='edited')bar.append(button('Reset',safe(skills,async()=>{if(!confirm('Reset "'+p.name+'" to how it shipped? Your changes to it are dropped.'))return;await presetOp({op:'reset',preset:p.name});report(skills,p.name+' is back to how it shipped.');})));
-    presetFoot.replaceChildren(node('p',tokens(p.cost),{class:'library-cost'}),bar);
+    if(presetName&&!(presetData?.presets||[]).some(p=>p.name===presetName))presetName='';
+    if(profileDraftForm){
+      profileDraftForm.querySelector('[type=submit]').disabled=profileSaving||selectionPending()||!selection||!presetData||!!presetData.error;
+      return;
+    }
+    const select=node('select',null,{'aria-label':'Skill profile'}),label=node('label','Profile');label.append(select);
+    select.append(node('option','Choose a saved profile',{value:''}));
+    for(const p of presetData?.presets||[])select.append(node('option',p.name+(p.items?'':' (all enabled skills)'),{value:p.name}));
+    select.value=presetName;select.disabled=selectionPending();
+    select.onchange=()=>{presetName=select.value;drawPreset();profiles.querySelector('select')?.focus();};
+    const apply=button('Apply profile',safe(skills,async()=>{
+      const p=presetData.presets.find(p=>p.name===presetName);if(!p)throw Error('That profile is no longer available. Choose a saved profile.');
+      const names=skillRows.filter(s=>s.enabled!==false&&(!p.items||(p.items.skills||[]).some(n=>same(n,s.name))
+        ||s.plugin&&(p.items.plugins||[]).some(n=>same(n,s.plugin)))).map(s=>s.name);
+      await applyNames(names);
+    }));apply.disabled=selectionPending()||!selection||!presetName;
+    const save=button('Save as profile',()=>profileForm());save.disabled=selectionPending()||!selection||!presetData||!!presetData.error;
+    const state=node('span',selectionPending()?'Updating…':selection?(selection.names.length+' active skills'):'Session unavailable',{class:'skills-profile-state',role:'status'});
+    profiles.replaceChildren(label,apply,state,save);
   }
-  function presetForm(from){
-    const form=node('form',null,{class:'library-preset-form'}),input=field(form,from?'Rename preset':'New preset name','input',{required:'',maxlength:'60'});input.value=from||'';
-    const bar=node('div',null,{class:'library-actions'});bar.append(node('button',from?'Rename':'Create preset',{type:'submit',class:'primary'}),button('Cancel',drawPreset));form.append(bar);
-    form.onsubmit=safe(skills,async()=>{const name=input.value.trim();await presetOp(from?{op:'rename',preset:from,to:name}:{op:'create',name});presetName=name;drawSkills();drawPreset();report(skills,from?'Preset renamed to '+name+'.':'Preset '+name+' created. Add items with + or by dragging them here.');});
-    presetHead.replaceChildren(form);input.focus();
+  function profileForm(){
+    if(profileDraftForm)return;
+    const form=node('form',null,{class:'skills-profile-form'}),name=field(form,'Profile name','input',{required:'',maxlength:'60'});
+    const cancel=button('Cancel',()=>{if(profileSaving)return;profileDraftForm=null;drawPreset();profiles.querySelector('button:last-child')?.focus();});
+    const actions=node('div',null,{class:'library-actions'});actions.append(node('button','Save profile',{type:'submit',class:'primary'}),cancel);form.append(actions);
+    form.onsubmit=safe(skills,async()=>{
+      if(profileSaving||selectionPending()||!selection||!presetData||presetData.error)throw Error('Skill selection is unavailable. Refresh to reconnect.');
+      const value=name.value.trim();if((presetData.presets||[]).some(p=>same(p.name,value)))throw Error('That profile name already exists. Choose a different name.');
+      profileSaving=true;name.readOnly=true;cancel.disabled=true;drawPreset();
+      ++presetRequest; // A read started before this write must not replace its result.
+      try{
+        const result=await api('/api/presets',{op:'save_skills',preset:value,names:[...selection.names],sha256:presetData.sha256});
+        ++presetRequest;presetData=result;presetName=value;profileDraftForm=null;
+        report(skills,'Profile saved. Apply profile selects its skills for this session; saving does not change startup settings.');
+        window.dispatchEvent(new CustomEvent('dream:presets',{detail:'skills'}));
+      }finally{profileSaving=false;name.readOnly=false;cancel.disabled=false;drawPreset();}
+    });profileDraftForm=form;profiles.replaceChildren(form);drawPreset();name.focus();
   }
-  col.aside.ondragover=e=>{if(shownPreset()?.items&&e.dataTransfer.types.includes(DRAG)){e.preventDefault();e.dataTransfer.dropEffect='copy';col.aside.classList.add('drop');}};
-  col.aside.ondragleave=()=>col.aside.classList.remove('drop');
-  col.aside.ondrop=safe(skills,async e=>{col.aside.classList.remove('drop');const d=JSON.parse(e.dataTransfer.getData(DRAG)||'null');if(d&&shownPreset()?.items)await assign(d.kind,d.name,true);});
-  function openItem(r){
-    if(!mayChangeSkill())return;
-    ++skillRequest;selectedSkill=null;selectedItem=r.key;drawSkills();
-    const box=node('div',null,{class:'library-editor'}),inAll=presetData.presets.filter(p=>p.items&&has(p,r.kind,r.name)).map(p=>p.name);
-    box.append(node('h2',r.name),node('p',r.description,{class:'library-meta'}),node('p',r.sub+(r.kind==='plugins'?' · the plugin owns its skills and tools':''),{class:'library-meta'}),
-      node('p','In presets: '+(inAll.join(', ')||'none')+'. Default includes it while it is on.'));
-    if(r.kind!=='tools')box.append(button(r.row.enabled?'Turn off':'Turn on',safe(skills,async()=>{await api('/api/control',{action:'extension',id:r.row.id,enabled:!r.row.enabled});await skills.refresh();const again=libraryRows(skills.filter.value).find(x=>x.key===r.key);if(again)openItem(again);}),{'aria-pressed':String(!!r.row.enabled)}));
-    skills.detail.replaceChildren(box);
-  }
-  // The composer's preset select changes the same file: follow it (one source of truth, /api/presets).
-  window.addEventListener('dream:presets',async e=>{if(e.detail==='skills'||!skills.loaded)return;try{presetData=await api('/api/presets');drawSkills();drawPreset();}catch(err){report(skills,err.message,true);}});
-  skills.refresh=safe(skills,async()=>{
-    const [data,ext,presetsNow]=await Promise.all([api('/api/skills'),api('/api/extensions').catch(e=>({extensions:[],error:e.message})),api('/api/presets')]);
-    skillRows=data.skills||[];skillNotes=data.notes||[];extRows=(ext.extensions||[]).filter(r=>r.kind==='plugin'||r.kind==='mcp');presetData=presetsNow;skills.loaded=true;drawSkills();drawPreset();
-    const notes=presetData.notes||[],problem=data.warnings?.length?'Library warnings: '+data.warnings.join(' · '):presetData.error||(ext.error&&'Plugins and MCP servers could not be read: '+ext.error);
-    report(skills,problem||'Skill library refreshed.'+(notes.length?' Note: '+notes.join(' · '):''),!!problem);
+  window.addEventListener('dream:presets',async e=>{
+    if(e.detail==='skills'||!skills.loaded)return;
+    const request=++presetRequest;
+    try{const data=await api('/api/presets');if(request!==presetRequest)return;presetData=data;drawPreset();}
+    catch(err){if(request===presetRequest)report(skills,err.message,true);}
   });
+  window.addEventListener('dream:skills-selection',e=>{if(!skills.loaded||!e.detail)return;++selectionEpoch;selection=e.detail;drawSkills();drawPreset();});
+  // Each refresh supersedes earlier reads. Save always gets a post-write listing,
+  // even when an owner's earlier Refresh has not answered yet.
+  skills.refresh=async()=>{
+    if(selectionTask)await selectionTask.catch(()=>{});
+    const request=++skillRefreshRequest,profilesRequest=++presetRequest,currentEpoch=selectionEpoch;
+    skillRefreshBusy=true;drawSkills();drawPreset();
+    try{
+      const [data,presetsNow,current]=await Promise.all([api('/api/skills'),api('/api/presets'),api('/api/skill-selection').catch(e=>({error:e.message}))]);
+      if(request!==skillRefreshRequest)return false;
+      skillRows=data.skills||[];skillNotes=data.notes||[];
+      if(profilesRequest===presetRequest)presetData=presetsNow;
+      if(currentEpoch===selectionEpoch)selection=current.error?null:current;
+      skills.loaded=true;
+      const problem=data.warnings?.length?'Library warnings: '+data.warnings.join(' · '):presetData?.error||(currentEpoch===selectionEpoch&&current.error)||selection?.warning;
+      report(skills,problem||skillNotes.join('. ')||'Skill library refreshed.',!!problem);
+      return true;
+    }catch(error){
+      if(request!==skillRefreshRequest)return false;
+      report(skills,error.message,true);return false;
+    }finally{if(request===skillRefreshRequest){skillRefreshBusy=false;drawSkills();drawPreset();}}
+  };
   function mayChangeSkill() {
+    if(skillSaving){report(skills,'Wait for this skill to finish saving before changing instructions.',true);return false;}
     if(!skillDraft)return true;
     report(skills,'Save this draft or choose Discard changes before opening another skill.',true);return false;
   }
   async function openSkill(name) {
+    if(removingSkills.has(name)){report(skills,'Wait for removal of "'+name+'" to finish before reopening it.',true);return;}
     if(!mayChangeSkill())return;
     const request=++skillRequest;
     report(skills,'Reading full skill…');
-    const data=await api('/api/skills/'+encodeURIComponent(name));
+    let data;
+    try{data=await api('/api/skills/'+encodeURIComponent(name));}
+    catch(error){if(request===skillRequest)report(skills,error.message,true);return;}
     if(request!==skillRequest)return;
     if(!mayChangeSkill())return;
-    selectedSkill=data;selectedItem=null;drawSkills();editSkill(data);report(skills,'Full instructions loaded.');
+    selectedSkill=data;drawSkills();editSkill(data);report(skills,'Full instructions loaded.');
   }
   function newSkill() {
     if(!mayChangeSkill())return;
@@ -218,70 +255,168 @@
     editSkill({name:'',content:'---\nname: my-skill\ndescription: Describe when Dream should use this skill.\n---\n\n# My skill\n\n## When to use\n\nDescribe the task this skill helps with.\n\n## Instructions\n\n1. Inspect the relevant input.\n2. Complete the task.\n3. Verify the result and explain any limitations.\n',managed:true},true);
     report(skills,'Choose a unique skill name and edit its Markdown instructions.');
   }
-  function editSkill(data, creating=false) {
+  function skillActivity(data, host) {
+    const status=node('p','Loading recorded activity…',{class:'library-meta',role:'status'});
+    host.append(status);
+    async function load() {
+      status.textContent='Loading recorded activity…';
+      host.querySelector('button')?.remove();
+      try {
+        const catalog=await api('/api/extensions');
+        if(!host.isConnected)return;
+        if(!Array.isArray(catalog.extensions))throw Error('Activity data is unavailable.');
+        const matches=catalog.extensions.filter(row=>row.kind==='skill' && (data.extension_id?row.id===data.extension_id:row.name===data.name||row.id==='skill:'+data.name.trim().toLowerCase()));
+        if(matches.length!==1) {status.textContent='No matching activity record. The editor is ready.';return;}
+        const row=matches[0],usage=row.usage||{},facts=node('dl',null,{class:'skill-activity-facts'});
+        const count=Object.entries(usage.counts||{}).filter(([,value])=>Number.isSafeInteger(value)&&value>=0).map(([key,value])=>value.toLocaleString()+' '+key.replaceAll('_',' ')).join(' · ');
+        const observed=usage.state==='unavailable'?'History unavailable':count||'No recorded activity';
+        for(const [label,value] of [['Observed',observed],['Provenance',row.provenance||'Not reported'],['Capabilities',Array.isArray(row.capabilities)&&row.capabilities.length?row.capabilities.join(', '):'None reported'],['Last event',usage.last_observed_at||'Not reported']])facts.append(node('dt',label),node('dd',String(value)));
+        const details=node('details',null,{class:'skill-activity-source'});details.append(node('summary','Source details'));
+        const source=node('dl',null,{class:'skill-activity-facts'});
+        for(const [label,value] of [['ID',row.id],['Source',row.path||row.source||data.path||data.source||'Not reported']])source.append(node('dt',label),node('dd',String(value)));
+        details.append(source);host.replaceChildren(node('h3','Source & usage'),facts,details);
+      } catch(error) {
+        if(!host.isConnected)return;
+        status.textContent='Activity unavailable. '+error.message;
+        host.append(button('Retry activity',load));
+      }
+    }
+    // Editing remains available if the independent usage request fails.
+    queueMicrotask(load);
+  }
+
+  function editSkill(data, creating=false, draft=null) {
     skillDraft=false;
     const form=node('form',null,{class:'library-editor'});
-    form.append(node('h2',creating?'Build a skill':data.name));
-    const name=field(form,'Skill name','input',{required:'',maxlength:'80',pattern:'[a-z0-9]+(?:-[a-z0-9]+)*',placeholder:'my-skill'});name.value=data.name||'';name.readOnly=!creating;
-    form.append(node('p',creating?'Saved privately in your Dream skill library.':(data.managed?'Editing your saved version.':'Saving creates your own version; the installed original stays intact.')+' '+(data.path||data.source||''),{class:'library-meta'}));
+    const heading=node('div',null,{class:'skill-editor-heading'}), intro=node('div',null,{class:'skill-editor-intro'});
+    intro.append(node('h2',creating?'Build a skill':data.name));heading.append(intro);form.append(heading);
+    if(!creating){const activity=node('aside',null,{class:'skill-activity','aria-label':'Skill source and usage'});heading.append(activity);skillActivity(data,activity);}
+    const name=field(intro,'Skill name','input',{required:'',maxlength:'80',pattern:'[a-z0-9][a-z0-9\\-]{0,79}',placeholder:'my-skill'});name.value=data.name||'';name.readOnly=!creating;
+    const modes=Array.isArray(data.save_modes)?data.save_modes.filter(mode=>['global','personal'].includes(mode)):['personal'];
+    let saveMode=modes.includes(data.save_mode)?data.save_mode:'personal';
+    const destination=node('p','',{class:'library-meta skill-save-destination'}), location=node('details',null,{class:'skill-save-location'}), path=node('p','',{class:'library-meta'});
+    location.append(node('summary','Save location'),path);
+    function showDestination(){destination.textContent=creating?'Saved in your personal skill library.':saveMode==='global'?'Updates the global skill file.':data.managed?'Updates this skill.':'Saves a personal copy.';path.textContent=(saveMode==='global'?data.global_target:data.edit_target)||data.path||data.source||'Your personal skill library';}
+    if(!creating&&modes.length>1){const target=field(intro,'Save to','select',{'aria-label':'Skill save destination'});for(const mode of modes)target.append(node('option',mode==='global'?'Global skill file':'Personal copy',{value:mode}));target.value=saveMode;target.onchange=()=>{saveMode=target.value;showDestination();};}
+    showDestination();intro.append(destination,location);
     const content=field(form,'Full SKILL.md · Markdown','textarea',{required:'',maxlength:'120000',class:'skill-markdown',spellcheck:'false','aria-label':'Skill Markdown'});content.value=data.content||'';
     const notice=node('p','Changes become available to Dream through its skill catalog. Supporting files remain part of the skill package.',{class:'library-meta'});form.append(notice);
     const bar=node('div',null,{class:'library-savebar'}),saved=node('span','No unsaved changes',{role:'status'});
+    const saveError=node('p','',{role:'alert',class:'library-save-error',hidden:''});saveError.dataset.error='true';
     const save=node('button','Save skill',{type:'submit',class:'primary'});
-    bar.append(save,button('Discard changes',()=>{skillDraft=false;if(creating)newSkill();else editSkill(data);report(skills,'Draft discarded.');}),saved);
-    if(!creating){const use=button('Use in chat',()=>chatDraft('Use the '+data.name+' skill.'));use.disabled=data.enabled===false;bar.append(use);}
-    // DREAM-171/172: yours can be deleted (to the skills trash), your version of an installed or plugin skill removed
-    // (the original returns); a plugin's skill opens read-only with Edit a copy -- the plugin's files are never written.
+    bar.append(save,button('Discard changes',()=>{++skillRequest;skillDraft=false;if(creating)newSkill();else editSkill(data);report(skills,'Draft discarded.');}),saved);
+    if(!creating){
+      const use=button('Draft a task',()=>chatDraft('Use the '+data.name+' skill.'));use.disabled=data.enabled===false;bar.append(use);
+      form.append(node('p',activeNames().has(data.name.toLowerCase())?'Draft a task fills the chat composer; it does not send a message.':'Activate this skill in Active Skills before sending the draft.',{class:'library-meta skills-draft-help'}));
+    }
+    // Personal versions can be removed to restore the installed original. Global edits
+    // use the explicit destination and the backend's revision-checked file write.
     const mine=data.origin==='yours'||data.origin==='copy';
     if(!creating&&mine)bar.append(button(data.origin==='yours'?'Delete':'Remove your version',safe(skills,async()=>{
       if(!confirm(data.origin==='yours'?'Delete "'+data.name+'"? It moves to the skills trash.':'Remove your version of "'+data.name+'"? The installed original returns.'))return;
-      const r=await api('/api/skills/'+encodeURIComponent(data.name)+'/remove',{expected_sha256:data.sha256});
-      skillDraft=false;selectedSkill=null;skillsEmpty();await skills.refresh();report(skills,r.restored?'Your version was removed; the installed original is back.':'Skill moved to the trash.');})));
-    if(data.origin==='plugin'){content.readOnly=true;save.hidden=true;notice.textContent='A plugin skill: the plugin owns its files. Edit a copy to make your own version; Remove your version later brings the plugin\'s back.';
-      const copy=button('Edit a copy',()=>{content.readOnly=false;save.hidden=false;copy.remove();content.focus();report(skills,'Saving creates your version; the plugin\'s files stay as they are.');});
-      bar.append(copy,button(data.enabled===false?'Turn on':'Turn off',safe(skills,async()=>{await api('/api/control',{action:'extension',id:'skill:'+data.name,enabled:data.enabled===false});await skills.refresh();await openSkill(data.name);})));}
-    form.append(bar);skills.detail.replaceChildren(form);
-    form.oninput=()=>{skillDraft=true;saved.textContent='Unsaved changes';};
-    name.oninput=()=>{
-      if(creating)content.value=content.value.replace(/^(name:\s*).*$/m,(_,prefix)=>prefix+name.value);
+      const locked=[...form.querySelectorAll('button,select')].map(el=>[el,el.disabled]);
+      for(const [el] of locked)el.disabled=true;
+      const wasReadOnly=content.readOnly;content.readOnly=true;
+      removingSkills.add(data.name);++skillRequest;
+      try{
+        const r=await api('/api/skills/'+encodeURIComponent(data.name)+'/remove',{expected_sha256:data.sha256});
+        // This response owns only its original editor. Another skill's draft may
+        // have been opened while removal was pending and must remain untouched.
+        if(form.isConnected&&skills.detail.firstElementChild===form){skillDraft=false;selectedSkill=null;skillsEmpty();}
+        const refreshed=await skills.refresh();
+        report(skills,(r.restored?'Your version of "'+data.name+'" was removed; the installed original is back.':'Skill "'+data.name+'" moved to the trash.')+
+          (refreshed?'':' Refresh to check the latest listing.'),!refreshed);
+      }catch(error){throw Error('Could not remove "'+data.name+'": '+error.message);}
+      finally{removingSkills.delete(data.name);content.readOnly=wasReadOnly;for(const [el,disabled] of locked)el.disabled=disabled;}
+    })));
+    if(data.origin==='plugin'){
+      const toggle=button(data.enabled===false?'Turn on':'Turn off',safe(skills,async()=>{await api('/api/control',{action:'extension',id:data.extension_id||'skill:'+data.name.toLowerCase(),enabled:data.enabled===false});await skills.refresh();await openSkill(data.name);}));
+      if(data.parent_enabled===false){
+        toggle.disabled=true;
+        intro.append(node('p','Plugin "'+data.plugin+'" is off. Turn it on in Extensions before using this skill.',{class:'library-meta skill-plugin-status'}));
+        bar.append(button('Open plugin settings',()=>window.dispatchEvent(new CustomEvent('dream:settings-open',{detail:{section:'extensions'}}))));
+      }
+      bar.append(toggle);
+    }
+    bar.append(button('Close instructions',()=>{if(!mayChangeSkill())return;++skillRequest;selectedSkill=null;skillsEmpty();drawSkills();}));
+    form.append(bar,saveError);skills.detail.hidden=false;skills.detail.replaceChildren(form);skills.detail.scrollIntoView({block:'nearest'});
+    form.oninput=()=>{skillDraft=true;saved.textContent='Unsaved changes';saveError.hidden=true;};
+    content.oninput=()=>{
+      if(!creating||name.value.trim())return;
+      const header=content.value.replace(/^\uFEFF/,'').match(/^(?:---[ \t]*\r?\n)?([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+      const match=header?.[1].match(/^name:[ \t]*["']?([a-z0-9][a-z0-9-]{0,79})["']?[ \t]*$/m);
+      if(match)name.value=match[1];
     };
+    name.oninput=()=>{
+      if(creating)content.value=content.value.replace(/^(\uFEFF?(?:---[ \t]*\r?\n)?)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))/,(full,start,header,end)=>start+header.replace(/^(name:[ \t]*)[^\r\n]*$/m,(_,prefix)=>prefix+name.value)+end);
+    };
+    if(draft){
+      content.value=draft.content;skillDraft=true;saved.textContent='Saved earlier version · newer edits unsaved';
+      if(draft.focus){content.focus();content.setSelectionRange(draft.start,draft.end);content.scrollTop=draft.scroll;}
+    }
     form.onsubmit=safe(skills,async()=>{
-      save.disabled=true;
-      const snapshot=content.value,skillName=name.value;
+      if(skillSaving)return;
+      skillSaving=true;++skillRequest;
+      const locked=[...form.querySelectorAll('button,select')].map(el=>[el,el.disabled]);
+      for(const [el] of locked)el.disabled=true;
+      name.readOnly=true;
+      const snapshot=content.value,skillName=name.value,sentMode=saveMode;
       try {
         const result=await api(creating?'/api/skills':'/api/skills/'+encodeURIComponent(data.name),
-          {name:skillName,content:snapshot,...(creating?{}:{expected_sha256:data.sha256})});
-        if(!form.isConnected){await skills.refresh();return;}
-        // Never discard typing made while the save was in flight.
-        data={...data,...result,name:result.name||skillName,content:snapshot};
-        selectedSkill=data;
-        if(content.value===snapshot&&name.value===skillName){skillDraft=false;editSkill(data);}
-        else{skillDraft=true;saved.textContent='Saved earlier version · newer edits unsaved';creating=false;name.readOnly=true;}
-        await skills.refresh();report(skills,skillDraft?'Saved. Your newer edits are still unsaved.':'Skill saved in your private library.');
-      }finally{save.disabled=false;}
+          {name:skillName,content:snapshot,...(creating?{}:{expected_sha256:data.sha256,save_mode:sentMode})});
+        saved.textContent='Skill saved. Refreshing the library…';
+        const refreshed=await skills.refresh();
+        const newer=content.value!==snapshot?{content:content.value,start:content.selectionStart,end:content.selectionEnd,
+          scroll:content.scrollTop,focus:document.activeElement===content}:null;
+        data={...data,...result,name:result.name||skillName,content:result.content??snapshot};
+        selectedSkill=data;drawSkills();
+        // Rebuild from the saved metadata/revision, carrying newer typing forward.
+        // Old destinations and actions must not survive creation of a personal copy.
+        editSkill(data,false,newer);
+        const message=(newer?'Saved. Your newer edits are still unsaved.':sentMode==='global'?'Global skill file saved.':'Skill saved.')+' '+(result.notices||[]).join(' ');
+        report(skills,message+(refreshed?'':' Library refresh failed or was superseded. Refresh to check the latest listing.'),!refreshed);
+      }catch(error){
+        saveError.textContent=error.message;saveError.hidden=false;
+        saved.textContent='Not saved. Your draft is still here.';
+        report(skills,error.message,true);
+      }finally{
+        skillSaving=false;
+        for(const [el,disabled] of locked)el.disabled=disabled;
+        name.readOnly=!creating;
+      }
     });
   }
-  function skillsEmpty(){empty(skills,'Instructions you can shape','Choose a skill to read all of it, or create one for a workflow you repeat.',button('Create a skill',newSkill,{class:'primary'}));}
+
+  function skillsEmpty(){skills.detail.hidden=false;empty(skills,'Instructions you can shape','Choose a skill to read all of it, or create one for a workflow you repeat.',button('Create a skill',newSkill,{class:'primary'}));}
   skillsEmpty();
 
   const projects=page('projects','Projects','A place for each body of work. Return to its files, instructions, and conversations.');
-  let projectRows=[],selectedProject=null,projectDraft=false,projectRequest=0,conversationRequest=0,documentRequest=0,handoffRequest=0;
+  let projectRows=[],selectedProject=null,projectDraft=false,projectCatalogRequest=0,projectRequest=0,conversationRequest=0,documentRequest=0,handoffRequest=0;
+  projects.filter.replaceChildren(...[['all','Active projects'],['favorite','Favorites'],['archived','Archived projects'],['current','Current workspace']].map(([value,label])=>node('option',label,{value})));
+  projects.sort.prepend(node('option','Recently updated',{value:'recent'}));projects.sort.value='recent';
+  const projectReturn=button('',safe(projects,async()=>{if(!mayChangeProject())return;show('projects');await openProject(projectReturn.dataset.project);}),{id:'dream-project-return',hidden:'','aria-label':'Return to project'});
+  $('main').prepend(projectReturn);projectReturn.style.cssText='margin:12px 20px;max-width:calc(100% - 40px);overflow-wrap:anywhere';
+  function updateProjectReturn(){const current=projectRows.find(p=>p.workspace===window.DREAM_SESSION?.workspace);projectReturn.hidden=!current;if(current){projectReturn.textContent=current.name;projectReturn.dataset.project=current.id;projectReturn.title='Return to '+current.name;}}
+  function projectHome(){if(selectedProject||projectDraft||projects.detail.firstElementChild?.tagName==='FORM')return;const home=node('section',null,{class:'library-editor project-home'});home.append(node('h2','Your projects'),node('p','Keep conversations, sources and instructions together.',{class:'library-meta'}));const rows=projectRows.filter(p=>!p.archived).sort((a,b)=>String(b.updated_at||'').localeCompare(String(a.updated_at||'')));for(const p of rows){const card=button('',safe(projects,()=>openProject(p.id)),{class:'project-home-row'});card.append(node('strong',(p.favorite?'☆ ':'')+p.name),node('p',p.description||'Open conversations and shared context.'),node('small',(p.session_count||0)+' conversations'));home.append(card);}if(!rows.length)home.append(node('p','Start with a name. Dream can create a working folder for you.'),button('Create a project',newProject,{class:'primary'}));projects.detail.replaceChildren(home);}
+  async function saveProjectMetadata(p,changes){if(!mayChangeProject())return;const request=projectRequest;const result=await api('/api/projects/'+encodeURIComponent(p.id),{expected_revision:p.revision,...changes});if(result.project?.id!==p.id)throw Error('The project update was not confirmed. Refresh before retrying.');await loadProjects();if(request===projectRequest&&selectedProject?.id===p.id)await openProject(p.id);}
+
   projects.actions.append(button('Refresh',safe(projects,()=>projects.refresh())),button('New project',()=>newProject(),{class:'primary'}));
   function drawProjects() {
     const focused=projects.list.contains(document.activeElement)?document.activeElement.dataset.key:null;
     const query=projects.search.value.trim().toLowerCase();projects.list.replaceChildren();
-    const rows=projectRows.filter(p=>(p.name+' '+p.workspace).toLowerCase().includes(query)).filter(p=>projects.filter.value==='all'||(projects.filter.value==='current'?p.workspace===window.DREAM_SESSION?.workspace:(p.session_count||0)>0));
-    rows.sort((a,b)=>(projects.sort.value==='conversations'?(b.session_count||0)-(a.session_count||0):0)||a.name.localeCompare(b.name)*(projects.sort.value==='reverse'?-1:1));
+    const rows=projectRows.filter(p=>(p.name+' '+p.workspace+' '+(p.description||'')).toLowerCase().includes(query)).filter(p=>projects.filter.value==='archived'?p.archived:!p.archived&&(projects.filter.value==='favorite'?p.favorite:projects.filter.value==='current'?p.workspace===window.DREAM_SESSION?.workspace:true));
+    rows.sort((a,b)=>(projects.sort.value==='recent'?String(b.updated_at||'').localeCompare(String(a.updated_at||'')):projects.sort.value==='conversations'?(b.session_count||0)-(a.session_count||0):0)||a.name.localeCompare(b.name)*(projects.sort.value==='reverse'?-1:1));
     projects.count.textContent=rows.length+' of '+projectRows.length+' projects';
     for(const p of rows){
       const b=button('',safe(projects,()=>openProject(p.id)),{'aria-current':String(selectedProject?.id===p.id),'data-key':p.id});
-      b.append(node('strong',p.name),node('small',p.workspace),node('small',(p.session_count??0)+' conversations'+(p.workspace===window.DREAM_SESSION?.workspace?' · Current workspace':'')));projects.list.append(b);
+      b.append(node('strong',(p.favorite?'☆ ':'')+p.name),node('small',p.description||p.workspace),node('small',(p.session_count??0)+' conversations'+(p.workspace===window.DREAM_SESSION?.workspace?' · Current workspace':'')));projects.list.append(b);
     }
     if(!projects.list.children.length)projects.list.append(node('p',query||projects.filter.value!=='all'?'No matching projects. Change the search or filter.':'Your saved projects will appear here.'));
     [...projects.list.querySelectorAll('button')].find(b=>b.dataset.key===focused)?.focus();
   }
   projects.search.oninput=drawProjects;projects.filter.onchange=drawProjects;projects.sort.onchange=drawProjects;
-  projects.refresh=safe(projects,async()=>{const data=await api('/api/projects');projectRows=data.projects||[];projects.loaded=true;drawProjects();report(projects,'Project library refreshed.');});
+  async function loadProjects(){const request=++projectCatalogRequest;try{const data=await api('/api/projects');if(request!==projectCatalogRequest)return;if(!Array.isArray(data.projects))throw Error('The saved project list was not confirmed. Refresh before continuing.');projectRows=data.projects;projects.loaded=true;drawProjects();projectHome();updateProjectReturn();report(projects,'Project library refreshed.');}catch(e){if(request===projectCatalogRequest)throw e;}}
+  projects.refresh=safe(projects,loadProjects);
   function mayChangeProject() {
     if(!projectDraft)return true;
     report(projects,'Save this project draft or choose Discard changes before opening another project.',true);return false;
@@ -297,28 +432,39 @@
   function newProject() {
     if(!mayChangeProject())return;
     ++projectRequest;++conversationRequest;++documentRequest;++handoffRequest;selectedProject=null;drawProjects();
-    projectForm({name:'',workspace:window.DREAM_SESSION?.workspace||'',instructions:''},true);
+    projectForm({name:'',workspace:'',description:'',instructions:''},true);
   }
   function projectForm(data, creating=false) {
     ++conversationRequest;++documentRequest;++handoffRequest;projectDraft=false;
     const form=node('form',null,{class:'library-editor'});form.append(node('h2',creating?'Create a project':'Project settings'));
     const name=field(form,'Project name','input',{required:'',maxlength:'120',placeholder:'What are you working on?'});name.value=data.name;
-    const path=field(form,'Workspace folder','input',{required:'',placeholder:'/path/to/your/project'});path.value=data.workspace;path.readOnly=!creating;
-    form.append(node('p','Use the folder that contains this project. Dream will keep shell execution and project files in the same workspace.',{class:'library-meta'}));
+    const description=field(form,'Description','textarea',{maxlength:'2000',rows:'2',placeholder:'What is this project for?'});description.value=data.description||'';
+    let managed=null;if(creating){managed=field(form,'Create a working folder for me','input',{type:'checkbox'});managed.checked=true;}
+    const folder=node('div',null),path=field(folder,'Workspace folder','input',{placeholder:'/path/to/your/project'});path.value=data.workspace||'';path.readOnly=!creating;path.required=!creating;folder.hidden=creating;form.append(folder);
+    if(managed)managed.onchange=()=>{folder.hidden=managed.checked;path.required=!managed.checked;};
+    form.append(node('p',creating?'Dream creates a private working folder by default. Uncheck the option to use an existing folder.':'This project’s files and tools use this working folder.',{class:'library-meta'}));
+    let uncertainSave=false;
     const instructions=field(form,'Project instructions','textarea',{maxlength:'12000',rows:'8',placeholder:'What should Dream know about this project? Goals, preferences, and constraints…'});instructions.value=data.instructions||'';
     const bar=node('div',null,{class:'library-savebar'}),state=node('span','No unsaved changes',{role:'status'}),save=node('button','Save project',{type:'submit',class:'primary'});
-    bar.append(save,button('Discard changes',()=>{projectDraft=false;if(creating)newProject();else openProject(data.id).catch(e=>report(projects,e.message,true));}),state);form.append(bar);projects.detail.replaceChildren(form);
+    bar.append(save,button('Refresh saved projects',safe(projects,async()=>{await loadProjects();if(uncertainSave)state.textContent='Review the saved project list. This draft is kept; discard it before opening a saved project.';})),button('Discard changes',()=>{projectDraft=false;if(creating)newProject();else openProject(data.id).catch(e=>report(projects,e.message,true));}),state);form.append(bar);projects.detail.replaceChildren(form);
     form.oninput=()=>{projectDraft=true;state.textContent='Unsaved changes';};
     form.onsubmit=safe(projects,async()=>{
-      save.disabled=true;const payload={name:name.value,workspace:path.value,instructions:instructions.value,...(creating?{}:{expected_revision:data.revision})};
+      if(uncertainSave)throw Error('The earlier save outcome is unknown. Refresh saved projects and review the list before starting another project.');
+      save.disabled=true;const payload={name:name.value,description:description.value,...(creating&&managed.checked?{managed_workspace:true}:{workspace:path.value}),instructions:instructions.value,...(creating?{}:{expected_revision:data.revision})};
       try{
-        const result=await api(creating?'/api/projects':'/api/projects/'+encodeURIComponent(data.id),payload);
-        const saved=result.project||result;
-        if(!form.isConnected){await projects.refresh();return;}
-        if(name.value===payload.name&&path.value===payload.workspace&&instructions.value===payload.instructions){projectDraft=false;await projects.refresh();if(!form.isConnected)return;await openProject(saved.id);}
-        else{data=saved;creating=false;path.readOnly=true;state.textContent='Saved earlier version · newer edits unsaved';await projects.refresh();}
+        uncertainSave=creating&&payload.managed_workspace===true;
+        const response=await fetch(creating?'/api/projects':'/api/projects/'+encodeURIComponent(data.id),{method:'POST',headers:{'X-Dream-Token':TOKEN,'Content-Type':'application/json'},body:JSON.stringify(payload)});
+        if(!response.ok){const failed=await response.json();throw Error(failed.error||'Project save failed.');}
+        const result=await response.json(),saved=result.project||result;
+        if(!saved?.id||typeof saved.workspace!=='string')throw Error('Project save was not confirmed.');
+        uncertainSave=false;
+        if(!form.isConnected){await loadProjects();return;}
+        const unchanged=name.value===payload.name&&description.value===payload.description&&(payload.managed_workspace?managed.checked:!managed?.checked&&path.value===payload.workspace)&&instructions.value===payload.instructions;
+        data=saved;creating=false;path.value=saved.workspace;path.readOnly=true;if(managed){managed.disabled=true;managed.checked=false;}folder.hidden=false;
+        if(unchanged){projectDraft=false;await loadProjects();if(!form.isConnected)return;await openProject(saved.id);}
+        else{state.textContent='Saved earlier version · newer edits unsaved';await loadProjects();}
         report(projects,projectDraft?'Saved. Your newer edits are still unsaved.':'Project saved. Open it to start working.');
-      }finally{save.disabled=false;}
+      }catch(e){if(uncertainSave){projectDraft=true;state.textContent='Save outcome unknown. Your draft is kept. Refresh saved projects before continuing.';}throw e;}finally{save.disabled=uncertainSave;}
     });
   }
   async function activateProject(project, sessionId) {
@@ -342,44 +488,78 @@
     input.focus();
   }
   function projectDetail(data) {
-    projectDraft=false;const p=data.project,box=node('section',null,{class:'library-editor'});
-    box.append(node('h2',p.name),node('p',p.workspace,{class:'library-meta'}));
-    const actions=node('div',null,{class:'library-actions'});
-    actions.append(button('New chat in project',safe(projects,()=>activateProject(p)),{class:'primary'}),button('Edit project',()=>{if(mayChangeProject())projectForm(p);}));
-    box.append(actions,node('p',p.instructions?'Project instructions saved.':'Add instructions to give new conversations a shared starting point.',{class:'library-meta'}));
-    const tabs=node('div',null,{class:'library-tabs',role:'tablist','aria-label':'Project details'}),panels={};
+    projectDraft=false;const p=data.project,box=node('section',null,{class:'library-editor project-detail'});
+    const back=button('All projects',()=>{if(!mayChangeProject())return;++projectRequest;++conversationRequest;++handoffRequest;selectedProject=null;drawProjects();projectHome();projects.search.focus();},{class:'project-back'});
+    const heading=node('div',null,{class:'project-detail-heading'}),intro=node('div',null);intro.append(node('h2',p.name),node('p',p.description||'Conversations and shared context for this project.',{class:'library-meta'}));
+    const actions=node('div',null,{class:'library-actions'});actions.append(button('New chat in project',safe(projects,()=>activateProject(p)),{class:'primary'}));
+    const settings=node('details',null,{class:'project-menu'});settings.append(node('summary','Project options'),button('Edit project',()=>{if(mayChangeProject())projectForm(p);}),button(p.favorite?'Remove favorite':'Add to favorites',safe(projects,()=>saveProjectMetadata(p,{favorite:!p.favorite}))),button(p.archived?'Restore project':'Archive project',safe(projects,()=>saveProjectMetadata(p,{archived:!p.archived}))));actions.append(settings);heading.append(intro,actions);box.append(back,heading);
+    const layout=node('div',null,{class:'project-detail-layout'}),main=node('div',null,{class:'project-main'}),rail=node('aside',null,{class:'project-context','aria-label':'Shared project context'});
+    const tabs=node('div',null,{class:'library-tabs project-resource-tabs',role:'tablist','aria-label':'Project details'}),panels={};
     for(const [key,label] of [['conversations','Conversations'],['documents','Documents'],['memory','Memory'],['files','Files & context'],['instructions','Instructions']]){
       const panel=node('section',null,{class:'library-subpanel',id:'project-'+key,role:'tabpanel','aria-label':label});panels[key]=panel;panel.hidden=key!=='conversations';
-      const b=button(label,()=>{++handoffRequest;for(const [name,part]of Object.entries(panels))part.hidden=name!==key;tabs.querySelectorAll('button').forEach(n=>n.setAttribute('aria-selected',String(n===b)));},{role:'tab','aria-controls':'project-'+key,'aria-selected':String(key==='conversations')});tabs.append(b);
+      const b=button(label,()=>{++handoffRequest;for(const [name,part]of Object.entries(panels))part.hidden=name!==key;tabs.querySelectorAll('button').forEach(n=>{n.setAttribute('aria-selected',String(n===b));n.tabIndex=n===b?0:-1;});},{role:'tab','aria-controls':'project-'+key,'aria-selected':String(key==='conversations'),tabindex:key==='conversations'?'0':'-1'});tabs.append(b);
     }
-    box.append(tabs,...Object.values(panels));
-    const linker=node('div',null);
-    panels.conversations.append(button('Link past conversation',safe(projects,()=>linkConversation(p,linker))),linker);
-    for(const s of data.sessions||[]){
-      const row=node('div',null,{class:'library-session'}),info=node('div',null);
-      info.append(node('strong',s.title||s.id),node('p',[s.started_at||s.created_at,s.turn_count===undefined?'':s.turn_count+' turns'].filter(Boolean).join(' · ')));
-      row.append(info,button('Open conversation',safe(projects,()=>conversation(p,s,panels.conversations,openHandoff))));panels.conversations.append(row);
+    tabs.onkeydown=e=>{const buttons=[...tabs.querySelectorAll('button')],i=buttons.indexOf(document.activeElement);if(i<0)return;let next;if(e.key==='ArrowRight')next=(i+1)%buttons.length;else if(e.key==='ArrowLeft')next=(i+buttons.length-1)%buttons.length;else if(e.key==='Home')next=0;else if(e.key==='End')next=buttons.length-1;else return;e.preventDefault();buttons[next].click();buttons[next].focus();};
+    main.append(tabs,...Object.values(panels));layout.append(main,rail);box.append(layout);
+    rail.append(node('h3','Sources'),node('p','Shared references for this project. Choose what to include in chat context.',{class:'library-meta'}));
+    const sourceHost=node('div',null);rail.append(sourceHost);sourcePanel(p,sourceHost,()=>draftDocument.reload(),async id=>{if(!mayChangeProject())return;tabs.querySelector('[aria-controls="project-documents"]').click();await draftDocument.openId(id);});
+    rail.append(button('Manage documents',()=>tabs.querySelector('[aria-controls="project-documents"]').click()),node('h3','Instructions'),node('p',p.instructions||'Add goals, preferences and constraints for project chats.',{class:'project-instructions'}),button('Edit instructions',()=>{if(mayChangeProject())projectForm(p);}),node('h3','Working folder'),node('p',p.workspace,{class:'library-meta'}),button('Browse files & context',()=>tabs.querySelector('[aria-controls="project-files"]').click()));
+    let sessions=data.sessions||[];
+    function drawConversations(){
+      ++conversationRequest;++handoffRequest;const panel=panels.conversations;panel.replaceChildren(node('h3','Conversations'));
+      const toolbar=node('div',null,{class:'project-conversation-tools'}),search=node('input',null,{type:'search',placeholder:'Search conversations','aria-label':'Search conversations'}),archive=node('select',null,{'aria-label':'Show conversations'});archive.append(node('option','Active conversations',{value:'exclude'}),node('option','Archived conversations',{value:'only'}),node('option','All conversations',{value:'include'}));toolbar.append(search,archive);panel.append(toolbar);
+      const notice=node('p',data.sessions_partial?(data.sessions_scope||'Showing a bounded set of conversations. Search to find older chats.'):'',{class:'library-meta',role:'status'}),list=node('div',null,{class:'project-conversations-list'}),linker=node('div',null);panel.append(notice,list,button('Link past conversation',safe(projects,()=>linkConversation(p,linker))),linker);
+      let searchVersion=0,timer;
+      function render(rows){list.replaceChildren();for(const s of rows){
+        const row=node('div',null,{class:'library-session project-conversation-row'}),info=node('div',null);info.append(node('strong',(s.pinned?'☆ ':'')+(s.title||s.id)),node('p',[s.started_at||s.created_at,s.turn_count===undefined?'':s.turn_count+' turns',s.archived?'Archived':''].filter(Boolean).join(' · ')));
+        const menu=node('details',null,{class:'project-menu'});menu.append(node('summary','Conversation options'));
+        menu.append(button('Rename',()=>conversationRename(p,s,menu)),button(s.pinned?'Unpin conversation':'Pin conversation',safe(projects,()=>updateConversation(p,s,{pinned:!s.pinned}))),button(s.archived?'Restore conversation':'Archive conversation',safe(projects,()=>updateConversation(p,s,{archived:!s.archived}))),button('Move to project',safe(projects,()=>conversationMove(p,s,menu))));
+        row.append(info,button('Open conversation',safe(projects,()=>conversation(p,s,panel,openHandoff,drawConversations))),menu);list.append(row);
+      }if(!rows.length)list.append(node('p','No conversations here yet. Start a new chat or change the search.'));}
+      render(sessions.filter(s=>!s.archived));
+      async function searchNow(){const version=++searchVersion;notice.textContent='Searching…';try{const result=await api('/api/projects/'+encodeURIComponent(p.id)+'/sessions/search?q='+encodeURIComponent(search.value)+'&archived='+archive.value);if(version!==searchVersion||!search.isConnected||selectedProject?.id!==p.id)return;render(result.sessions||[]);notice.textContent=result.partial?(result.scope||'Showing a bounded set of matching conversations.') : '';}catch(e){if(version===searchVersion&&search.isConnected)notice.textContent=e.message;}}
+      search.oninput=()=>{++searchVersion;clearTimeout(timer);timer=setTimeout(searchNow,180);};archive.onchange=()=>{clearTimeout(timer);searchNow();};
     }
-    if(!(data.sessions||[]).length)panels.conversations.append(node('p','No conversations yet. Start a new chat in this project; it will appear here for your next visit.'));
-    panels.instructions.append(node('pre',p.instructions||'No project instructions saved.',{class:'library-message'}));
-    panels.instructions.style.whiteSpace='pre-wrap';panels.instructions.style.overflowWrap='anywhere';
-    if(p.workspace===window.DREAM_SESSION?.workspace){
-      ProjectPanel.mount(panels.files,{token:TOKEN,onHandoff:chatDraft,onResumePreview:run=>chatDraft('/loop-resume '+run.run_id)});
-    }else panels.files.append(node('p','Open this project to browse its workspace files, pin context, and inspect saved runs.'));
+    drawConversations();
+    panels.instructions.append(node('h3','Project instructions'),node('pre',p.instructions||'No project instructions saved.',{class:'library-message'}),button('Edit project instructions',()=>{if(mayChangeProject())projectForm(p);}));
+    if(p.workspace===window.DREAM_SESSION?.workspace)ProjectPanel.mount(panels.files,{token:TOKEN,onHandoff:chatDraft,onResumePreview:run=>chatDraft('/loop-resume '+run.run_id)});
+    else panels.files.append(node('p','Open a chat in this project to browse its workspace files, pin context, and inspect saved runs.'),button('Open project workspace',safe(projects,()=>activateProject(p))));
     const draftDocument=documentPanel(p,panels.documents);
-    function openHandoff(draft,notice) {
-      tabs.querySelector('[aria-controls="project-documents"]').click();
-      draftDocument(draft);report(projects,notice||'Review this partial draft before saving.');
-    }
-    memoryPanel(p,panels.memory);
-    projects.detail.replaceChildren(box);
+    function openHandoff(draft,notice){tabs.querySelector('[aria-controls="project-documents"]').click();draftDocument(draft);report(projects,notice||'Review this partial draft before saving.');}
+    memoryPanel(p,panels.memory);projects.detail.replaceChildren(box);
   }
-  async function conversation(p,s,container,openHandoff) {
+  async function updateConversation(p,s,changes){
+    if(!mayChangeProject())return;const request=projectRequest;
+    const result=await api('/api/projects/'+encodeURIComponent(p.id)+'/sessions/'+encodeURIComponent(s.id),{expected_revision:p.revision,...changes});
+    if(result.project?.id!==p.id||result.session?.id!==s.id)throw Error('Conversation update was not confirmed. Refresh before retrying.');
+    await loadProjects();if(request===projectRequest&&selectedProject?.id===p.id)await openProject(p.id);
+  }
+  function conversationRename(p,s,container){
+    if(!mayChangeProject())return;const form=node('form',null),title=field(form,'Conversation name','input',{required:'',maxlength:'500'});title.value=s.title||'';
+    form.append(node('button','Save name',{type:'submit'}),button('Cancel rename',()=>{projectDraft=false;form.remove();}));container.append(form);title.focus();form.oninput=()=>{projectDraft=true;};
+    form.onsubmit=safe(projects,async()=>{const desired=title.value;const result=await api('/api/projects/'+encodeURIComponent(p.id)+'/sessions/'+encodeURIComponent(s.id),{expected_revision:p.revision,title:desired});if(result.project?.id!==p.id||result.session?.id!==s.id)throw Error('Conversation update was not confirmed. Refresh before retrying.');if(!form.isConnected)return;if(title.value!==desired){p.revision=result.project.revision;report(projects,'Saved earlier name. Your newer edit is still unsaved.');return;}projectDraft=false;await loadProjects();await openProject(p.id);});
+  }
+  async function conversationMove(p,s,container){
+    if(!mayChangeProject())return;if(s.id===window.DREAM_SESSION?.session_id)throw Error('The current conversation cannot be moved while it is active.');
+    const form=node('form',null),target=field(form,'Destination project','select',{required:'','aria-label':'Destination project'});target.append(node('option','Choose a project',{value:''}));
+    const choices=projectRows.filter(row=>row.id!==p.id&&!row.archived);for(const row of choices)target.append(node('option',row.name,{value:row.id}));
+    form.append(node('p','Moves the conversation and its source-linked history views. Workspace files, project notes and underlying memory records are not moved.'),node('button','Move conversation',{type:'submit'}),button('Cancel move',()=>{projectDraft=false;form.remove();}));container.append(form);target.focus();form.onchange=()=>{projectDraft=true;};
+    form.onsubmit=safe(projects,async()=>{const destination=choices.find(row=>row.id===target.value);if(!destination)return;const request=projectRequest;const result=await api('/api/projects/'+encodeURIComponent(p.id)+'/sessions/'+encodeURIComponent(s.id)+'/move',{target_project_id:destination.id,expected_revision:p.revision,target_expected_revision:destination.revision,confirmed:true});if(result.project?.id!==p.id||result.target_project?.id!==destination.id)throw Error('Move was not confirmed. Refresh both projects before retrying.');if(!form.isConnected||request!==projectRequest)return;projectDraft=false;await loadProjects();await openProject(p.id);report(projects,'Conversation moved. '+(result.notice||'Workspace files, project notes and underlying memory records were not moved.'));});
+  }
+  function sourcePanel(p,container,reloadDocuments,openReference){
+    const files=node('input',null,{type:'file',multiple:'','aria-label':'Add source files'}),drop=node('div',null,{class:'project-source-drop'}),state=node('p','Files up to 2 MiB. Add files here or drop them below.',{role:'status',class:'library-meta'}),list=node('div',null);drop.append(files,state);container.append(drop,list);
+    async function reload(){const result=await api('/api/projects/'+encodeURIComponent(p.id)+'/sources');if(!Array.isArray(result.sources))throw Error('Source list was not confirmed. Refresh again before adding files.');if(!container.isConnected)return;list.replaceChildren();for(const source of result.sources||[]){const row=node('div',null,{class:'project-source-row'});row.append(node('strong',source.name),node('small',source.state==='extracted'?'Text extracted':source.state==='partial'?'Partial extraction':'Text unavailable'));if(source.error)row.append(node('p',source.error));row.append(node('small',source.document_id?'Review the extracted reference and choose context inclusion.':'Original saved; no text included in context.'));if(source.document_id)row.append(button('Review reference',safe(projects,()=>openReference(source.document_id))));list.append(row);}if(!list.children.length)list.append(node('p','No imported files yet.',{class:'library-meta'}));}
+    let pending=false,uncertain=false;
+    async function upload(selection){if(pending||uncertain||!selection.length)return;if(!mayChangeProject())return;pending=true;files.disabled=true;const request=projectRequest;try{for(const file of selection){if(!container.isConnected||request!==projectRequest)break;if(file.size>2*1024*1024)throw Error(file.name+' exceeds the 2 MiB limit.');if(!window.crypto?.subtle)throw Error('File verification requires localhost or HTTPS. Open Dream through its local address before adding files.');state.textContent='Adding '+file.name+'…';const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),byte=>byte.toString(16).padStart(2,'0')).join('');uncertain=true;const response=await fetch('/api/projects/'+encodeURIComponent(p.id)+'/sources?name='+encodeURIComponent(file.name),{method:'POST',headers:{'X-Dream-Token':TOKEN,'Content-Type':'application/octet-stream'},body:file});const result=await response.json();if(!response.ok){throw Error(result.error||'File import failed.');}if(!result.source?.id||result.source.sha256!==digest||result.source.size!==file.size)throw Error('Import was not confirmed. Refresh sources before retrying.');uncertain=false;if(!container.isConnected||request!==projectRequest)break;state.textContent=result.source.state==='extracted'?'Saved. Choose whether to include the extracted document in context.':'Saved with '+result.source.state+' text extraction. Review the source details.';await reload();await reloadDocuments();}}catch(e){if(container.isConnected)state.textContent=e.message+(uncertain?' The save outcome is unknown. Refresh sources before adding files again.':'');}finally{pending=false;files.disabled=uncertain;if(!uncertain)files.value='';}}
+    files.onchange=()=>upload([...files.files]);drop.ondragover=e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();drop.classList.add('dragover');}};drop.ondragleave=()=>drop.classList.remove('dragover');drop.ondrop=e=>{e.preventDefault();drop.classList.remove('dragover');upload([...e.dataTransfer.files]);};
+    container.append(button('Refresh sources',safe(projects,async()=>{if(pending)return;await reload();uncertain=false;files.disabled=false;files.value='';state.textContent='Sources refreshed. Review saved files before adding more.';})));safe(projects,reload)();
+  }
+  async function conversation(p,s,container,openHandoff,back) {
     ++handoffRequest;
     const expected=selectedProject?.id,request=++conversationRequest;
     const data=await api('/api/projects/'+encodeURIComponent(p.id)+'/sessions/'+encodeURIComponent(s.id));
     if(selectedProject?.id!==expected || request!==conversationRequest)return;
-    container.replaceChildren(node('h3',s.title||s.id));
+    container.replaceChildren(button('Back to conversations',()=>{++conversationRequest;back();container.querySelector('input')?.focus();}),node('h3',s.title||s.id));
     container.append(node('p',data.recovery?.summary||'Saved chat outcome is unknown. Inspect existing results before continuing.',{class:'library-notice',role:'status','data-chat-recovery':''}));
     container.append(button('Continue conversation',safe(projects,()=>activateProject(p,s.id)),{class:'primary'}),node('p','Continue restores saved context into a new model session. Previously executed tools are not replayed.',{class:'library-notice'}));
     container.append(button('Draft project handoff',safe(projects,async()=>{
@@ -400,6 +580,8 @@
     if(data.partial)messages.prepend(node('p','Showing a bounded excerpt of this conversation.'));
     if(!messages.children.length)messages.append(node('p','No saved messages are available.'));
     container.append(messages);
+    let offset=(data.offset||0)+(data.turns||[]).length;
+    if(offset<(data.total||0)){const earlier=button('Load earlier messages',safe(projects,async()=>{const result=await api('/api/projects/'+encodeURIComponent(p.id)+'/sessions/'+encodeURIComponent(s.id)+'?offset='+offset+'&limit=100');if(selectedProject?.id!==expected||request!==conversationRequest||!messages.isConnected)return;for(const turn of [...(result.turns||[])].reverse()){if(turn.role==='turn_status')continue;const row=node('article',null,{class:'library-message'});row.append(node('strong',turn.role==='assistant_partial'?'Partial assistant reply':turn.role),node('pre',turn.content||''));messages.prepend(row);}offset+=(result.turns||[]).length;if(offset>=(result.total||0)||!(result.turns||[]).length)earlier.remove();}));container.insertBefore(earlier,messages);}
   }
 
   async function linkConversation(project,container) {
@@ -414,7 +596,7 @@
     form.onsubmit=safe(projects,async()=>{
       if(!mayChangeProject())return;
       await api('/api/projects/'+encodeURIComponent(project.id)+'/sessions',{session_id:select.value,confirmed_project:true});
-      await projects.refresh();await openProject(project.id);report(projects,'Conversation linked to this project.');
+      await loadProjects();await openProject(project.id);report(projects,'Conversation linked to this project.');
     });
   }
   function documentPanel(project, container) {
@@ -426,17 +608,17 @@
     async function reload() {
       const data=await api('/api/projects/'+encodeURIComponent(project.id)+'/documents');
       list.replaceChildren();
-      for(const d of data.documents||[]){const row=node('div',null,{class:'library-session'});row.append(node('span',d.title+' · '+d.kind+(d.include?' · In project context':'')),button('Edit document',safe(projects,async()=>{
-        if(!mayChangeProject())return;
-        const request=++documentRequest;
-        const full=await api('/api/projects/'+encodeURIComponent(project.id)+'/documents/'+encodeURIComponent(d.id));
-        if(request!==documentRequest || !container.isConnected || !mayChangeProject())return;
-        editDocument(project,editor,full,reload);
-      })));list.append(row);}
+      for(const d of data.documents||[]){const row=node('div',null,{class:'library-session'});row.append(node('span',d.title+' · '+d.kind+(d.include?' · In project context':'')),button('Edit document',safe(projects,()=>openId(d.id))));list.append(row);}
       if(!list.children.length)list.append(node('p','No documents yet. Add a reference, decision log, or project memory note.'));
     }
     safe(projects,reload)();
-    return draft=>editDocument(project,editor,draft,reload);
+    async function openId(id){
+      if(!mayChangeProject())return;const request=++documentRequest,owner=projectRequest;
+      const full=await api('/api/projects/'+encodeURIComponent(project.id)+'/documents/'+encodeURIComponent(id));
+      if(request!==documentRequest||owner!==projectRequest||selectedProject?.id!==project.id||!container.isConnected||!mayChangeProject())return;
+      editDocument(project,editor,full,reload);
+    }
+    const open=draft=>editDocument(project,editor,draft,reload);open.reload=reload;open.openId=openId;return open;
   }
   function editDocument(project,container,initial,reload) {
     ++documentRequest;++handoffRequest;
@@ -479,7 +661,7 @@
   }
   empty(projects,'Pick up where you left off','Save a workspace as a project. Its conversations and instructions stay together across visits.',button('Create a project',newProject,{class:'primary'}));
   window.addEventListener('dream:session',()=>{
-    ++handoffRequest;drawProjects();projects.loaded=false;
+    ++handoffRequest;drawProjects();updateProjectReturn();projects.loaded=false;if(!projectRows.length)projects.refresh();
     const files=projects.detail.querySelector('#project-files');
     if(files){
       if(selectedProject?.workspace!==window.DREAM_SESSION?.workspace)files.replaceChildren(node('p','Open this project to browse its workspace files and context.'));
@@ -490,10 +672,10 @@
   window.addEventListener('beforeunload',e=>{if(skillDraft||projectDraft||memoryDirty){e.preventDefault();e.returnValue='';}});
   // Memory (owner request): read, edit, delete and consolidate what Dream remembers --
   // global memories and per-project notebooks. Saving writes the file; nothing runs.
-  // DREAM-183: Lucid Control -- the files that shape what Dream knows and how it answers, in one place: Global and
+  // DREAM-183: Memories -- the files that shape what Dream knows and how it answers, in one place: Global and
   // Current Project columns with the response styles (the board), and the memories list. Opening a file or a memory
-  // swaps the board for its editor; "Back to Lucid Control" returns.
-  const memory=page('memory','Lucid Control','What Dream knows and how it answers: your instructions, this project\'s files, the response style and every memory, in one place.');
+  // swaps the board for its editor; "Back to Memories" returns.
+  const memory=page('memory','Memories','What Dream knows and how it answers: your instructions, this project\'s files, the response style and every memory, in one place.');
   memory.root.classList.add('lucid');
   memory.aside.prepend(node('h2','Memories',{class:'lucid-heading'}));
   let lucidReturn=null;   // the card a file or memory was opened from: focus goes back there
@@ -616,8 +798,8 @@
   const contextSize=n=>Number.isFinite(n)?bytes(n):'unknown size';
   const contextLabel=r=>[r.recipient||'unknown recipient',r.protocol==='openai_responses'&&('Responses · '+(r.purpose==='input_tokens'?'input count':'inference')),r.agent,r.model||'model unknown','attempt '+r.attempt,r.status,
     Number.isFinite(r.created_at)?new Date(r.created_at*1000).toLocaleTimeString():''].filter(Boolean).map(String).join(' · ');
-  let contextEpoch=0,contextClear=null;     // a session change drops answers in flight and empties the panel on show
-  window.addEventListener('dream:session',()=>{++contextEpoch;contextClear?.();});
+  let contextEpoch=0,contextClear=null,liveContextClear=null;     // drop stale session previews immediately
+  window.addEventListener('dream:session',()=>{++contextEpoch;contextClear?.();liveContextClear?.();});
   function contextDetail(data){
     const r=data.record,u=r.usage||{},t=r.tokenizer||{},q=r.request||{},out=[node('h3',contextLabel(r))];
     const responses=r.protocol==='openai_responses';
@@ -752,9 +934,307 @@
     panel.append(node('h2','Effective context'),node('p','A bounded preview journal of what each HTTP request this session sent to a model carried: the sections of its prompt with their sources, hashes and sizes captured as it left, short redacted previews, and the token counts the server reported. It is not a copy of the request: text a preview leaves out is not retained. Requests a provider\'s own SDK or CLI assembles are not observed.',{class:'lucid-note'}),actions,status,picker,detail);
     return panel;
   }
+  // Context rewriting is a live, session-bound control; saved defaults are separate.
+  const contextRewrite = {data:null, busy:false, epoch:0, request:0, error:'', readError:'', notice:'', listeners:new Set()};
+  const rewriteIdentity=()=>window.DREAM_SESSION?.session_id||'';
+  const rewriteLabel=data=>!data?'…':data.mode==='off'?'Off':({auto:'Auto',manual:'Manual',turn:'Every turn',step:'Every step',
+    threshold:'At '+(Number(data.rewrite_tokens)>=1000?(Number(data.rewrite_tokens)/1000).toLocaleString()+'k':data.rewrite_tokens)})[data.schedule]||'Manual';
+  function notifyRewrite(){for(const listener of contextRewrite.listeners)listener();}
+  async function rewriteRequest(op, values={}){
+    const sid=rewriteIdentity(),epoch=contextRewrite.epoch,request=++contextRewrite.request;
+    if(!sid)throw Error('Connect an agent to manage its context.');
+    const reply=await api('/api/control',{action:'context_management',op,session_id:sid,...values});
+    if(epoch!==contextRewrite.epoch||request!==contextRewrite.request||sid!==rewriteIdentity())return null;
+    if(reply.ok!==true)throw Error(reply.error||'Dream did not confirm the context change.');
+    const data=reply.result;
+    if(!data||data.session_id!==sid)throw Error('Context response belongs to another session. Refresh before trying again.');
+    contextRewrite.data=data;contextRewrite.readError='';if(op!=='status')contextRewrite.error='';
+    // A local rewrite can change working context without a model turn/statistics
+    // event. Use only this session's validated estimate, never provider usage.
+    if(data.supported!==false&&data.available===true&&Number.isFinite(data.tokens)&&data.tokens>=0&&Number.isFinite(data.window)&&data.window>0){
+      window.dispatchEvent(new CustomEvent('dream:event',{detail:{m:{kind:'context_budget',data:{input_tokens:data.tokens,window:data.window,estimated:true,method:'current working context estimate'}},replay:false}}));
+    }
+    notifyRewrite();return data;
+  }
+  async function changeRewrite(op,values){
+    if(contextRewrite.busy)return null;
+    const epoch=contextRewrite.epoch;contextRewrite.busy=true;contextRewrite.error='';contextRewrite.notice='';notifyRewrite();
+    try{return await rewriteRequest(op,values);}
+    catch(error){if(epoch===contextRewrite.epoch){contextRewrite.error=error.message;notifyRewrite();}return null;}
+    finally{if(epoch===contextRewrite.epoch){contextRewrite.busy=false;notifyRewrite();}}
+  }
+  async function readRewrite(){
+    if(contextRewrite.busy||!rewriteIdentity())return;
+    const epoch=contextRewrite.epoch,request=contextRewrite.request+1;
+    try{await rewriteRequest('status');}
+    catch(error){
+      if(epoch===contextRewrite.epoch&&request===contextRewrite.request){
+        contextRewrite.readError=error.message;notifyRewrite();
+      }
+    }
+  }
+  function rewriteValues(data){return {mode:data.mode||'off',schedule:data.schedule||'auto',
+    rewrite_at:data.rewrite_at??50,rewrite_tokens:data.rewrite_tokens??64000,target:data.target??25,
+    companion_model:data.companion_model||''};}
+  function resetRewrite(){contextRewrite.epoch++;contextRewrite.data=null;contextRewrite.error='';contextRewrite.readError='';contextRewrite.notice='';contextRewrite.busy=false;document.getElementById('ctx-reset-dialog')?.close();notifyRewrite();readRewrite();}
+  async function recoverContext(operation){
+    if(contextRewrite.busy)return;
+    const sid=rewriteIdentity(),epoch=contextRewrite.epoch;
+    if(!sid)return;
+    contextRewrite.busy=true;contextRewrite.error='';contextRewrite.notice=operation==='reset'?'Resetting working context…':'Compacting working context…';notifyRewrite();
+    try{
+      const reply=await api('/api/control',{action:'session_recovery',operation,argument:'',session_id:sid});
+      if(epoch!==contextRewrite.epoch||sid!==rewriteIdentity())return;
+      if(reply.ok!==true||!Array.isArray(reply.result?.notices))throw Error(reply.error||'Dream did not confirm recovery. Check the chat before retrying.');
+      // The backend publishes history and notices through the shared event bus.
+      // Keep this receipt separate: replaying it here would duplicate the chat.
+      contextRewrite.notice=reply.result.notices.join(' ')||(operation==='reset'?'Working context reset. Saved history and files remain.':'Context compacted.');
+    }catch(error){if(epoch===contextRewrite.epoch&&sid===rewriteIdentity()){contextRewrite.notice='';contextRewrite.error=error.message;}}
+    finally{if(epoch===contextRewrite.epoch&&sid===rewriteIdentity()){contextRewrite.busy=false;notifyRewrite();}}
+  }
+  function confirmContextReset(){
+    if(contextRewrite.busy||!rewriteIdentity())return;
+    document.getElementById('ctx-reset-dialog')?.remove();
+    const sid=rewriteIdentity(),epoch=contextRewrite.epoch;
+    const dialog=node('dialog',null,{id:'ctx-reset-dialog',class:'cw-dialog ctx-reset-dialog','aria-labelledby':'ctx-reset-title','aria-describedby':'ctx-reset-description'});
+    const cancel=button('Cancel',()=>dialog.close());
+    const confirm=button('Reset working context',()=>{
+      dialog.close();
+      if(epoch===contextRewrite.epoch&&sid===rewriteIdentity())recoverContext('reset');
+    });
+    const actions=node('div',null,{class:'library-actions'});actions.append(cancel,confirm);
+    dialog.append(node('h2','Reset context?',{id:'ctx-reset-title'}),node('p','Start with empty working context for this session. Saved conversation history and project files remain. Your unsent draft is kept. This does not restart Dream or reload the model.',{id:'ctx-reset-description'}),actions);
+    dialog.addEventListener('close',()=>{dialog.remove();$('ctx-reset-now')?.focus();},{once:true});
+    document.body.append(dialog);dialog.showModal();cancel.focus();
+  }
+  let rewriteSession=rewriteIdentity();
+  window.addEventListener('dream:session',()=>{const next=rewriteIdentity();if(next!==rewriteSession){rewriteSession=next;resetRewrite();}});
+  window.addEventListener('dream:project-reset',()=>{rewriteSession='';resetRewrite();});
+  function mountRewriteControl(){
+    const anchor=$('cw-context')||$('perf');if(!anchor||$('ctx-rewrite'))return;
+    const wrap=node('span',null,{class:'ctx-rewrite-controls'});
+    const cycle=button('Ctx Rewrite · …',async()=>{
+      const data=contextRewrite.data;if(!data||contextRewrite.busy)return;
+      const values=rewriteValues(data),order=['off','auto','manual','turn','threshold'];
+      const previous=data.mode==='off'?'off':data.schedule;
+      const next=order[(Math.max(0,order.indexOf(previous))+1)%order.length];
+      values.mode=next==='off'?'off':data.manager==='companion'?'companion':'self';
+      if(next!=='off')values.schedule=next;
+      await changeRewrite('configure',values);
+    },{id:'ctx-rewrite',class:'cw-context','aria-label':'Ctx Rewrite: loading','aria-describedby':'ctx-rewrite-feedback'});
+    const details=button('⚙',()=>openRewriteDetails(),{id:'ctx-rewrite-settings',class:'cw-context',
+      'aria-label':'Context rewrite settings and history','aria-haspopup':'dialog',title:'Context rewrite settings, Review now, and history'});
+    const feedback=node('span','',{id:'ctx-rewrite-feedback',class:'ctx-rewrite-feedback',role:'status','aria-live':'polite'});
+    const recovery=node('span',null,{class:'ctx-recovery-actions',role:'group','aria-label':'Context actions'});
+    const compact=button('Compact',()=>recoverContext('compact'),{id:'ctx-compact-now',class:'cw-context',title:'Reduce working context locally, without a model request.'});
+    const rewrite=button('Rewrite',async()=>{
+      const data=await changeRewrite('review');
+      if(data){
+        const attempt=data.maintenance||{},result=String(attempt.result||'').replaceAll('_',' ');
+        if(attempt.error||['unavailable','error','failed'].includes(attempt.result)||['error','failed'].includes(attempt.state)){
+          contextRewrite.error=String(attempt.error||'Rewrite did not run: '+(result||attempt.state)+'. Check context rewrite settings.');contextRewrite.notice='';
+        }else if(data.mode==='off'){
+          contextRewrite.error='Rewriting is off. Choose Auto or Manual with the Ctx Rewrite control, then try again.';contextRewrite.notice='';
+        }else contextRewrite.notice=['no_change','rewritten'].includes(attempt.result)?'Rewrite review completed: '+result+'.':'Rewrite status: '+String(result||attempt.state||'No result reported. Check context rewrite settings.').replaceAll('_',' ');
+        notifyRewrite();
+      }
+    },{id:'ctx-review-now',class:'cw-context','aria-describedby':'ctx-rewrite-action-help'});
+    const rewriteHelp=node('span','Rewriting is off. Choose Auto or Manual with the Ctx Rewrite control to use Rewrite.',{id:'ctx-rewrite-action-help',class:'ctx-action-help'});
+    const reset=button('Clear ctx',confirmContextReset,{id:'ctx-reset-now',class:'cw-context','aria-haspopup':'dialog'});
+    recovery.append(compact,rewrite,reset);
+    wrap.append(cycle,details,recovery,rewriteHelp,feedback);anchor.after(wrap);
+    // DREAM-458 (owner, 2026-11-15): a conversation on Claude, Codex, Grok or Gemini keeps its own context, so Dream
+    // cannot rewrite, compact or clear it -- every control here stays off for it. DREAM-487 (owner, 2026-11-17): the
+    // explanatory sentence wrapped and disturbed the prompt area, so it is gone; the greyed controls plus the pill's
+    // "not available" label and tooltip carry the meaning without any visible body text.
+    // DREAM-642 (owner, 2026-11-19): the off-guidance sentence did the same, and so did a result message. Nothing
+    // written here may change the layout under the prompt box: the guidance is for screen readers (the disabled
+    // Rewrite button's tooltip says it), and a result message floats over the page and goes away by itself.
+    const OFF_HELP=rewriteHelp.textContent;
+    let feedbackTimer=0,feedbackSaid='';feedback.hidden=true;
+    const placeFeedback=()=>{if(feedback.hidden)return;const at=cycle.getBoundingClientRect(),high=feedback.offsetHeight,below=at.bottom+6;
+      feedback.style.left=Math.max(8,Math.min(at.left,innerWidth-feedback.offsetWidth-8))+'px';
+      feedback.style.top=(below+high+8<=innerHeight?below:Math.max(8,at.top-6-high))+'px';};
+    window.addEventListener('resize',placeFeedback);
+    const update=()=>{const data=contextRewrite.data,unsupported=data?.supported===false,label=unsupported?'not available':rewriteLabel(data);
+      cycle.textContent='Ctx Rewrite · '+(data?label:rewriteIdentity()?'…':'Off');
+      wrap.dataset.unsupported=String(unsupported);   // DREAM-642: its three switched-off actions give way in a narrow window
+      cycle.setAttribute('aria-label',unsupported?'Ctx Rewrite: not available in this conversation.':'Ctx Rewrite: '+(data?label:'unavailable')+'. Activate to cycle Off, Auto, Manual, Every turn, At threshold.');
+      cycle.setAttribute('aria-busy',String(contextRewrite.busy));
+      cycle.dataset.enabled=String(Boolean(data&&!unsupported&&data.mode!=='off'));
+      cycle.disabled=contextRewrite.busy||!data||data.supported===false;
+      cycle.title=data?.supported===false?(data.reason||data.error||'This session does not expose its context to Dream.'):
+        'Cycle Off → Auto → Manual → Every turn → At threshold. Reviews use model requests. Open settings for the file and actual results.';
+      for(const action of [compact,rewrite,reset])action.disabled=contextRewrite.busy||!rewriteIdentity()||data?.supported===false;
+      rewrite.disabled=rewrite.disabled||!data||data.mode==='off';
+      rewriteHelp.textContent=OFF_HELP;
+      rewriteHelp.hidden=unsupported||data?.mode!=='off';
+      rewrite.title=data?.mode==='off'?rewriteHelp.textContent:'Ask the configured context manager to review and rewrite eligible context.';
+      details.disabled=contextRewrite.busy;
+      const error=contextRewrite.error||contextRewrite.readError,said=error||contextRewrite.notice;
+      if(said!==feedbackSaid){feedbackSaid=said;feedback.textContent=said;feedback.hidden=!said;clearTimeout(feedbackTimer);placeFeedback();
+        if(said&&!contextRewrite.busy)feedbackTimer=setTimeout(()=>{feedback.hidden=true;},error?12000:6000);}
+      feedback.dataset.error=String(Boolean(error));
+    };
+    contextRewrite.listeners.add(update);update();readRewrite();
+    setInterval(()=>{if(!document.hidden&&rewriteIdentity())readRewrite();},5000);
+  }
+  let rewriteDialog=null;
+  function openRewriteDetails(){
+    if(!rewriteDialog){
+      rewriteDialog=node('dialog',null,{class:'cw-dialog ctx-rewrite-dialog','aria-label':'Context rewrite settings and history'});
+      const close=button('Close',()=>rewriteDialog.close(),{'aria-label':'Close context rewrite settings'});
+      rewriteDialog.append(close);document.body.append(rewriteDialog);
+      rewriteDialog.addEventListener('close',()=>{$('ctx-rewrite-settings')?.focus();});
+    }
+    rewriteDialog.querySelector('.lucid-live-context')?.remove();
+    rewriteDialog.append(liveContextPanel({inDialog:true}));rewriteDialog.showModal();readRewrite();
+  }
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',mountRewriteControl,{once:true});
+  else mountRewriteControl();
+  function liveContextPanel({inDialog=false}={}){
+    const number=value=>typeof value==='number'&&Number.isFinite(value)?value.toLocaleString():'Unavailable';
+    const panel=node('section',null,{class:'lucid-styles lucid-live-context dream-panel','aria-label':'Live model context'});
+    const status=node('p','Reading this session’s live context…',{class:'lucid-note',role:'status','aria-live':'polite'});
+    const identity=node('p','',{class:'lucid-note','aria-label':'Context owner'});
+    const path=node('p','',{class:'lucid-note','aria-label':'Context file path'}),text=node('pre','',{'aria-label':'Live context file',tabindex:'0'});
+    const history=node('div','',{'aria-label':'Context edit history'}),outcome=node('div','',{'aria-label':'Last context review'});
+    const details=node('details'),summary=node('summary','Context file contents');details.append(summary,text);
+    const form=node('form',null,{class:'ctx-rewrite-form','aria-label':'Context rewrite configuration'});
+    const mode=field(form,'Manager','select',{'aria-label':'Context rewrite manager'});
+    for(const [key,label] of [['off','Off'],['self','Main model'],['companion','Companion']])mode.append(node('option',label,{value:key}));
+    const schedule=field(form,'Schedule','select',{'aria-label':'Context rewrite schedule'});
+    for(const [key,label] of [['auto','Auto'],['manual','Manual — Review now'],['turn','Every completed turn'],['step','Every model step'],['threshold','At token threshold']])schedule.append(node('option',label,{value:key}));
+    const threshold=field(form,'At threshold (tokens)','input',{type:'number',min:'4096',max:'2000000',step:'1',required:'','aria-label':'Context rewrite token threshold'});
+    const auto=field(form,'Auto pressure point (% of window)','input',{type:'number',min:'10',max:'90',step:'1',required:'','aria-label':'Auto review percentage'});
+    const target=field(form,'Rewrite target (% of window)','input',{type:'number',min:'5',max:'80',step:'1',required:'','aria-label':'Context rewrite target percentage'});
+    // DREAM-439 (owner, 2026-11-14): the companion is chosen from this session provider's model list, never typed.
+    // The list is read only once Companion is in use; a saved model missing from it stays selectable.
+    const companion=field(form,'Companion model (optional)','select',{'aria-label':'Context companion model'});
+    const companionNote=node('p','',{class:'lucid-note'});companion.parentElement.append(companionNote);
+    let companionCatalog=null,companionKey='';
+    function drawCompanion(selected){
+      const rows=companionCatalog?.models||[];
+      companion.replaceChildren(node('option','Same as conversation model',{value:''}));
+      for(const row of rows)companion.append(node('option',(row.label||row.id)+(row.suggested?' · suggested':''),{value:row.id}));
+      if(selected&&!rows.some(row=>row.id===selected))companion.append(node('option',selected+' · saved',{value:selected}));
+      companion.value=selected||'';
+      if(companionCatalog&&window.DreamModelCatalog)companionNote.textContent=window.DreamModelCatalog.describe(companionCatalog,selected);
+    }
+    async function loadCompanion(){
+      const provider=contextRewrite.data?.provider,key=JSON.stringify([provider,rewriteIdentity()]);
+      if(companion.disabled||!provider||!window.DreamModelCatalog||key===companionKey)return;
+      companionKey=key;companionCatalog=null;companionNote.textContent='Loading models…';
+      let result;
+      try{result=await window.DreamModelCatalog.read(provider,'shared');}
+      catch(error){result={state:'error',models:[],error:error.message};}
+      if(key!==companionKey)return;
+      companionCatalog=result;drawCompanion(companion.value);
+    }
+    drawCompanion('');
+    const help=node('p','Manual reviews only when you choose Review now. Every turn reviews after a completed user turn; Every model step reviews between model requests, including tool loops. Auto adapts to context growth and window pressure, and can review before its pressure point. At threshold uses the token count. Reviews may use paid provider requests.',{class:'lucid-note'});
+    let dirty=false,observedSession=rewriteIdentity(),historyVersion=null;
+    const adapt=()=>{threshold.disabled=schedule.value!=='threshold';auto.disabled=schedule.value!=='auto';companion.disabled=mode.value!=='companion';loadCompanion();};
+    form.oninput=()=>{dirty=true;adapt();};form.onchange=()=>{dirty=true;adapt();};
+    const apply=node('button','Apply to this session',{type:'submit'});form.append(apply);
+    form.onsubmit=async event=>{event.preventDefault();if(!form.reportValidity())return;
+      if(Number(target.value)>=Number(auto.value)){status.textContent='The rewrite target must be below the Auto review percentage.';return;}
+      const applied=await changeRewrite('configure',{mode:mode.value,schedule:schedule.value,
+        rewrite_at:Number(auto.value),rewrite_tokens:Number(threshold.value),target:Number(target.value),companion_model:companion.value});
+      if(applied){dirty=false;render();}
+    };
+    const actions=node('div',null,{class:'library-actions'});
+    const review=button('Review now',()=>changeRewrite('review',{}));
+    actions.append(review,button('Refresh live context',()=>readRewrite()));
+    const view=lucidView;
+    function render(){
+      if(!panel.isConnected)return;
+      const data=contextRewrite.data,sid=rewriteIdentity();
+      if(sid!==observedSession){dirty=false;observedSession=sid;historyVersion=null;companionCatalog=null;companionKey='';companionNote.textContent='';identity.textContent='';text.textContent='';path.textContent='';history.replaceChildren();outcome.replaceChildren();}
+      const values=rewriteValues(data||{});
+      if(!dirty){mode.value=values.mode;schedule.value=values.schedule;
+        threshold.value=values.rewrite_tokens;auto.value=values.rewrite_at;target.value=values.target;drawCompanion(values.companion_model);adapt();}
+      const locked=contextRewrite.busy||!data||data.supported===false;
+      apply.disabled=locked;mode.disabled=locked;schedule.disabled=locked;target.disabled=locked;
+      threshold.disabled=locked||schedule.value!=='threshold';auto.disabled=locked||schedule.value!=='auto';
+      companion.disabled=locked||mode.value!=='companion';loadCompanion();
+      review.disabled=locked||data.mode==='off';
+      form.setAttribute('aria-busy',String(contextRewrite.busy));
+      const error=contextRewrite.error||contextRewrite.readError;
+      if(!data){status.textContent=error||(sid?'Reading this session’s live context…':'Connect an agent to manage its context.');return;}
+      status.textContent=error||(data.supported===false?(data.reason||data.error||'This native SDK/CLI session does not expose its context to Dream.'):
+        'Selected: '+rewriteLabel(data)+' · '+(data.manager==='companion'?'Companion':'Main model')+'. '+
+        (data.available?`${number(data.tokens)} of ${number(data.window)} estimated tokens · ${number(data.message_count)} blocks · revision ${number(data.revision)}`:
+          data.mode==='off'?'Rewriting is off. No review will be scheduled.':'No context file yet. It is created when this agent starts its next turn.'));
+      identity.textContent='Chat context: '+[data.provider||'Provider unreported',data.model||'Model unreported'].join(' · ')+' · Session '+sid;
+      path.textContent=data.path||'';if(text.textContent!==(data.text||''))text.textContent=data.text||'';
+      summary.textContent='Working context Markdown'+(data.truncated?' (preview truncated)':'');
+      const attempt=data.maintenance||{};outcome.replaceChildren(node('h3','Last review'));
+      const result=attempt.result;
+      outcome.append(node('p',`Status: ${String(attempt.state||'idle').replaceAll('_',' ')}${result?' · Last result: '+String(result).replaceAll('_',' '):' · No review result yet.'}${attempt.last_attempt?' · '+attempt.last_attempt:''}`,{class:'lucid-note'}));
+      if(attempt.model)outcome.append(node('p','Reviewed by '+attempt.model+(attempt.manager==='companion'?' (companion)':''),{class:'lucid-note'}));
+      if(attempt.before!==undefined||attempt.after!==undefined)outcome.append(node('p',`${number(attempt.before)} → ${number(attempt.after)} estimated tokens · revision ${number(attempt.revision)}`,{class:'lucid-note'}));
+      if(attempt.error)outcome.append(node('p',String(attempt.error),{class:'lucid-note'}));
+      const diff=attempt.diff||data.diff;
+      if(typeof diff==='string'&&diff){const expand=node('details');expand.append(node('summary','Review diff'),node('pre',diff,{tabindex:'0'}));outcome.append(expand);}
+      const version=JSON.stringify([data.history||[],data.maintenance_history||[]]);
+      if(version!==historyVersion){
+        historyVersion=version;
+        const opened=new Set([...history.querySelectorAll('details[open][data-context-edit]')].map(n=>n.dataset.contextEdit));
+        history.replaceChildren(node('h3','Recent edits'));
+        for(const edit of (Array.isArray(data.history)?data.history:[]).slice(-20).reverse()){
+          const entry=node('details',null,{'data-context-edit':String(edit.revision)});
+          entry.open=opened.has(String(edit.revision));
+          entry.append(node('summary',`${edit.undo?'Undo':'Edit'} ${number(edit.revision)} · ${number(edit.tokens_before)} → ${number(edit.tokens_after)} estimated tokens`));
+          entry.append(node('p',`${(edit.pinned_restored||[]).length} locked blocks restored · ${(edit.deleted||[]).length} removed · ${(edit.added||[]).length} added`,{class:'lucid-note'}));
+          const changes=Array.isArray(edit.changes)?edit.changes:[];
+          if(!changes.length)entry.append(node('p','Before/after previews were not recorded for this edit.',{class:'lucid-note'}));
+          for(const change of changes){
+            const block=node('section',null,{'aria-label':'Changed context block '+String(change.id||'')});
+            block.append(node('h4','Block '+String(change.id||'')),node('p','Before'),
+              node('pre',String(change.before??''),{tabindex:'0','aria-label':'Before context edit'}),node('p','After'),
+              node('pre',String(change.after??''),{tabindex:'0','aria-label':'After context edit'}));
+            if(change.truncated)block.append(node('p','Preview truncated. Full context versions are retained on disk.',{class:'lucid-note'}));
+            entry.append(block);
+          }
+          if(Array.isArray(edit.edited)&&edit.edited.length>changes.length)entry.append(node('p',
+            `Showing ${changes.length} of ${edit.edited.length} edited blocks.`,{class:'lucid-note'}));
+          history.append(entry);
+        }
+        if(!data.history?.length)history.append(node('p','No context edits applied yet.',{class:'lucid-note'}));
+        if(data.maintenance_history?.length){const journal=node('details',null,{'data-context-edit':'attempts'});journal.open=opened.has('attempts');journal.append(node('summary','Review attempts'));
+          for(const item of data.maintenance_history.slice(-20).reverse())journal.append(node('p',
+            [item.time||item.last_attempt, item.event||item.result||item.state, item.error].filter(Boolean).join(' · '),{class:'lucid-note'}));
+          history.append(journal);}
+      }
+    }
+    contextRewrite.listeners.add(render);
+    const clear=()=>{historyVersion=null;identity.textContent='';text.textContent='';path.textContent='';history.replaceChildren();outcome.replaceChildren();status.textContent='Session changed. Waiting for its live context.';};
+    if(!inDialog)liveContextClear=clear;
+    panel.append(node('h2','Ctx Rewrite'),node('p','Working context is kept in a Markdown file on disk, separate from durable Memories. Dream rewrites only eligible history; protected instructions stay. Viewing or refreshing sends no model request. Overflow handling remains a separate safety net.',{class:'lucid-note'}),identity,status,form,help,actions,outcome,path,details,history);
+    const timer=setInterval(()=>{if(!panel.isConnected||(!inDialog&&view!==lucidView)){clearInterval(timer);contextRewrite.listeners.delete(render);return;}
+      if(!document.hidden&&(inDialog?rewriteDialog?.open:document.documentElement.dataset.dreamView==='memory'))readRewrite();},3000);
+    setTimeout(()=>{render();readRewrite();},0);return panel;
+  }
+  const styleScope=()=>JSON.stringify([window.DREAM_SESSION?.workspace??null,window.DREAM_SESSION?.session_id??null]);
+  let styleEpoch=0,styleObserved=styleScope();
+  function resetStyleScope(force=false){
+    const next=styleScope();if(!force&&next===styleObserved)return;styleObserved=force?null:next;styleEpoch++;
+    // Keep an open file editor intact; only the response-style controls are invalidated.
+    memory.detail.querySelector('.lucid-styles[aria-label="Response style"]')?.replaceChildren(node('h2','Response style'),node('p','Loading response styles for this workspace…',{role:'status'}));
+    if(!force&&!memory.root.hidden&&!openMemory)drawLucidBoard().catch(error=>report(memory,error.message,true));
+  }
+  window.addEventListener('dream:project-reset',()=>resetStyleScope(true));
+  window.addEventListener('dream:session',()=>resetStyleScope());
   async function drawLucidBoard(){
-    const view=lucidView;const data=await api('/api/lucid');
-    if(view!==lucidView||openMemory)return;   // the owner moved on (an editor is open): never replace it
+    const view=lucidView,epoch=styleEpoch,scope=styleScope();
+    let data,settingsReply;
+    try{[data,settingsReply]=await Promise.all([api('/api/lucid'),api('/api/control',{action:'settings_get'}).catch(()=>null)]);}
+    catch(error){if(epoch!==styleEpoch||scope!==styleScope()||view!==lucidView)return;throw error;}
+    if(epoch!==styleEpoch||scope!==styleScope()||view!==lucidView||openMemory)return;
+    const origin=settingsReply?.ok===true?settingsReply.result:null,session=window.DREAM_SESSION;
+    const identityReady=origin&&(typeof origin.workspace==='string'||origin.workspace===null)&&typeof origin.session_id==='string'&&origin.session_id&&
+      origin.workspace===(data.workspace||null)&&(!session||(origin.workspace===(session.workspace??null)&&(origin.settings_session_kind==='startup'||origin.session_id===session.session_id)));
     const board=node('div',null,{class:'lucid-board'});
     const column=(title,note,files)=>{const col=node('section',null,{class:'lucid-column dream-panel','aria-label':title});
       col.append(node('h2',title),node('p',note,{class:'lucid-note'}));
@@ -766,18 +1246,24 @@
       return col;};
     board.append(column('Global','Read in every session, whatever the project.',data.global),
                  column('Current project',data.workspace||'No project open',data.project),
-                 contextPanel());
+                 liveContextPanel(),contextPanel());
     const styles=node('section',null,{class:'lucid-styles dream-panel','aria-label':'Response style'});
     styles.append(node('h2','Response style'),node('p','How Dream words its replies. A change applies to the next session.',{class:'lucid-note'}));
+    if(!identityReady)styles.append(node('p','Refresh Memories to change response style: the workspace identity is unavailable.',{class:'lucid-note',role:'status'}));
     const shown=node('div',null,{class:'lucid-style-text',role:'region','aria-live':'polite'});
     const grid=node('div',null,{class:'lucid-style-grid'});
     for(const st of data.styles){const card=button('',()=>{grid.querySelectorAll('[aria-pressed]').forEach(n=>n.setAttribute('aria-pressed','false'));
         card.setAttribute('aria-pressed','true');shown.replaceChildren(node('h3',st.label),node('p',st.summary),...(st.text?[node('pre',st.text)]:[]),
           st.active?node('p','In use for new sessions.',{class:'lucid-note'}):button('Use for new sessions',safe(memory,async()=>{
             // saved where the style in use comes from: a project value wins over the global one (Codex re-review #8)
-            const scope=data.style_source==='project'?'project':'global';
-            await api('/api/control',{action:'settings_save',key:'behaviour.response_style',value:st.key,scope});
-            report(memory,st.label+' will be used from the next session (/new starts one)'+(scope==='project'?' in this project.':'.'));await drawLucidBoard();}),{class:'primary'}));},
+            if(!identityReady||epoch!==styleEpoch||scope!==styleScope())return;
+            const saveScope=data.style_source==='project'?'project':'global';
+            let answer;
+            try{answer=await api('/api/control',{action:'settings_save',key:'behaviour.response_style',value:st.key,scope:saveScope,expected_workspace:origin.workspace,expected_session_id:origin.session_id});}
+            catch(error){if(epoch!==styleEpoch||scope!==styleScope())return;throw error;}
+            if(epoch!==styleEpoch||scope!==styleScope())return;
+            if(answer?.ok!==true||answer.result?.settings?.workspace!==origin.workspace||answer.result?.settings?.session_id!==origin.session_id)throw new Error('Refresh Memories: the settings response belongs to another workspace or session.');
+            report(memory,st.label+' will be used from the next session (/new starts one)'+(saveScope==='project'?' in this project.':'.'));await drawLucidBoard();}),{class:'primary',...(!identityReady?{disabled:''}:{})}));},
         {class:'lucid-style dream-card','aria-pressed':'false','data-style':st.key});
       card.append(node('strong',st.label),node('small',st.active?'In use':st.summary));if(st.active)card.classList.add('lucid-active');grid.append(card);}
     styles.append(grid,shown);board.append(styles);memory.detail.replaceChildren(board);
@@ -792,7 +1278,7 @@
     const box=node('div',null,{class:'memory-editor lucid-editor'});
     const text=node('textarea',null,{'aria-label':f.label+' text',spellcheck:'false'});text.value=data.text;text.readOnly=!data.editable;
     text.oninput=()=>{memoryDirty=true;};let stamp=data.stamp;
-    const back=button('Back to Lucid Control',safe(memory,async()=>{if(memoryDirty&&!confirm('Discard your unsaved changes?'))return;
+    const back=button('Back to Memories',safe(memory,async()=>{if(memoryDirty&&!confirm('Discard your unsaved changes?'))return;
       memoryDirty=false;openMemory=null;lucidView++;drawMemory();await drawLucidBoard();refocus();}));
     const actions=node('div',null,{class:'library-actions'});
     if(data.editable)actions.append(button('Save',safe(memory,async()=>{const sent=text.value,mine=openMemory;
@@ -810,14 +1296,19 @@
     memoryDirty=false;const view=++lucidView;const data=await api('/api/memory/'+m.scope+'/'+encodeURIComponent(m.name));if(view!==lucidView)return;
     if(memoryDirty&&!confirm('Discard your unsaved changes?'))return;
     openMemory={key:m.scope+'/'+m.name,...m};memoryDirty=false;
+    const editor=openMemory;
+    let version=data.version;
     const box=node('div',null,{class:'memory-editor'});
     const text=node('textarea',null,{'aria-label':'Memory text',spellcheck:'false'});text.value=data.text;text.oninput=()=>{memoryDirty=true;};
-    const save=button('Save',safe(memory,async()=>{const sent=text.value,mine=openMemory;await api('/api/memory/'+m.scope+'/'+encodeURIComponent(m.name),{text:sent});
-      if(openMemory===mine)memoryDirty=text.value!==sent;await memory.refresh();report(memory,'Saved '+data.path);}),{class:'primary'});
+    const save=button('Save',safe(memory,async()=>{const sent=text.value;const saved=await api('/api/memory/'+m.scope+'/'+encodeURIComponent(m.name),{text:sent,expected_version:version});version=saved.version;
+      if(openMemory===editor&&lucidView===view)memoryDirty=text.value!==sent;await memory.refresh();
+      if(openMemory===editor&&lucidView===view)report(memory,saved.warning||('Saved '+data.path),Boolean(saved.warning));}),{class:'primary'});
     const del=button('Delete',safe(memory,async()=>{if(!confirm('Delete "'+m.title+'"? This removes the file.'))return;
-      await api('/api/memory/'+m.scope+'/'+encodeURIComponent(m.name),{delete:true});memoryDirty=false;openMemory=null;
-      picked.delete(m.scope+'/'+m.name);await memory.refresh();report(memory,'Deleted '+data.path);}));
-    const back=button('Back to Lucid Control',safe(memory,async()=>{if(memoryDirty&&!confirm('Discard your unsaved changes?'))return;
+      const deleted=await api('/api/memory/'+m.scope+'/'+encodeURIComponent(m.name),{delete:true,expected_version:version});
+      if(openMemory===editor&&lucidView===view){memoryDirty=false;openMemory=null;}
+      picked.delete(m.scope+'/'+m.name);await memory.refresh();
+      if(lucidView===view)report(memory,deleted.warning||('Deleted '+data.path),Boolean(deleted.warning));}));
+    const back=button('Back to Memories',safe(memory,async()=>{if(memoryDirty&&!confirm('Discard your unsaved changes?'))return;
       memoryDirty=false;openMemory=null;lucidView++;drawMemory();await drawLucidBoard();refocus();}));
     box.append(node('h2',m.title),node('p',data.path,{class:'memory-path'}),text,node('div',null,{class:'library-actions'}));
     box.lastChild.append(save,del,back);memory.detail.replaceChildren(box);drawMemory();text.focus();

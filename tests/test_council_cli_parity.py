@@ -216,30 +216,6 @@ async def test_council_threads_mode_to_cli_advisors_and_provenance(monkeypatch, 
     assert 'isolation' not in rows[1]
 
 
-async def test_consult_tool_passes_the_sessions_mode(monkeypatch, tmp_path):
-    from dream.tools import context as tool_context
-    from dream.tools.context import ToolContext, set_context
-    from dream.tools.moe_tools import consult
-    seen = {}
-
-    async def consult_advisor(key, question, context='', **kwargs):
-        seen.update(kwargs)
-        return 'fine'
-
-    monkeypatch.setattr(moe, 'consult_advisor', consult_advisor)
-    cfg = moe.MoeConfig('machx', ['codex'])
-    set_context(ToolContext(store=SimpleNamespace(), working=SimpleNamespace(), browser=SimpleNamespace(),
-                            session_id='fixture', workspace=tmp_path, moe_config=cfg,
-                            mode_getter=lambda: 'plan'))
-    try:
-        result = await consult.handler({'advisor': 'codex', 'question': 'q'})
-    finally:
-        tool_context._CTX = None
-    assert seen['mode'] == 'plan' and seen['cwd'] == str(tmp_path)
-    text = result['content'][0]['text']
-    assert 'private sign-in' not in text and 'permission mode' in text
-
-
 def test_review_settings_take_the_engines_mode():
     engine = SimpleNamespace(provider=get_provider('codex'), model='m', profile=None,
                              _mode_getter=lambda: 'plan')
@@ -351,12 +327,14 @@ async def test_detached_grandchild_is_gone_after_timeout_or_cancel(ending, tmp_p
 
 
 def test_codex_top_level_error_is_a_note_as_on_the_main_path():
-    # The main path's CodexAdapter renders nothing for a top-level `error` event
-    # (e.g. a reconnect notice); `turn.failed` and a missing turn.completed still fail.
+    # DREAM-514: the main path's CodexAdapter renders a top-level `error` event (a reconnect notice, or the
+    # reason ahead of turn.failed) as a system note; it used to render nothing, and a chat that was quietly
+    # reconnecting looked stalled. `turn.failed` and a missing turn.completed still fail.
     events = [{'type': 'error', 'message': 'Reconnecting... 1/5'},
               {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'Advice.'}},
               {'type': 'turn.completed'}]
-    assert adapter_for('codex').translate(events[0], {}) == []
+    (note,) = adapter_for('codex').translate(events[0], {})
+    assert note.kind == 'system' and note.data == 'Reconnecting... 1/5'
     assert _answer('codex', '\n'.join(json.dumps(e) for e in events).encode()) == 'Advice.'
     with pytest.raises(CLIIsolationError):
         _answer('codex', '\n'.join(json.dumps(e) for e in events[:2]).encode())

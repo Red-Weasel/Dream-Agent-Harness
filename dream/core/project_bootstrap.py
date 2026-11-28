@@ -190,6 +190,9 @@ def capture(workspace, cap, *, create=True):
     Diagnostics contain fixed reasons and basenames only, never exception paths or
     arbitrary directory contents. Missing/unreadable rules remain visible to the model.
     """
+    # DREAM-715: a run that must leave the workspace as it found it (a benchmark task whose work is committed whole)
+    # sets DREAM_PROJECT_FILES=0: the files are read when they are there and never written.
+    create = create and os.environ.get("DREAM_PROJECT_FILES", "1") != "0"
     sources, notices = [], []
     def notice(name, reason):
         notices.append({'file': name, 'reason': reason})

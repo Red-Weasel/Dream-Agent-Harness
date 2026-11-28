@@ -74,13 +74,14 @@ def _normalise(data: bytes, name: str) -> tuple[bytes, str, str | None]:
 
 
 @tool(
-    "see",
-    "Look at one or several images and actually see them — a screenshot from `browse` (pass "
-    "the path it returned) or any local image files. Use this when the visual matters: page "
-    "layout, a chart, a design, a screenshot of an error. `paths` shows up to 6 images in ONE "
-    "call (one model round trip instead of one per image). Supports png/jpg/webp/gif. When image input "
-    "is off but the owner configured a vision helper, the images go to that provider and its description "
-    "comes back as text.",
+    "view_image",
+    "Inspect the visual contents of 1-6 local image files or screenshots. Use this for "
+    "layout, appearance, charts, and visual errors. Pass path for one image or paths "
+    "for several. This supplies image pixels; read_file extracts text and image_metadata "
+    "reports dimensions without visual inspection. Supports PNG, JPEG, WebP, GIF, BMP, "
+    "TIFF and ICO; animated images use the first frame. When image input is off and "
+    "the owner configured a vision helper, that provider receives the pixels and returns "
+    "a text description.",
     {
         "type": "object",
         "properties": {
@@ -93,7 +94,7 @@ def _normalise(data: bytes, name: str) -> tuple[bytes, str, str | None]:
         },
     },
 )
-async def see(args: dict[str, Any]) -> dict[str, Any]:
+async def view_image(args: dict[str, Any]) -> dict[str, Any]:
     try:
         context = ctx()
         multimodal = getattr(context, "multimodal", True)
@@ -106,9 +107,9 @@ async def see(args: dict[str, Any]) -> dict[str, Any]:
                    "A saved path is not visual evidence; report visual checks as unverified.")
     wanted = [str(x) for x in (args.get("paths") or [])] or ([str(args["path"])] if args.get("path") else [])
     if not wanted:
-        return err("see needs 'path' or 'paths'.")
+        return err("view_image needs 'path' or 'paths'.")
     if len(wanted) > _MAX_IMAGES:
-        return err(f"see shows at most {_MAX_IMAGES} images per call; you passed {len(wanted)}.")
+        return err(f"view_image shows at most {_MAX_IMAGES} images per call; you passed {len(wanted)}.")
     blocks: list[dict[str, Any]] = []
     names: list[str] = []
     found: list[Path] = []

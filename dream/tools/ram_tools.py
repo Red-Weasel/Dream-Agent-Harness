@@ -10,7 +10,7 @@ from typing import Any
 
 from claude_agent_sdk import tool
 
-from ..memory.ram import KINDS, MAX_CHARS, Board, RamError, render
+from ..memory.ram import KINDS, MAX_CHARS, Board, RamError, post_number, render
 from .context import ctx, err, in_thread, ok
 
 
@@ -24,12 +24,7 @@ def _node() -> str:
 
 
 def _number(args: dict[str, Any], key: str) -> int | None:
-    value = args.get(key)
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).lstrip("#").isdigit():
-        raise ValueError(f"{key} must be a post number such as 12")
-    return int(str(value).lstrip("#"))
+    return post_number(args.get(key), key)
 
 
 @tool(

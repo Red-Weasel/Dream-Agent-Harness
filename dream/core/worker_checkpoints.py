@@ -33,6 +33,7 @@ MAX_BINDING_BYTES = 16 * 1024
 MAX_MESSAGES_BYTES = 32 * 1024
 MAX_MESSAGE_CHARS = 8192
 _ZERO = '0' * 64
+_OWNER_MESSAGE = object()
 _HEX = re.compile(r'[0-9a-f]{64}\Z')
 _RUN = re.compile(r'[0-9a-f]{32}\Z')
 _FIELDS = {'scope', 'binding', 'snapshot_receipt', 'requests', 'max_rounds',
@@ -305,9 +306,12 @@ class WorkerJournal:
         receipt = state['snapshot_receipt']
         if (type(receipt) is not dict or self.store._receipt(receipt.get('handle')).metadata() != receipt):
             raise WorkerCheckpointError('invalid_state')
-        for name in ('requests', 'max_rounds', 'deadline_ns', 'created_ns', 'last_clock_ns'):
+        for name in ('requests', 'max_rounds', 'created_ns', 'last_clock_ns'):
             _integer(state[name], 1 if name != 'requests' else 0)
-        if (not state['created_ns'] <= state['last_clock_ns'] < state['deadline_ns']
+        if state['deadline_ns'] is not None:
+            _integer(state['deadline_ns'], 1)
+        if (not state['created_ns'] <= state['last_clock_ns']
+                or (state['deadline_ns'] is not None and state['last_clock_ns'] >= state['deadline_ns'])
                 or state['requests'] > state['max_rounds']
                 or state['control'] not in ('running', 'paused', 'stopped')
                 or state['outcome'] not in (None, 'completed', 'incomplete')
@@ -325,11 +329,15 @@ class WorkerJournal:
             raise WorkerCheckpointError('invalid_state')
         seen = set()
         for message in messages:
-            if (type(message) is not dict or set(message) != {'id', 'text'}
+            if (type(message) is not dict or set(message) not in ({'id', 'text'}, {'id', 'text', 'provenance'})
                     or not isinstance(message['id'], str) or _RUN.fullmatch(message['id']) is None
                     or message['id'] in seen or not isinstance(message['text'], str)
                     or not message['text'].strip() or len(message['text']) > MAX_MESSAGE_CHARS):
                 raise WorkerCheckpointError('invalid_state')
+            if 'provenance' in message:
+                from .worker_messaging import valid_provenance
+                if not valid_provenance(message['provenance']):
+                    raise WorkerCheckpointError('invalid_state')
             seen.add(message['id'])
         pending = state['pending']
         if pending is not None:
@@ -392,7 +400,8 @@ class WorkerJournal:
                     if row['event'] == 'resumed':
                         if (pause_started is None or state['control'] != 'paused' or new['control'] != 'running'
                                 or state['last_clock_ns'] != pause_started
-                                or new['deadline_ns'] != state['deadline_ns'] + new['last_clock_ns'] - pause_started
+                                or new['deadline_ns'] != (state['deadline_ns'] + new['last_clock_ns'] - pause_started
+                                                          if state['deadline_ns'] is not None else None)
                                 or any(new[k] != state[k] for k in _FIELDS - {'control', 'last_clock_ns', 'deadline_ns'})):
                             raise WorkerCheckpointError('corrupt')
                     elif new['deadline_ns'] != state['deadline_ns']:
@@ -459,9 +468,10 @@ class WorkerJournal:
         if self._state is not None:
             raise WorkerCheckpointError('existing')
         now = time.time_ns()
-        _integer(deadline_ns, 1)
+        if deadline_ns is not None:
+            _integer(deadline_ns, 1)
         _integer(max_rounds, 1)
-        if deadline_ns <= now:
+        if deadline_ns is not None and deadline_ns <= now:
             raise WorkerCheckpointError('expired')
         if type(binding) is not dict or not binding or len(_encode(binding)) > MAX_BINDING_BYTES:
             raise WorkerCheckpointError('invalid_state')
@@ -498,7 +508,7 @@ class WorkerJournal:
         now = time.time_ns() if now_ns is None else _integer(now_ns, 1)
         if now < state['last_clock_ns']:
             raise WorkerCheckpointError('clock_backwards')
-        if now >= state['deadline_ns']:
+        if state['deadline_ns'] is not None and now >= state['deadline_ns']:
             raise WorkerCheckpointError('expired')
         state['last_clock_ns'] = now
         return state
@@ -575,7 +585,7 @@ class WorkerJournal:
         state['snapshot_receipt'] = self._snapshot(snapshot)
         self._append('checkpointed', state)
 
-    def message(self, text):
+    def message(self, text, *, provenance=_OWNER_MESSAGE):
         self._check_paths()
         state = deepcopy(self._state)
         if state is None:
@@ -585,7 +595,13 @@ class WorkerJournal:
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_MESSAGE_CHARS:
             raise WorkerCheckpointError('invalid_state')
         identity = uuid4().hex
-        state['messages'].append({'id': identity, 'text': text})
+        entry = {'id': identity, 'text': text}
+        if provenance is not _OWNER_MESSAGE:
+            from .worker_messaging import valid_provenance
+            if not valid_provenance(provenance):
+                raise WorkerCheckpointError('invalid_state')
+            entry['provenance'] = deepcopy(provenance)
+        state['messages'].append(entry)
         if len(state['messages']) > 32 or len(_encode(state['messages'])) > MAX_MESSAGES_BYTES:
             raise WorkerCheckpointError('message_limit')
         self._append('message', state)
@@ -612,9 +628,10 @@ class WorkerJournal:
                     event = 'paused'
             elif control == 'running':
                 if self._pause_started_ns is not None:
-                    state['deadline_ns'] += now - self._pause_started_ns
+                    if state['deadline_ns'] is not None:
+                        state['deadline_ns'] += now - self._pause_started_ns
                     event = 'resumed'
-                elif now >= state['deadline_ns']:
+                elif state['deadline_ns'] is not None and now >= state['deadline_ns']:
                     # Historical generic controls did not observe a pause start.
                     # Preserve their absolute expiry instead of guessing credit.
                     raise WorkerCheckpointError('expired')

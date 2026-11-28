@@ -127,6 +127,12 @@ def test_requests_preserve_client_and_reported_server_measurements_without_raw_c
     assert timing.summary()["requests"][0]["server_timings"]["prompt_ms"] == 80
 
 
+def test_local_engine_prefill_and_cached_tokens_are_retained_as_server_measurements():
+    timing, _ = timer()
+    timing.request(2, server_timings={'prefill_ms': 120.5, 'cached_tokens': 900, 'raw_prompt': 'private'})
+    assert timing.summary()['requests'][0]['server_timings'] == {'prefill_ms': 120.5, 'cached_tokens': 900}
+
+
 def test_bounded_request_history_retains_complete_cache_aggregate():
     timing, _ = timer()
     for index in range(70):

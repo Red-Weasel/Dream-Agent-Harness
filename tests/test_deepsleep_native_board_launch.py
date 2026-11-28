@@ -77,7 +77,6 @@ async def test_a_pane_writes_its_key_privately_and_the_key_is_gone_when_it_exits
         return Done()
     monkeypatch.setattr(deepsleep_module, 'native_launch', fake_launch)
     monkeypatch.setattr(deepsleep_module, 'run_owned', fake_run)
-    monkeypatch.setattr(deepsleep_module, 'find_cli', lambda name: f'/opt/cli/{name}')
     board = DeepSleep(lambda: tmp_path, lambda: 'http://127.0.0.1:4321')
     pane = Node('pane1', 'grok', '', 'Grok', layout({}), profile='native')
     other = Node('pane2', 'grok', '', 'Grok 2', layout({}), profile='native')
@@ -95,6 +94,6 @@ async def test_a_pane_writes_its_key_privately_and_the_key_is_gone_when_it_exits
         assert not key.exists()                                             # the key leaves with the pane
         assert not any(c[1:3] == ['mcp', 'remove'] for c in commands)       # another Grok pane still runs
         await board.close(pane)
-        assert commands[-1][1:] == ['mcp', 'remove', 'dream_deepsleep']     # the last one takes the entry away
+        assert not any(c[1:3] == ['mcp', 'remove'] for c in commands)  # no compare-and-remove proof; retain the entry
     finally:
         await board.stop()

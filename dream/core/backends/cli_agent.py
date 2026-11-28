@@ -36,6 +36,11 @@ _STDERR_KEEP = 64 * 1024
 # After terminate(), how long to wait before escalating to kill(). A CLI that
 # shrugs off SIGTERM used to hang the wait() forever — the whole session with it.
 _TERM_GRACE_S = 3.0
+# DREAM-514: bounds on what one provider record may put into an event. A failure reason and the file list of an
+# edit both reach the screen and the transcript; neither is ever needed whole.
+_REASON_LIMIT = 1000
+_CHANGES_LIMIT = 100
+_FIELD_LIMIT = 500
 
 
 def native_effort(provider: str, level: str | None, model: str | None = None) -> str | None:
@@ -133,6 +138,14 @@ class CliAdapter:
     # handled in argv); False when it must be registered persistently out-of-band
     # (grok/gemini) — the engine owns that register/deregister lifecycle.
     mcp_via_argv: bool = False
+    # DREAM-514: True when the CLI's usage count covers its whole session and only ever grows, so a count that
+    # went down on a continued turn means the CLI began a new session without reporting a new id.
+    usage_reset_is_new_session: bool = False
+    # DREAM-553: whether a continued turn that came back in a session of the provider's own making may be stopped
+    # and sent again as a first turn. Off: what Dream has read cannot prove that the CLI has not begun work (its
+    # own output may still be buffered), and a turn sent twice repeats whatever it did. An adapter turns this on
+    # only for a CLI that guarantees nothing runs before its session record is read.
+    replays_unstarted_turn: bool = False
 
     def stdin_payload(self, prompt: str) -> bytes | None:
         """None keeps existing argv transport; adapters may own stdin framing."""
@@ -143,6 +156,18 @@ class CliAdapter:
         mcp_config: dict | None = None,
     ) -> list[str]:
         raise NotImplementedError
+
+    def reported_model(self, obj: dict) -> str | None:
+        """DREAM-640: the model the CLI's own stream says is answering, when it says. Several CLIs open their
+        stream with an init event that names it; one whose stream names none leaves the model unconfirmed."""
+        if obj.get("type") == "init":
+            said = obj.get("model")
+        elif obj.get("event") == "init":
+            payload = obj.get("init")
+            said = payload.get("model") if isinstance(payload, dict) and payload.get("model") else obj.get("model")
+        else:
+            return None
+        return said if isinstance(said, str) else None
 
     def translate(self, obj: dict, state: dict) -> list[Event]:
         """Translate one decoded stream object into zero or more Dream ``Event``s."""
@@ -180,6 +205,7 @@ class CodexAdapter(CliAdapter):
     cmd = "codex"
     label = "ChatGPT · Codex"
     mcp_via_argv = True  # the dream server rides in via session-scoped `-c` overrides
+    usage_reset_is_new_session = True  # DREAM-514: exec JSON reports thread totals (see translate)
 
     def __init__(self) -> None:
         self._usage_thread: str | None = None
@@ -201,8 +227,10 @@ class CodexAdapter(CliAdapter):
         # multi-turn work, which is all of it.
         # --skip-git-repo-check: Dream's workspace may not be a git repo (codex
         # otherwise refuses to run outside a "trusted" directory).
+        # DREAM-452: Codex reports its reasoning only when a summary is asked for (seen live 2026-11-14, codex-cli
+        # 0.167.0: no `reasoning` item without this, one with it), so a Codex conversation showed no thinking.
         argv = [self.cmd, "exec", "--json", "--skip-git-repo-check",
-                "--sandbox", sandbox, "-C", cwd]
+                "--sandbox", sandbox, "-C", cwd, "-c", 'model_reasoning_summary="detailed"']
         argv += self._mcp_overrides(mcp_config)
         if resume_id:
             argv += ["resume", resume_id]
@@ -253,7 +281,7 @@ class CodexAdapter(CliAdapter):
         if t == "item.started":
             return self._item_started(obj.get("item") or {})
         if t == "item.completed":
-            return self._item_completed(obj.get("item") or {})
+            return self._item_completed(obj.get("item") or {}, state)
         if t == "turn.completed":
             raw = obj.get("usage") or {}
             # The exec emitter uses thread totals, including resumed turns.
@@ -281,6 +309,21 @@ class CodexAdapter(CliAdapter):
                 "usage_counter_reset": state['codex_usage_reset'],
                 "total_cost_usd": None,
             })]
+        if t == "turn.failed":
+            # DREAM-514: the provider's own reason (a usage limit, a refused model) was dropped, so the turn ended
+            # as a bare "exited 1:". It is shown at once, and it is the turn's terminal record: a failed result.
+            reason = (self._reason(obj.get("error"), obj.get("message"))
+                      or "Codex reported a failed turn without giving a reason.")
+            return [Event("error", reason),
+                    Event("result", {"is_error": True, "subtype": "error", "error": reason,
+                                     "usage": {}, "total_cost_usd": None})]
+        if t == "error":
+            # DREAM-514: a stream-level notice (a reconnect attempt, or the reason ahead of turn.failed) rendered
+            # nothing. It does not end the turn by itself, so it is a note; turn.failed is the failure.
+            msg = self._reason(obj.get("message"), obj.get("error"))
+            if not msg or self._is_skills_budget(msg) or self._is_hook_housekeeping(msg):
+                return []
+            return [Event("system", msg)]
         # thread.started (captured via capture_session), turn.started, and anything
         # unrecognised carry no rendered event.
         return []
@@ -310,10 +353,17 @@ class CodexAdapter(CliAdapter):
             })]
         return []
 
-    def _item_completed(self, item: dict) -> list[Event]:
+    def _item_completed(self, item: dict, state: dict | None = None) -> list[Event]:
         it = item.get("type")
         if it == "agent_message":
-            return [Event("assistant_done", item.get("text", ""))]
+            # DREAM-478: a CLI agent (Codex) delivers its whole answer in one 'agent_message' and never streams. The
+            # conversation renderers build the answer bubble from 'text_delta' (like a local model) and don't render a
+            # bare 'assistant_done', so Codex's reply showed NOTHING in Chat/Lucid ("first answer not observed"), even
+            # though it worked. Emit the text as a single text_delta so every renderer shows it exactly as it shows a
+            # local model, AND keep assistant_done -- the engine stores/finalizes the turn from it (log_turn is driven
+            # by assistant_done, not by accumulated text_delta), so there is no double-store and no double-display.
+            text = item.get("text", "")
+            return [Event("text_delta", text), Event("assistant_done", text)] if text else [Event("assistant_done", text)]
         if it == "command_execution":
             exit_code = item.get("exit_code")
             return [Event("tool_result", {
@@ -335,14 +385,78 @@ class CodexAdapter(CliAdapter):
                              (result.get('isError') is True or result.get('is_error') is True)),
                 "id": item.get("id"),
             })]
+        if it == "reasoning":
+            # DREAM-452: Codex reports a summary of its reasoning as an item of its own. It was dropped, so a Codex
+            # conversation showed nothing while it thought.
+            text = str(item.get("text") or "").strip()
+            return [Event("thinking_delta", text + "\n\n")] if text else []
         if it == "error":
             msg = item.get("message", "")
             # The skills-budget notice is routine housekeeping, not a warning worth
             # surfacing every turn — drop it; forward any other error as a system note.
-            if self._is_skills_budget(msg):
+            if self._is_skills_budget(msg) or self._is_hook_housekeeping(msg):
                 return []
             return [Event("system", msg)]
+        if it == "file_change":
+            # DREAM-514: Codex reports its edits as an item of their own, once they are applied. It was dropped,
+            # so the model's file edits reached neither Dream's tool count nor its transcript.
+            changes = item.get("changes")
+            changes = [c for c in changes if isinstance(c, dict)] if isinstance(changes, list) else []
+            listed = []
+            for change in changes[:_CHANGES_LIMIT]:
+                kind = change.get("kind")
+                kind = kind.get("type") if isinstance(kind, dict) else kind   # tolerate a nested kind object
+                listed.append({"path": str(change.get("path") or "")[:_FIELD_LIMIT],
+                               "kind": str(kind or "change")[:40]})
+            omitted = len(changes) - len(listed)
+            lines = [f'{c["kind"]} {c["path"]}' for c in listed] + ([f"and {omitted} more"] if omitted else [])
+            return self._item_pair(item, state, "file_change",
+                                   {"changes": listed, **({"omitted": omitted} if omitted else {})},
+                                   "\n".join(lines) or "no file listed")
+        if isinstance(it, str) and it:
+            # DREAM-514: an item type this adapter does not know (web_search, todo_list, a later Codex's own)
+            # still happened. Show it under its own name, so nothing the model did is invisible.
+            return self._item_pair(item, state, it[:80], self._item_fields(item),
+                                   str(item.get("status") or "completed")[:80])
         return []
+
+    @staticmethod
+    def _item_pair(item: dict, state: dict | None, name: str, tool_input: dict, content: str) -> list[Event]:
+        """A finished item Codex reports only once, as a matched tool_use and tool_result (DREAM-514)."""
+        ident = item.get("id")
+        if not isinstance(ident, str) or not ident:
+            # No id from the provider: number it within the turn, so the two halves still match.
+            state = {} if state is None else state
+            state["codex_item_seq"] = state.get("codex_item_seq", 0) + 1
+            ident = f'{name}_{state["codex_item_seq"]}'
+        return [Event("tool_use", {"name": name, "input": tool_input, "id": ident}),
+                Event("tool_result", {"name": name, "content": content,
+                                      "is_error": item.get("status") == "failed", "id": ident})]
+
+    @staticmethod
+    def _item_fields(item: dict) -> dict[str, Any]:
+        """What an unrecognised item says about itself, bounded: plain values as they are, text and anything
+        nested as a clipped preview (DREAM-514)."""
+        fields: dict[str, Any] = {}
+        for key, value in item.items():
+            if key in ("id", "type") or not isinstance(key, str) or len(fields) >= 20:
+                continue
+            if value is None or isinstance(value, (bool, int, float)):
+                fields[key[:80]] = value
+            else:
+                text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+                fields[key[:80]] = text[:_FIELD_LIMIT]
+        return fields
+
+    @staticmethod
+    def _reason(*candidates: Any) -> str:
+        """The first usable failure text: a string, or the message of an error object. Bounded (DREAM-514)."""
+        for value in candidates:
+            if isinstance(value, dict):
+                value = value.get("message")
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:_REASON_LIMIT]
+        return ""
 
     @staticmethod
     def _mcp_result_text(result: Any, err: Any) -> str:
@@ -363,6 +477,14 @@ class CodexAdapter(CliAdapter):
     def _is_skills_budget(msg: str) -> bool:
         m = (msg or "").lower()
         return "skill" in m and "budget" in m
+
+    @staticmethod
+    def _is_hook_housekeeping(msg: str) -> bool:
+        # DREAM-477: Codex prints a housekeeping notice when it trims one of its own plugin hooks' timeout, e.g.
+        # "clamping SessionEnd hook timeout to 3s in .../hooks.json". It is not an error and not the owner's doing;
+        # drop it instead of surfacing it as a chat system line every turn. A real hook failure (no "clamp") still shows.
+        m = (msg or "").lower()
+        return "clamp" in m and "hook" in m
 
     @staticmethod
     def _map_usage(raw: dict) -> dict[str, Any]:
@@ -402,6 +524,11 @@ class CliAgentBackend(Backend):
     as user-context text; later turns resume the same session via
     the captured id. The mode → sandbox mapping is supplied by ``sandbox_getter`` so
     the sandbox tracks Dream's permission mode as it changes mid-session.
+
+    DREAM-514: the provider's CLI owns the conversation, so what it reports is checked.
+    A session counts as holding the system prompt only once a turn that sent it has ended
+    well, and a continued turn that comes back under a different session id is reported
+    and, when nothing has happened in it yet, sent again once as a first turn.
     """
 
     def __init__(
@@ -428,19 +555,58 @@ class CliAgentBackend(Backend):
         # CLI engine can recall/remember. None → the CLI runs with only its own tools.
         self.mcp_config = mcp_config
         self._session_id: str | None = None
+        # DREAM-514: whether that session holds Dream's system prompt. Only a turn that sent it and ended well
+        # says so; a session whose first turn failed, or that the provider replaced, is sent the prompt again.
+        self._primed = False
         # The CLI file connect() resolved; None until then.
         self._executable: str | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._spawning: asyncio.Task | None = None
         self._interrupt_generation = 0
         self._effort: str | None = None
-        self.idle_timeout = float(idle_timeout if idle_timeout is not None
-                                  else os.environ.get('DREAM_CLI_IDLE_TIMEOUT', '300'))
-        if not math.isfinite(self.idle_timeout) or not 0 < self.idle_timeout <= 86400:
-            raise ValueError('CLI idle timeout must be positive and at most 86400 seconds')
+        raw_timeout = idle_timeout if idle_timeout is not None else os.environ.get('DREAM_CLI_IDLE_TIMEOUT')
+        self.idle_timeout = (None if raw_timeout is None or str(raw_timeout).strip().lower() in {'', 'none'}
+                             else float(raw_timeout))
+        if self.idle_timeout is not None and (not math.isfinite(self.idle_timeout) or not 0 < self.idle_timeout <= 86400):
+            raise ValueError('CLI idle timeout must be positive and at most86400 seconds, or disabled')
         self.idle_pause_getter = idle_pause_getter
         self._idle_pauses = 0
         self._last_activity = time.monotonic()
+
+    @property
+    def provider_session_id(self) -> str | None:
+        """The provider CLI's own id for this conversation; None until it reports one. Read-only (DREAM-514:
+        Engine.connection_status reads this name and found nothing here)."""
+        return self._session_id
+
+    @staticmethod
+    def _nothing_after(buffer, proc) -> bool:
+        """DREAM-530: whether the CLI has written nothing after its session record that could mean work began.
+
+        What Dream has not read yet is still evidence: the bytes already taken from the pipe and the ones the
+        stream holds. Only an inert turn marker may follow; an item, a reply, a partial line or anything
+        unreadable means the provider is past the point where sending the turn again repeats nothing. A stream
+        whose held bytes cannot be seen vouches for nothing."""
+        stream = getattr(proc, "stdout", None)
+        held = getattr(stream, "_buffer", None)
+        if held is None:
+            return False
+        for line in (bytes(buffer) + bytes(held)).split(b"\n"):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                return False
+            if not isinstance(obj, dict) or obj.get("type") != "turn.started":
+                return False
+        return True
+
+    def _new_session_notice(self, follow_up: str = "", *, counter: bool = False) -> str:
+        """Plain words for the owner: the provider is not continuing the conversation it was asked to (DREAM-514)."""
+        how = "restarted its usage count, which means it started a new session" if counter else "started a new session"
+        return (f"{self.adapter.label} {how} instead of continuing this conversation, so the earlier "
+                f"conversation is not in that session's memory.{follow_up}")
 
     @contextmanager
     def pause_idle_timeout(self):
@@ -454,6 +620,8 @@ class CliAgentBackend(Backend):
 
     async def _read_stdout(self, proc):
         """Read bytes with an idle deadline; partial lines and stderr are activity."""
+        if self.idle_timeout is None:
+            return await proc.stdout.read(65536)
         reading = asyncio.create_task(proc.stdout.read(65536))
         was_paused = False
         try:
@@ -494,18 +662,29 @@ class CliAgentBackend(Backend):
             settings = thinking_environment(self.model, self._effort, cwd=self.cwd,
                                             executable=self._executable)
         with settings as run_env:
-            async with aclosing(self._ask(prompt, run_env=run_env)) as turn:
-                async for event in turn:
-                    yield event
+            # DREAM-514: _ask stops a continued turn that came back in a brand-new provider session before anything
+            # happened in it, and asks (through `again`, which belongs to this call alone) for the turn to be sent
+            # again as a first turn. Once: the second pass continues no session, so it has nothing to find replaced.
+            for _ in range(2):
+                again: list[bool] = []
+                async with aclosing(self._ask(prompt, run_env=run_env, again=again)) as turn:
+                    async for event in turn:
+                        yield event
+                if not again:
+                    break
 
-    async def _ask(self, prompt: str, *, run_env: dict | None = None) -> AsyncIterator[Event]:
+    async def _ask(self, prompt: str, *, run_env: dict | None = None,
+                   again: list[bool] | None = None) -> AsyncIterator[Event]:
         if self._proc is not None or self._spawning is not None:
             raise RuntimeError('This CLI backend already has an active turn')
         sandbox = self.sandbox_getter() if self.sandbox_getter else "workspace-write"
         resume_id = self._session_id
         # First turn (no session yet): prepend the system prompt + wake context.
         # Resumed turns carry it forward server-side, so send the bare prompt.
-        full_prompt = prompt if resume_id else f"{self.system_prompt}\n\n{prompt}"
+        # DREAM-514: "carry it forward" is true only of a session a turn has already ended well in. Until then
+        # (its first turn failed, or the provider replaced the session) the system prompt goes again.
+        sends_system = not (resume_id and self._primed)
+        full_prompt = f"{self.system_prompt}\n\n{prompt}" if sends_system else prompt
         stdin_payload = self.adapter.stdin_payload(full_prompt)
         argv = self.adapter.argv(
             full_prompt, cwd=self.cwd, resume_id=resume_id, sandbox=sandbox,
@@ -615,6 +794,9 @@ class CliAgentBackend(Backend):
         fatal_error: str | None = None
         completed = False
         idle_expired = False
+        # DREAM-514: `replaced` -- this continued turn came back in a session the provider started by itself;
+        # `rerun` -- and nothing had happened in it yet, so the child is stopped and the turn is sent again.
+        replaced = rerun = rendered = False
         rc: int | None = None
         primary_error: BaseException | None = None
         try:
@@ -643,9 +825,27 @@ class CliAgentBackend(Backend):
                     if not isinstance(obj, dict):
                         continue
                     sid = self.adapter.capture_session(obj)
+                    names_model = getattr(self.adapter, "reported_model", None)       # DREAM-640
+                    if callable(names_model):
+                        self._note_reported_model(names_model(obj))
+                    changed = bool(sid and resume_id and sid != resume_id and not replaced)
+                    if changed:
+                        # DREAM-514: asked to continue resume_id, the CLI answered from a session of its own
+                        # making, which holds neither the earlier conversation nor (unless this turn carries it)
+                        # Dream's system prompt. It used to be adopted in silence and reported as a plain success.
+                        replaced, self._primed = True, False
                     if sid:
                         self._session_id = sid
-                    for ev in self.adapter.translate(obj, state):
+                    translated = self.adapter.translate(obj, state)
+                    if (changed and again is not None and not (sends_system or rendered or translated)
+                            and getattr(self.adapter, "replays_unstarted_turn", False)
+                            and self._nothing_after(buffer, proc)):
+                        # Said before the model did anything: stop here, send the turn again as a first turn.
+                        self._session_id = None
+                        rerun = True
+                        break
+                    rendered = rendered or bool(translated)
+                    for ev in translated:
                         if ev.kind == "result":
                             if pending_result is None:
                                 pending_result = ev
@@ -657,10 +857,18 @@ class CliAgentBackend(Backend):
                         yield ev
                         # Time spent in the event consumer is not provider idle.
                         self._last_activity = time.monotonic()
+                    if changed:
+                        # Too late to send again (the model has acted, or this turn already carried the system
+                        # prompt): say so after what this record itself rendered.
+                        yield Event("system", self._new_session_notice(
+                            "" if sends_system else " Dream's instructions will go with your next message."))
+                        self._last_activity = time.monotonic()
+                if rerun:
+                    break
                 if len(buffer) > STDOUT_LIMIT:
                     buffer.clear()
                     discarding = True
-            completed = True
+            completed = not rerun   # DREAM-514: a turn being sent again leaves its child running; cleanup stops it
         except asyncio.TimeoutError:
             idle_expired = True
         except GeneratorExit:
@@ -736,7 +944,19 @@ class CliAgentBackend(Backend):
         # Only EOF plus settled process/stderr cleanup can publish terminal
         # evidence. Keep the first accounting record even if the wire repeats it.
         interrupted = interrupt_generation != self._interrupt_generation
-        tail = ("check sign-in, model access and native permissions in agy"
+        if rerun and not interrupted:
+            # DREAM-514: the child is stopped and nothing of it was shown. ask() sends the turn again.
+            again.append(True)
+            yield Event("system", self._new_session_notice(
+                " Dream is sending this message again, this time with Dream's instructions."))
+            return
+        native_diagnostic = None
+        if self.adapter.key == 'antigravity' and (rc != 0 or fatal_error is not None
+                or pending_result is not None and pending_result.data.get('is_error')):
+            from .antigravity_adapter import classify_diagnostic
+            native_diagnostic = classify_diagnostic(b''.join(stderr_chunks))
+        tail = ((native_diagnostic or {}).get('error',
+                    'check sign-in, model access and native permissions in agy')
                 if self.adapter.key == 'antigravity' else
                 b"".join(stderr_chunks).decode("utf-8", "replace").strip()[-800:])
         if pending_result is not None:
@@ -747,7 +967,10 @@ class CliAgentBackend(Backend):
                 diagnostics.append(f"{self.adapter.label} exited {rc}: {tail}".rstrip())
             if duplicate_result:
                 diagnostics.append("CLI protocol failure: multiple terminal results")
-            if fatal_error is not None:
+            # DREAM-514: a failure the adapter already made the result's own reason (Codex turn.failed) is not
+            # repeated as a second diagnostic; that result is an error by itself.
+            if fatal_error is not None and not (pending_result.data.get("is_error")
+                                                and fatal_error in str(pending_result.data.get("error") or "")):
                 diagnostics.append(f"CLI fatal error: {fatal_error}")
             if native_denied:
                 diagnostics.append('Antigravity reported a native permission denial; review permissions in agy')
@@ -757,10 +980,23 @@ class CliAgentBackend(Backend):
                 diagnostic = "; ".join(diagnostics)
                 pending_result = Event("result", {
                     **data, "is_error": True, "subtype": "error",
+                    **({'error_category': data.get('error_category') or native_diagnostic['error_category']}
+                       if native_diagnostic else {}),
                     "provider_subtype": data.get("subtype"), "cli_exit_code": rc,
                     "error": f"{reason}; {diagnostic}" if reason else diagnostic,
                 })
+            final = pending_result.data
+            if (resume_id and not replaced and self.adapter.usage_reset_is_new_session
+                    and final.get("usage_counter_reset")):
+                # DREAM-514: the session's running usage count went DOWN on a continued turn, so the CLI began
+                # again without reporting a new id. The model has already answered: too late to send this turn again.
+                if not sends_system:
+                    self._primed = False
+                yield Event("system", self._new_session_notice(
+                    "" if sends_system else " Dream's instructions will go with your next message.", counter=True))
             self.adapter.commit_result(pending_result)
+            if sends_system and not final.get("is_error"):
+                self._primed = True   # DREAM-514: only now does the provider's session hold the system prompt
             yield pending_result
         elif interrupted:
             yield Event("error", f"{self.adapter.label} interrupted before terminal publication; inspect completed work before retrying.")
@@ -768,6 +1004,18 @@ class CliAgentBackend(Backend):
             yield Event("error", f"{self.adapter.label} exited {rc}: {tail}".rstrip())
         else:
             yield Event("error", f"{self.adapter.label} exited without a terminal result; inspect completed work before retrying.")
+
+    def _note_reported_model(self, said) -> None:
+        """DREAM-640: keep the model the CLI's stream named, with the requested name it was named for."""
+        from ..model_identity import usable
+        said = usable(said)
+        if said:
+            self.reported_model, self.reported_for = said, self.model
+
+    def model_identity(self) -> dict:
+        """DREAM-640: {requested, reported, agrees}; see dream/core/model_identity.py."""
+        from ..model_identity import identity
+        return identity(self.model, getattr(self, "reported_model", None), getattr(self, "reported_for", None))
 
     async def set_model(self, model: str | None) -> None:
         if model:

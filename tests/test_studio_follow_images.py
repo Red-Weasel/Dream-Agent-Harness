@@ -23,7 +23,7 @@ from dream.core import execution
 from dream.tools import context as tool_context, mirror
 from dream.tools.context import ToolContext, set_context, set_studio
 from dream.tools.native import run_bash
-from dream.tools.vision import see
+from dream.tools.vision import view_image
 
 pytestmark = pytest.mark.asyncio
 
@@ -63,7 +63,7 @@ def pane(tmp_path, monkeypatch):
 
 def _shell(monkeypatch, work):
     """run_bash with a fake contained executor: `work()` is what the command does."""
-    async def fake_execute(command, context, *, timeout, max_output):
+    async def fake_execute(command, context, *, timeout, max_output, keep_tail=0):
         work()
         return SimpleNamespace(output=b"ok", truncated=False, timed_out=False, returncode=0), True
 
@@ -79,7 +79,7 @@ async def test_see_shows_the_newest_viewed_workspace_image(pane):
     now = os.stat(ws).st_mtime_ns
     older = _png(ws / "review" / "a.png", "blue", now - 5_000_000_000)
     newer = _png(ws / "review" / "b.png", "green", now)
-    res = await see.handler({"paths": ["review/b.png", "review/a.png"]})
+    res = await view_image.handler({"paths": ["review/b.png", "review/a.png"]})
     assert not res.get("is_error")
     assert sum(1 for b in res["content"] if b["type"] == "image") == 2, "the model still sees both"
     (ev,) = _shows(emitted)
@@ -88,10 +88,10 @@ async def test_see_shows_the_newest_viewed_workspace_image(pane):
     note = res["content"][-1]["text"]
     assert "b.png" in note and "Studio" in note, note
     # the same image again: shown again (the owner may have gone back to the live page since)
-    await see.handler({"path": str(newer)})
+    await view_image.handler({"path": str(newer)})
     assert [e.data["path"] for e in _shows(emitted)] == ["review/b.png", "review/b.png"]
     # an older image viewed alone is the newest of that call: it shows
-    await see.handler({"path": "review/a.png"})
+    await view_image.handler({"path": "review/a.png"})
     assert _shows(emitted)[-1].data["path"] == "review/a.png" and older.exists()
 
 
@@ -100,7 +100,7 @@ async def test_see_never_shows_an_image_outside_the_workspace(pane, tmp_path):
     outside = _png(tmp_path / "outside" / "secret.png")
     (ws / "leak.png").symlink_to(outside)
     for given in (str(outside), "leak.png", "../outside/secret.png"):
-        res = await see.handler({"path": given})
+        res = await view_image.handler({"path": given})
         assert not res.get("is_error"), given   # the model may look; the owner's pane is workspace-only
         assert _shows(emitted) == [], given
 
@@ -109,7 +109,7 @@ async def test_see_with_follow_off_changes_nothing_in_the_pane(pane):
     ws, emitted, panel = pane
     panel.follow_model_view = False
     _png(ws / "a.png")
-    res = await see.handler({"path": "a.png"})
+    res = await view_image.handler({"path": "a.png"})
     assert not res.get("is_error") and emitted == []
 
 
@@ -237,7 +237,7 @@ async def test_see_picks_the_newest_even_when_it_is_listed_last(pane):
     now = os.stat(ws).st_mtime_ns
     _png(ws / "a_old.png", "blue", now - 5_000_000_000)
     _png(ws / "b_new.png", "green", now)
-    await see.handler({"paths": ["a_old.png", "b_new.png"]})
+    await view_image.handler({"paths": ["a_old.png", "b_new.png"]})
     assert [e.data["path"] for e in _shows(emitted)] == ["b_new.png"]
 
 
@@ -246,7 +246,7 @@ async def test_the_mark_is_taken_before_the_command_runs(pane, monkeypatch):
     command (20 ms of slack) would miss it."""
     ws, emitted, _ = pane
 
-    async def render_then_work(command, context, *, timeout, max_output):
+    async def render_then_work(command, context, *, timeout, max_output, keep_tail=0):
         _png(ws / "shots" / "early.png")
         await asyncio.sleep(0.25)
         return SimpleNamespace(output=b"ok", truncated=False, timed_out=False, returncode=0), True

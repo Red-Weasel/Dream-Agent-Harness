@@ -207,7 +207,7 @@ async def test_the_chosen_cli_is_asked_through_the_consult_api_and_the_model_get
     [call] = consults
     assert call["provider"] == "codex"
     assert call["cwd"] == str(app.workspace) and call["mode"] == "plan"
-    assert call["timeout"] >= 180
+    assert call["timeout"] is None  # frontier generation ends on completion or owner Stop
     assert "renders/compare_front.png" in call["question"] and "the roof looks low" in call["question"]
     # the chat pane shows the critique, attributed to the advisor
     shown = [e for e in app.events if e.kind == "tool_result"]
@@ -277,7 +277,7 @@ async def test_a_failed_consult_is_shown_plainly_nothing_is_sent_or_kept(tmp_pat
     assert app.asked == []
     errors = [e for e in app.events if e.kind == "error"]
     assert errors and "Critique failed" in errors[0].data and "nothing was sent" in errors[0].data.lower()
-    assert "180 s limit" in errors[0].data
+    assert "s limit" not in errors[0].data
     consults.answer = ANSWER                                        # a failure is not kept as the previous critique
     await critique_cmd.command(app, "codex")
     assert "NOT FIXED" not in consults[1]["question"]

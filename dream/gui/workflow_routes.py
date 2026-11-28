@@ -30,7 +30,7 @@ def routes(server):
         if refused is not None:
             return refused
         action = request.path_params['action']
-        if request.method == 'GET' and action not in {'recipes', 'list'}:
+        if request.method != 'POST' and action not in {'recipes', 'list'}:
             return JSONResponse({'error': 'This action requires POST'}, status_code=405)
         try:
             payload = {}
@@ -83,7 +83,7 @@ def routes(server):
         from .. import demonstrations as demos
         identifier = request.path_params['identifier']
         try:
-            if request.method == 'GET':
+            if request.method != 'POST':
                 info = await run_in_threadpool(demos.read, identifier)
                 result = await run_in_threadpool(demos.read_evidence, identifier)
                 return JSONResponse({**result, 'frames': info.get('frames', [])}, headers={'Cache-Control': 'no-store'})

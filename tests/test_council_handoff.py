@@ -51,7 +51,9 @@ def engine(tmp_path, monkeypatch):
     e.store = MemoryStore(tmp_path / 'test.db')
     e.store.start_session(e.session_id)
     e.working = WorkingMemory(e.store, e.session_id)
-    e.browser = object()
+    async def closed():                 # the engine's cleanup closes its browser (the Bot browser work)
+        return None
+    e.browser = SimpleNamespace(aclose=closed)
     e._tool_context = ToolContext(e.store, e.working, e.browser, e.session_id, workspace=tmp_path)
     e._started = True
     e._assembled_system_prompt = 'base'
@@ -62,20 +64,23 @@ def engine(tmp_path, monkeypatch):
     e.store.close()
 
 
-async def test_roster_update_preserves_backend_and_delivers_current_roster(engine):
+async def test_council_update_keeps_the_backend_and_ignores_retired_advisors(engine):
+    """Advisors were retired on 2026-10-19 (Chat > Dream Agents replaced them): a configuration that still names
+    some keeps the same backend and model, stores none of them, and no roster reaches the model."""
     e = engine
     old = Backend('old', [])
     e.backend = old
-    cfg = MoeConfig('machx', ['codex'], 2, 17, True, {'codex': 'advisor-model'})
-    await e.configure_council(cfg)
+    await e.configure_council(MoeConfig('machx', ['codex'], 2, 17, True, {'codex': 'advisor-model'}))
     assert e.backend is old and e.model == 'original-model'
-    assert e._tool_context.moe_config == cfg
-    # DREAM-246: Council's Gemini advisor is the Antigravity CLI ('gemini' is refused with that instruction)
+    kept = e._moe
+    assert kept.orchestrator == 'machx' and kept.advisors == [] and kept.advisor_models == {}
     await e.configure_council(MoeConfig('machx', ['antigravity']))
+    assert e.backend is old and e._moe.advisors == []
     async with asyncio.timeout(5):
         async for _ in e._ask('hello'):
             pass
-    assert 'antigravity' in old.prompts[-1] and 'codex' not in old.prompts[-1]
+    assert 'antigravity' not in old.prompts[-1] and 'advisor-model' not in old.prompts[-1]
+    assert 'Current Dream Council' not in old.prompts[-1]
 
 
 async def test_handoff_preserves_dream_state_and_scope_order(engine, monkeypatch):
@@ -116,7 +121,7 @@ async def test_failed_handoff_reconnects_old_and_keeps_selection(engine, monkeyp
     e.backend = old
     await old.connect()
     e.working.log_turn('user', 'still here')
-    cfg = MoeConfig('machx', ['codex'])
+    cfg = MoeConfig('machx', [])            # advisors are no longer kept (retired 2026-10-19): the lead is the selection
     await e.configure_council(cfg)
     async def create():
         return failed
@@ -125,7 +130,7 @@ async def test_failed_handoff_reconnects_old_and_keeps_selection(engine, monkeyp
         with pytest.raises(RuntimeError, match='connection refused'):
             await e.configure_council(MoeConfig('openai', []), model='next')
         assert e.backend is old and e.provider.key == 'machx' and e.model == 'original-model'
-        assert e._moe == cfg and e._tool_context.moe_config == cfg
+        assert e._moe == cfg
         assert [(a, n) for a, n, _ in events][-4:] == [('disconnect', 'old'), ('connect', 'failed'), ('disconnect', 'failed'), ('connect', 'old')]
         assert 'still here' in e.council_context()
     finally:
@@ -293,9 +298,11 @@ async def test_active_member_round_trip_with_real_engine_and_cancel_scopes(engin
         return await asyncio.create_task(stream())
     obj._ask = ask
     try:
-        result = await obj._work_council('Inspect and polish existing files', 'codex')
+        # Chat > Dream Agents names the provider, model and effort itself; no saved advisor roster is read.
+        result = await obj._work_council('Inspect and polish existing files',
+                                         selection={'provider': 'codex', 'model': 'gpt-6-astra', 'effort': 'high'})
         assert result == {'completed': ['codex'], 'main_restored': True}
-        assert e._moe == cfg and e.model == 'original-model'
+        assert e._moe == MoeConfig('machx', []) and e.model == 'original-model'
         assert e._tool_context.workspace == obj.workspace
         assert [backend.provider_label for backend in created] == ['codex', 'machx']
         assert all(task is asyncio.current_task() for _, _, task in events)

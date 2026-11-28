@@ -10,7 +10,7 @@ from dream import config
 from dream.core.backends import openai_compat
 from test_cache_friendly_head import FakeEngine, backend, tool, turn
 
-LOOKS = ("read_file", "grep", "list_dir", "eval_js", "see", "save_screenshot", "run_bash")
+LOOKS = ("read_file", "grep", "list_dir", "eval_js", "view_image", "save_screenshot", "run_bash")
 
 
 def looks(n):
@@ -24,7 +24,7 @@ def looks(n):
 
 
 def looks_backend(engine, **kw):
-    tools = [tool(name, (lambda n: lambda a: f"{n} saw {a}")(name), images=1 if name == "see" else 0)
+    tools = [tool(name, (lambda n: lambda a: f"{n} saw {a}")(name), images=1 if name == "view_image" else 0)
              for name in (*LOOKS, "write_file")]
     return backend(engine, tools=tools, multimodal=True, **kw)
 
@@ -99,7 +99,7 @@ async def test_a_mark_stepped_over_by_a_whole_round_still_warns(monkeypatch):
 
 @pytest.mark.parametrize("name,arguments,look", [
     ("read_file", '{"path": "a"}', True), ("grep", "{}", True), ("list_dir", "{}", True),
-    ("eval_js", "{}", True), ("see", "{}", True), ("save_screenshot", "{}", True),
+    ("eval_js", "{}", True), ("view_image", "{}", True), ("save_screenshot", "{}", True),
     ("run_bash", '{"command": "ls -la && git status"}', True),
     ("bash", '{"command": "cat notes.md"}', True),                 # an alias of run_bash
     (f"mcp__{config.MCP_SERVER_NAME}__read_file", "{}", True),

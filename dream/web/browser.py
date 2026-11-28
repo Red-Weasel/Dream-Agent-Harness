@@ -634,7 +634,7 @@ class Browser:
             "final_url": final_url,
             "status": status,
             "title": title,
-            "text": extract_text(html, final_url),
+            "text": await asyncio.to_thread(extract_text, html, final_url),   # DREAM-576: off the event loop
             "screenshot": shot_path,
         }
         if dropped:  # sealed: what the page asked the internet for and went without

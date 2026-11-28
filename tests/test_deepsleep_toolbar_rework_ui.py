@@ -5,7 +5,7 @@ import json
 
 from playwright.async_api import expect
 
-from test_deepsleep_ui import add, board_page  # noqa: F401  (board_page is the fixture)
+from test_deepsleep_ui import sync, add, board_page  # noqa: F401  (board_page is the fixture)
 
 MODES = {'mode': 'auto', 'modes': ['ask', 'accept', 'auto'], 'labels': {'ask': 'asking each change', 'accept': 'accept edits on', 'auto': 'auto mode on'}}
 PRESETS = {'presets': [{'name': 'Software Development', 'cost': {'skills': 22, 'tools': 54, 'tokens': 11900}},
@@ -56,10 +56,13 @@ async def test_the_draft_and_its_helpers_are_gone_and_the_rest_of_the_toolbar_st
     for words in ('Task draft', 'Forward selected text', 'Rich input', 'Copy to terminal'):
         await expect(tile.get_by_text(words)).to_have_count(0)
     for kept in ('Reference attached files in the prompt', 'File explorer for Claude', 'Dictate into the prompt',
-                 'Save terminal name', 'Place character for Claude', 'Reset character position for Claude', 'Recorded activity for Claude'):
+                 'Save terminal name'):
         await expect(tile.get_by_role('button', name=kept)).to_have_count(1)
-    await expect(tile.get_by_label('Character for Claude', exact=True)).to_have_count(1)
-    await expect(tile.get_by_text('Your message label (all terminals)')).to_have_count(1)
+    await expect(tile.get_by_label('Character for Claude', exact=True)).to_have_count(0)
+    await expect(tile.get_by_label('Display for Claude')).to_be_visible()
+    await expect(tile.get_by_label('Your message label')).to_have_count(0)
+    for title in ('Commands', 'Files and attachments', 'Session settings'):
+        await expect(tile.get_by_role('heading', name=title, exact=True)).to_be_visible()
     assert not errors
 
 
@@ -70,7 +73,7 @@ async def test_a_native_shortcut_and_a_file_go_into_the_terminals_own_prompt_wit
     api.state['nodes'] = [{'id': 'node-n', 'provider': 'codex', 'title': 'Codex', 'profile': 'native', 'state': 'ready',
                            'workspace': '/work/project', 'capabilities': {'linked': True, 'automatic': False, 'commands': {'model': '/model'}},
                            'layout': {'x': 30, 'y': 30, 'width': 620, 'height': 480}}]
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync(page)
     tile = page.locator('.ds-node').first
     await expect(tile).to_have_class(__import__('re').compile('ds-native-pane'))
     await expect(tile.locator('.ds-chat-row')).to_have_count(0)               # a native CLI keeps its own mode
@@ -105,11 +108,16 @@ async def test_the_chat_tabs_mode_handoff_and_preset_sit_under_the_bar_for_a_dre
     assert calls[-1] == {'node': 'node-1', 'action': 'permission_mode'}
     await row.get_by_role('button', name='Handoff in Claude').click()
     await last_call(calls, {'node': 'node-1', 'action': 'fresh_start'})
-    preset = row.get_by_label('Skill preset for new sessions')
+    await page.get_by_role('button', name='Workspace menu', exact=True).click()
+    await page.get_by_role('button', name='Workspace settings', exact=True).click()
+    settings = page.get_by_role('dialog', name='Workspace settings', exact=True)
+    preset = settings.get_by_label('Skill preset for new sessions')
     await expect(preset).to_have_value('Software Development')
-    await expect(row).to_contain_text('22 skills · 54 tools · ~11.9K tokens')
+    await expect(settings).to_contain_text('22 skills · 54 tools · ~11.9K tokens')
     await preset.select_option('Writing')
     await last_call(calls, {'op': 'use', 'preset': 'Writing', 'sha256': 'fixture'})
+    await settings.get_by_label('Close workspace settings', exact=True).click()
+    assert {'node': 'node-1', 'action': 'permission_mode'} in calls
     bar, chips, repo = (await tile.locator('.ds-repo-bar').bounding_box(), await row.bounding_box(),
                         await tile.locator('.ds-repo-badge').bounding_box())
     assert chips['y'] >= bar['y'] + bar['height'] - 1 and abs(chips['x'] - repo['x']) <= 120   # under the bar, at the repo

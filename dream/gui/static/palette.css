@@ -1,0 +1,171 @@
+@font-face {
+  font-family:'Almendra';
+  src:url('fonts/almendra/Almendra-Regular.ttf') format('truetype');
+  font-style:normal;font-weight:400;font-display:swap;
+}
+/* DREAM-336: approved artwork/layout with black sidebar and neutral fills down16.
+   Keep Chat's conversation separate from Nested's darker worker canvas.
+   Logos and sandboxed output retain their own colors. */
+html:root.dream-design.companion[data-dream-view],html:root.dream-design {
+  --palette-gray:#505050;--palette-black:#000000;--palette-blue:#9dbff2;
+  --palette-pink:#f0609e;--palette-red:#ff5566;--palette-yellow:#f2c14e;
+  --palette-text:#f5f5f5;--palette-muted:#c5c5c5;
+  --palette-field:#050505;--palette-hover:#101010;--palette-rule:#303030;
+  --bg0:var(--palette-black);--bg:var(--palette-black);--bg2:var(--palette-field);
+  --panel:var(--palette-field);--raised:var(--palette-hover);--line:var(--palette-rule);--line-strong:var(--palette-gray);
+  --fg:var(--palette-text);--dim:var(--palette-muted);--faint:var(--palette-muted);
+  --ember:var(--palette-pink);--ember-soft:#ff82b7;--ember-ink:var(--palette-black);
+  --violet:var(--palette-pink);--violet-soft:#ffb5d4;--cyan:var(--palette-blue);
+  --plum:var(--palette-hover);--plum-line:var(--palette-pink);--ok:#58c98a;--err:var(--palette-red);--warn:var(--palette-yellow);
+  --grad:var(--palette-field);--dream-art:url("dream-eclipse-v2.png");--dream-fibers:url("dream-fibers.png");--dream-glass:transparent;
+  --cw-canvas:#000000;--cw-field:var(--palette-field);--cw-raised:var(--palette-field);--cw-line:var(--palette-rule);
+  --cw-text:var(--palette-text);--cw-muted:var(--palette-muted);--cw-focus:var(--palette-pink);--cw-send:var(--palette-field);
+  --ch-surface:var(--palette-black);--ch-code:var(--palette-field);--ch-bubble:transparent;--ch-field:var(--palette-field);
+  --ch-line:var(--palette-rule);--ch-line-strong:var(--palette-gray);--ch-text:var(--palette-text);--ch-quiet:var(--palette-muted);--ch-faint:var(--palette-muted);
+  --ch-action:var(--palette-field);--ch-action-hover:var(--palette-hover);--ch-action-ink:var(--palette-pink);--ch-focus:var(--palette-pink);
+}
+html.dream-design.companion,html.dream-design body :is(#dream-nested-page,#dream-deepsleep) {
+  --nd-bg:var(--palette-black);--nd-card:#000000;--nd-raised:var(--palette-field);--nd-hover:var(--palette-hover);--nd-select:var(--palette-hover);
+  --nd-line:var(--palette-rule);--nd-line-strong:var(--palette-gray);--nd-fg1:var(--palette-text);--nd-fg2:var(--palette-muted);--nd-fg3:var(--palette-muted);
+  --nd-accent:var(--palette-pink);--nd-on-accent:var(--palette-black);--nd-rose:var(--palette-pink);
+  --nd-accent-wash:rgba(240,96,158,.10);--nd-accent-line:rgba(240,96,158,.45);--nd-seg-on:var(--palette-hover);--nd-on-seg:var(--palette-pink);
+  --nd-ok:#58c98a;--nd-verify:var(--palette-yellow);--nd-needs:#ff8a4c;--nd-fail:var(--palette-red);
+  --nd-fail-wash:rgba(255,85,102,.08);--nd-fail-line:var(--palette-red);--nd-pewter:var(--palette-gray);--nd-on-pewter:var(--palette-text);
+}
+html.dream-design body #dream-deepsleep {
+  --bg0:var(--palette-black);--bg:var(--palette-black);--panel:var(--palette-field);--line:var(--palette-rule);--fg:var(--palette-text);--dim:var(--palette-muted);
+}
+html.dream-design :where(body,header,.split,#main,#artpanel,#dream-nav,.dream-library) {background-color:var(--palette-black);background-image:none}
+html.dream-design .dream-library .library-heading {background:var(--palette-black);border-color:var(--palette-rule)}
+html.dream-design :where(.dream-hero,#dream-inspector,.permission-card,.library-editor,.library-empty,.studio-empty) {background:var(--palette-field);background-image:none;border-color:var(--palette-rule);box-shadow:none}
+html.dream-design :is(.studio-nav button[aria-current=page],#dream-nav button[aria-current=page],.library-list button[aria-current=true]) {background:var(--palette-hover);color:#ffb5d4;border-color:var(--palette-pink);box-shadow:inset 2px 0 var(--palette-pink)}
+html.dream-design :is(.permission-card,.error-notice) {border-left-color:var(--palette-red)}
+html.dream-design :is(button.primary,.permission-card button,.library-actions button.primary,#cw-dialog .cw-action) {background:var(--palette-field);color:var(--palette-pink);border-color:var(--palette-pink);background-image:none;box-shadow:none}
+html.dream-design :is(button.primary,.library-actions button.primary,#cw-dialog .cw-action):hover {background:var(--palette-hover)}
+html.dream-design :is(button,a,select,input,textarea,summary,[tabindex]):focus-visible {outline-color:var(--palette-pink)}
+html.dream-design button {color:var(--palette-text)}
+html.dream-design .wordmark:before {border-color:var(--palette-pink);box-shadow:none}
+html.dream-design .composer,html.dream-design footer {box-shadow:none}
+html.dream-design.companion[data-dream-view=chat] footer .composer .cw-composer-right #send {background:var(--palette-field);border-color:var(--palette-pink);color:transparent}
+html.dream-design.companion[data-dream-view=chat] footer .composer .cw-composer-right #send::after {color:var(--palette-pink)}
+html.dream-design.companion[data-dream-view=chat] footer .composer .cw-composer-right #send:hover {background:var(--palette-hover)}
+html.dream-design.companion[data-dream-view=chat] footer .composer.working .cw-composer-right #send {color:var(--palette-pink)}
+html.dream-design.companion[data-dream-view=chat] :is(#dream-nav,#cw-dialog) {background:var(--palette-black);border-color:var(--palette-rule);color:var(--palette-text)}
+html.dream-design.companion[data-dream-view=chat] .cw-guidance {color:var(--palette-muted)}
+html.dream-design.companion[data-dream-view=chat] :is(.cw-help,.cw-dialog-grid label,.cw-close) {color:var(--palette-muted)}
+html.dream-design.companion[data-dream-view=chat] #cw-dialog :is(select,input:not([type=checkbox]),textarea) {background:var(--palette-field);color:var(--palette-text);border-color:var(--palette-gray)}
+html.dream-design.companion[data-dream-view=chat] :is(.cw-feedback,.cw-notice.error,.tool.err .badge,.cw-task[data-state=failed] .cw-task-state) {color:var(--palette-red)}
+html.dream-design.companion[data-dream-view=chat] :is(.tool .badge,.cw-task[data-state=waiting] .cw-task-state) {color:var(--palette-muted)}
+html.dream-design.companion[data-dream-view=chat] .cw-provider[data-running=true]::after {background:var(--palette-yellow)}
+html.dream-design body #dream-deepsleep .ds-viewport {background:var(--palette-black) var(--dream-fibers) center / 100% 100% no-repeat}
+html.dream-design body #dream-deepsleep :is(.ds-node,.ds-node-head,.ds-ports,.ds-terminal,.ds-terminal-status,.ds-footer-tools,.ds-activity,.ds-group,.ds-file-explorer,.ds-instruction) {background:#000000;background-image:none;border-color:var(--palette-rule)}
+html.dream-design body #dream-deepsleep :is(.ds-node-head,.ds-footer-tools,.ds-group,.ds-activity,.ds-file-explorer) {background:var(--palette-field)}
+html.dream-design body #dream-deepsleep :is(.ds-primary,.ds-run,.ds-controls button[aria-pressed=true]) {background:var(--palette-field);color:var(--palette-pink);border-color:var(--palette-pink);box-shadow:none}
+html.dream-design body #dream-deepsleep .ds-wire {stroke:var(--palette-pink)}
+html.dream-design body #dream-deepsleep :is(.ds-node[data-linking=true],.ds-footer-actions button[aria-pressed=true]) {border-color:var(--palette-pink);background-color:var(--palette-field);box-shadow:none}
+html.dream-design body #dream-deepsleep :is(.ds-port,.ds-input,.ds-output) {color:var(--palette-text);border-color:var(--palette-blue);background:var(--palette-black)}
+html.dream-design body #dream-deepsleep :is(.ds-feedback[data-error=true],.ds-factory-error) {color:var(--palette-yellow)}
+
+/* Compact controls retain their meaning through labels, outline, and state. */
+html.dream-design body #dream-deepsleep :is(.ds-port-pill,.ds-step-ports button,.ds-wire-insert,.ds-avatar-port) {background:var(--palette-field);color:var(--palette-text);border-color:var(--palette-blue)}
+html.dream-design body #dream-deepsleep :is(.ds-port-pill,.ds-step-ports button,.ds-avatar-port)[aria-pressed=true] {background:var(--palette-field);color:var(--palette-text);border-color:var(--palette-pink)}
+html.dream-design body #dream-deepsleep :is(.ds-workflow-runs,.ds-operation-inspector) {background:var(--palette-field);border-color:var(--palette-gray)}
+html.dream-design body #dream-nested-page :is(.nd-send,.nd-primary,.nd-say-send) {background:var(--palette-field);color:var(--palette-pink);border-color:var(--palette-pink)}
+html.dream-design body :is(.dc-dialog .dc-primary,.po-dialog .po-primary) {background:var(--palette-field);color:var(--palette-pink);border-color:var(--palette-pink)}
+html.dream-design body :is(.dc-dialog .dc-notice.dc-warning,.dc-dialog .dc-notice.dc-error) {background:var(--palette-field);color:var(--palette-yellow);border-color:var(--palette-red)}
+html.dream-design body #dream-nav :is(.dream-account-dot,.dream-frontier-pill) {background-color:var(--palette-black)}
+
+html.dream-design.companion[data-dream-view=chat] .tool.err .badge {color:var(--palette-red)}
+
+html.dream-design body #dream-nested-page :is(.nd-send,.nd-primary,.nd-say-send):is(:hover,:focus-visible) {background:var(--palette-hover);color:#ff82b7;filter:none}
+html.dream-design body #dream-nav .dream-account-light {background:var(--palette-red);box-shadow:0 0 0 1px var(--palette-muted)}
+html.dream-design body #dream-nav .dream-frontier-pill[data-account-status=signed_in] .dream-account-light {background:var(--ok);box-shadow:none}
+html.dream-design body #dream-nav .dream-frontier-pill[data-account-status=unknown] .dream-account-light {background:var(--palette-yellow);box-shadow:none}
+html.dream-design body #dream-nav .dream-frontier-pill[data-account-terminal=working] .dream-account-light {background:var(--ok);box-shadow:none}
+html.dream-design body #dream-deepsleep-header .ds-primary {color:var(--palette-pink);border-color:var(--palette-pink);background:var(--palette-field)}
+
+/* Chat keeps a conversation surface; Nested keeps its split canvas and cards. */
+html.dream-design.companion[data-dream-view=chat] :is(body,#main) {background-color:var(--cw-canvas)}
+html.dream-design.companion[data-dream-view=chat] .msg.dream .who {color:var(--palette-pink)}
+html.dream-design.companion:is([data-dream-view=chat],[data-dream-view=nested]) #dream-nav button[aria-current=page] {background:var(--palette-hover);color:#ffb5d4;border-color:var(--palette-pink);box-shadow:inset 2px 0 var(--palette-pink)}
+/* Preserve generated-note provenance when both muted text tokens are neutral. */
+html.dream-design.companion[data-dream-view=chat] .sys.dream-note {color:var(--palette-blue)}
+html.dream-design.companion[data-dream-view=chat] footer .composer:focus-within {border-color:var(--palette-pink);box-shadow:none}
+
+html.dream-design footer {background-color:var(--palette-black);background-image:none}
+
+/* The dock blends into the canvas; only its compact input has a filled surface. */
+html.dream-design.companion[data-dream-view=chat] body>footer {background:var(--cw-canvas);background-image:none}
+html.dream-design.companion[data-dream-view=chat] .cw-bench {background:transparent;border:0;box-shadow:none}
+
+/* The supplied fibers frame black centers. They never tint a control fill. */
+html.dream-design :is(.split,.dream-library,#artpanel) {
+  background:var(--palette-black) var(--dream-fibers) center / 100% 100% no-repeat;
+}
+html.dream-design .dream-hero {
+  background:var(--palette-black) var(--dream-art) right center / auto 100% no-repeat;
+  border-color:var(--palette-rule);box-shadow:none;
+}
+html.dream-design .dream-hero h1 em {color:var(--palette-text)}
+html.dream-design .dream-home-card {background:var(--palette-field);border-color:var(--palette-rule)}
+html.dream-design .dream-home-card h2 {text-transform:none;letter-spacing:0;font-weight:500}
+html.dream-design .dream-library .library-heading {
+  min-height:0;padding:20px 0 24px;border:0;border-bottom:1px solid var(--palette-gray);
+  border-radius:0;background:var(--cw-canvas);align-items:center;padding:20px 16px 24px;
+}
+html.dream-design .dream-library h1 {font-size:32px}
+html.dream-design .dream-library .library-layout {background:var(--cw-canvas);padding:16px;border-radius:12px}
+html.dream-design .dream-library .library-heading>div:first-child {max-width:70%}
+html.dream-design .dream-library :is(.library-editor,.library-empty,.sw-card) {background:var(--palette-field)}
+html.dream-design .dream-library :is(.library-list button,.library-notice) {background:var(--palette-field);border-color:var(--palette-rule)}
+html.dream-design .dream-library .library-list button[aria-current=true] {background:var(--palette-hover);border-color:var(--palette-pink)}
+html.dream-design :is(.dream-actions,.dream-welcome-actions) button {background:var(--palette-field);color:var(--palette-text);border:1px solid var(--palette-gray);box-shadow:none}
+html.dream-design :is(.dream-actions,.dream-welcome-actions) button:hover {border-color:var(--palette-pink);background:var(--palette-hover)}
+html.dream-design :is(.sw-bar,.sw-dialog) button.primary {box-shadow:none;background:var(--palette-field);color:var(--palette-pink);border-color:var(--palette-pink)}
+html.dream-design.companion[data-dream-view=chat] :is(.split,#main) {background-color:transparent;background-image:none}
+html.dream-design.companion[data-dream-view=chat] .split:has(#main),
+html.dream-design.companion[data-dream-view=chat] .split:has(#studio-interactions-empty[hidden]) {background:var(--cw-canvas) var(--dream-fibers) center / 100% 100% no-repeat}
+/* Keep the glyphs opaque; only their reading surface lets the artwork through. */
+html.dream-design.companion[data-dream-view=chat] #stream:not(:empty) {
+  background:rgba(0,0,0,.56);padding:16px 24px;border-radius:12px;
+  backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);
+  text-shadow:0 1px 2px rgba(0,0,0,.95);
+}
+html.dream-design.companion[data-dream-view=chat] .split.dream-fibers-ready {background-image:none}
+html.dream-design.companion[data-dream-view=chat][data-atmosphere=quiet] #stream:not(:empty) {background:var(--cw-canvas);backdrop-filter:none;-webkit-backdrop-filter:none}
+html.dream-design.companion[data-dream-view=chat] #main:has(#studio-interactions-empty[hidden]) {background:transparent}
+html.dream-design.companion[data-dream-view=chat] #main:has(#studio-interactions-empty:not([hidden])) {background:transparent}
+html.dream-design.companion[data-dream-view=chat] #studio-interactions-empty {
+  justify-content:center;text-align:center;
+}
+html.dream-design.companion[data-dream-view=chat] .dream-welcome-copy {
+  width:100%;max-width:720px;padding:24px;text-align:center;text-shadow:0 2px 18px #000;
+}
+html.dream-design.companion[data-dream-view=chat] #studio-interactions-empty h2 {
+  font:400 clamp(34px,4vw,58px)/1.2 'Almendra',Georgia,serif;letter-spacing:0;
+}
+html.dream-design.companion[data-dream-view=chat] .dream-welcome-copy p {
+  display:block;font-size:14px;line-height:1.8;color:var(--palette-muted);margin-top:22px;
+}
+html.dream-design.companion[data-dream-view=chat] footer .composer {border-radius:12px;border-color:var(--palette-gray)}
+html.dream-design.companion #studio-empty.art-list {background:transparent;border:0;border-radius:0}
+html.dream-design :is(.dc-dialog,.sw-dialog,#cw-dialog,#dream-palette) {border-color:var(--palette-gray);background:var(--palette-field)}
+html.dream-design body #dream-nested-page {background:var(--palette-black) var(--dream-fibers) center / 100% 100% no-repeat}
+html.dream-design body #dream-nested-page .nd-top {background:var(--palette-black)}
+html:root.dream-design.companion[data-dream-view][data-atmosphere=quiet],
+html:root.dream-design[data-atmosphere=quiet] {--dream-art:none;--dream-fibers:none}
+@media(max-width:700px) {
+  html.dream-design .dream-library .library-heading {align-items:flex-start;padding:12px 0 16px}
+  html.dream-design .dream-library .library-heading>div:first-child {max-width:100%}
+  html.dream-design.companion[data-dream-view=chat] #stream:not(:empty) {padding:12px 0}
+  html.dream-design.companion[data-dream-view=chat] #main:has(#studio-interactions-empty:not([hidden])) {background-size:auto 85%;background-position:68% top}
+  html.dream-design.companion[data-dream-view=chat] .dream-welcome-copy {padding:16px;max-width:100%;align-self:center;background:none;border-radius:0;margin-bottom:0}
+  html.dream-design.companion[data-dream-view=chat] #studio-interactions-empty h2 {font-size:32px}
+  html.dream-design.companion[data-dream-view=chat] .dream-welcome-copy p {margin-top:12px;font-size:13px}
+}
+
+/* The map narrows Chat before the viewport breakpoint. Protect its greeting too. */
+html.dream-design.companion.understand-open[data-dream-view=chat] .dream-welcome-copy {
+  background:#000000f2;border:1px solid var(--palette-rule);border-radius:12px;
+}
+html.dream-design.companion.understand-open[data-dream-view=chat] #studio-interactions-empty h2 {font-size:32px}

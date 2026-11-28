@@ -384,34 +384,44 @@ def test_one_failing_restore_does_not_abort_the_rest(tmp_path):
 async def test_checkpoint_tools_list_and_restore(tmp_path, monkeypatch):
     from dream import config
     from dream.tools import checkpoint_tools
+    from dream.tools.context import bind_context
+    from types import SimpleNamespace
 
     monkeypatch.setattr(config, "VAR_DIR", tmp_path / "var")
     ws = _ws(tmp_path)
     f = ws / "a.py"
     f.write_text("original\n")
 
-    st = checkpoint_tools._store()
+    context = SimpleNamespace(workspace=ws, session_id="sess-1")
+    with bind_context(context):
+        st = checkpoint_tools._store()
     cid = st.take("fix the parser", [f])
     f.write_text("dream's edit\n")
     st.seal(cid)
 
-    listed = await checkpoint_tools.checkpoint_list.handler({})
+    with bind_context(context):
+        listed = await checkpoint_tools.checkpoint_list.handler({})
     text = listed["content"][0]["text"]
     assert cid in text and "fix the parser" in text
 
-    out = await checkpoint_tools.checkpoint_restore.handler({"checkpoint_id": cid})
+    with bind_context(context):
+        out = await checkpoint_tools.checkpoint_restore.handler({"checkpoint_id": cid})
     assert not out.get("is_error")
     assert f.read_text() == "original\n"
     assert "a.py" in out["content"][0]["text"]
 
-    missing = await checkpoint_tools.checkpoint_restore.handler({"checkpoint_id": "4242"})
+    with bind_context(context):
+        missing = await checkpoint_tools.checkpoint_restore.handler({"checkpoint_id": "4242"})
     assert missing.get("is_error")
 
 
 async def test_checkpoint_list_says_when_there_is_nothing(tmp_path, monkeypatch):
     from dream import config
     from dream.tools import checkpoint_tools
+    from dream.tools.context import bind_context
+    from types import SimpleNamespace
 
     monkeypatch.setattr(config, "VAR_DIR", tmp_path / "var")
-    out = await checkpoint_tools.checkpoint_list.handler({})
+    with bind_context(SimpleNamespace(workspace=tmp_path, session_id="empty")):
+        out = await checkpoint_tools.checkpoint_list.handler({})
     assert "No checkpoints" in out["content"][0]["text"]

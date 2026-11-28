@@ -1,0 +1,57 @@
+/* DREAM-704 (the owner, 2026-11-21): the workers view is the orchestrator, ONE worker's feed as tall as the view,
+   and the All agents list always there. No cards, no second window, no strip. Every rule here is under the feed
+   layout; the earlier one (kept for its tests) is untouched. */
+.nd-app[data-nd-layout=feed]{--nd-list-w:clamp(340px,27vw,540px)}
+.nd-app[data-nd-layout=feed] .nd-main{grid-template-rows:minmax(0,1fr);padding-right:var(--nd-list-w)}
+.nd-app[data-nd-layout=feed][data-side=right] .nd-main{padding-right:0;padding-left:var(--nd-list-w)}
+.nd-app[data-nd-layout=feed] .nd-pinned{grid-template-columns:minmax(0,1fr);padding:var(--nd-s4)}
+.nd-app[data-nd-layout=feed] :is(#nd-h-pin,#nd-h-top,.nd-belt,.nd-slot[data-slot-box="1"]){display:none}
+.nd-app[data-nd-layout=feed] :is(#nd-prev,#nd-next,#nd-auto,#nd-drawer-btn,#nd-drawer-close,[data-unpin]){display:none}
+/* the list: in place, not a panel that slides over */
+.nd-app[data-nd-layout=feed] .nd-drawer{width:var(--nd-list-w);transform:none;visibility:visible;box-shadow:none;transition:none}
+.nd-app[data-nd-layout=feed][data-side=right] .nd-drawer{transform:none}
+.nd-app[data-nd-layout=feed] .nd-item[aria-current=true]{background:rgba(255,255,255,.07);box-shadow:inset 3px 0 0 var(--nd-accent,#f0609e)}
+/* the feed */
+.nd-app[data-nd-layout=feed] .nd-wbody{display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:var(--nd-s3)}
+.nd-app[data-nd-layout=feed] .nd-fe{margin:0}
+.nd-app[data-nd-layout=feed] .nd-fe-status{font-size:var(--nd-t12);color:var(--nd-fg2)}
+.nd-app[data-nd-layout=feed] .nd-fe-status .nd-badge{margin-right:var(--nd-s2)}
+/* a state has a colour, in the feed's head and in the list */
+.nd-app[data-nd-layout=feed] .nd-state{font-weight:600}
+.nd-app[data-nd-layout=feed] :is(.nd-st-working,.nd-st-verifying,.nd-st-pausing,.nd-st-stopping){color:var(--nd-ok)}
+.nd-app[data-nd-layout=feed] .nd-st-done{color:#8ff0b8}
+.nd-app[data-nd-layout=feed] .nd-st-failed{color:#ff8f9a}
+.nd-app[data-nd-layout=feed] :is(.nd-st-stopped,.nd-st-unknown){color:var(--nd-verify)}
+.nd-app[data-nd-layout=feed] .nd-st-needs{color:var(--nd-needs)}
+.nd-app[data-nd-layout=feed] :is(.nd-st-queued,.nd-st-paused){color:var(--nd-fg2)}
+/* a narrow window: the list keeps a readable width and the feed keeps the rest */
+@media (max-width:1200px){.nd-app[data-nd-layout=feed]{--nd-list-w:240px}}
+/* the list belongs to the workers: it goes when Missions, Evaluations, Preview or Map has the area */
+#dream-nested-page:is([data-nd-subview=workflows],[data-nd-subview=evaluations]) .nd-app[data-nd-layout=feed] .nd-drawer,
+html:is([data-nd-pane=preview],[data-nd-pane=map]) .nd-app[data-nd-layout=feed] .nd-drawer{display:none}
+/* DREAM-705: every worker's numbered box, at the head of the list, on as many rows as it takes */
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-pips{flex-wrap:wrap;gap:var(--nd-s1);padding:var(--nd-s2) var(--nd-s4) var(--nd-s3);max-height:30vh;overflow-y:auto}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-pip[aria-current=true]{outline:2px solid var(--nd-accent,#f0609e);outline-offset:1px}
+/* DREAM-707: a row is about twice as tall: name, state, time and controls; context; headline; two lines of its newest words */
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-item{height:auto;min-height:calc(112px * var(--nd-fz));grid-template-columns:24px minmax(0,1fr) auto;grid-template-rows:auto auto auto auto;row-gap:4px;align-items:center;padding:var(--nd-s3) var(--nd-s4);cursor:pointer}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-item:hover{background:rgba(255,255,255,.04)}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-pipbox{grid-row:1;display:inline-grid}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-item .nd-pip{grid-row:auto}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-l1 .nd-nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-imeta{gap:var(--nd-s2)}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-istate{display:inline-flex;align-items:center;gap:var(--nd-s2)}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-ctls{display:inline-flex;gap:2px}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-lctx{grid-column:2 / -1;display:flex;align-items:center;gap:var(--nd-s2);min-width:0;font-size:var(--nd-t12);color:var(--nd-fg2)}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-cbar{flex:0 0 88px;height:6px;border-radius:3px;background:rgba(255,255,255,.14);overflow:hidden}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-cbar i{display:block;height:100%;background:var(--nd-ok)}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-cbar.nd-warm i{background:var(--nd-verify)}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-cbar.nd-hot i{background:var(--nd-fail)}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-cnum{white-space:nowrap;color:var(--nd-fg1)}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-cnum.nd-muted{color:var(--nd-fg2)}
+/* DREAM-724: the worker's speeds after its context, on one line. DREAM-735: they are never cut short; a long model
+   name at the end of the line is what gives way (it was the speed that lost its end: "58.1 tok/s · pr…"). */
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-speed{white-space:nowrap;color:var(--nd-fg2);flex:0 0 auto}
+.nd-app .nd-say-facts .nd-speed{white-space:nowrap;color:var(--nd-fg2);margin-left:10px}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-lctx .nd-md{margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-lhead{grid-column:2 / -1;font-size:var(--nd-t12);color:var(--nd-fg1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:1.35em}
+.nd-app[data-nd-layout=feed] .nd-drawer .nd-l2{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.35;min-height:2.7em;overflow-wrap:anywhere}

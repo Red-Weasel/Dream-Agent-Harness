@@ -1,4 +1,4 @@
-"""Lucid Control (DREAM-183): the files that shape what Dream knows and how it answers, in one place.
+"""Memories (DREAM-183): the files that shape what Dream knows and how it answers, in one place.
 
 Global: the owner's standing instructions, Dream's identity, open threads and the memory index. Current project: the
 workspace's DREAM.md (its instructions), a CLAUDE.md Dream also reads when present, and PLAN.md. The memories
@@ -30,7 +30,8 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from .. import config
-from ..core import response_styles, settings
+from ..core import plan_store, response_styles, settings
+from .server import RequestBodyTooLarge, StudioServer
 
 MAX_TEXT = 256_000
 MAX_JSON = 768_000
@@ -60,8 +61,15 @@ def _workspace() -> Path | None:
     return settings.workspace()
 
 
-def _resolve(scope: str, key: str) -> tuple[Path, str, str, bool, Path]:
-    """(file, label, description, editable, the folder it must stay inside) for a known key; ValueError otherwise."""
+# DREAM-598: what the plan card says when the conversation shown keeps its plan in a file of its own.
+_OWN_PLAN = ("This conversation's own plan and lessons: another open conversation in this folder is using PLAN.md, "
+             "and each keeps its own.")
+
+
+def _resolve(scope: str, key: str, session_id: str | None = None, *, writing: bool = False
+             ) -> tuple[Path, str, str, bool, Path]:
+    """(file, label, description, editable, the folder it must stay inside) for a known key; ValueError otherwise.
+    `session_id` (DREAM-598): the conversation this window shows, whose plan the plan card is."""
     if scope == "global" and key in _GLOBAL:
         where, label, about, editable = _GLOBAL[key]
         return where(), label, about, editable, config.MEMORY_DIR
@@ -70,6 +78,15 @@ def _resolve(scope: str, key: str) -> tuple[Path, str, str, bool, Path]:
         if root is None:
             raise ValueError("No project is open: start Dream in a project folder to edit its files.")
         name, label, about, editable = _PROJECT[key]
+        if key == "plan" and session_id:
+            # DREAM-598: the plan of the conversation being looked at, which is not PLAN.md while another live
+            # conversation in this folder holds that (core/plan_store.py answers which file it is).
+            own = plan_store.plan_path(root, session_id, create=writing)
+            if own is not None and plan_store.own_plan_folders(own, root) is not None:
+                # DREAM-611: the workspace stays the folder it must be inside; _folder opens the plan's own
+                # folders below it one by one. (The plan's folder was given as its own root, which a link put
+                # in its place then moved outside the workspace.)
+                return own, label, _OWN_PLAN, editable, root
         return root / name, label, about, editable, root
     raise ValueError("Unknown file.")
 
@@ -86,11 +103,27 @@ def _lock(path: Path) -> threading.Lock:
 def _folder(path: Path, root: Path) -> int:
     """A descriptor for the file's folder, which must be `root` itself (every Lucid file sits directly in it). Every
     later step works through it, so a folder swapped for a link after this check cannot redirect a read or a write
-    (Codex review #1)."""
+    (Codex review #1).
+
+    DREAM-611: a conversation's own plan sits three folders below the workspace (.dream/plans/<its folder>). Those
+    are opened one by one through the pinned workspace without following a link, and the descriptor reached that
+    way is the one returned: a link where one of them was is refused, never followed out of the workspace."""
     folder = root.resolve()
-    if path.parent.resolve() != folder:
+    below = plan_store.own_plan_folders(path, root)
+    if below is None and path.parent.resolve() != folder:
         raise ValueError(f"{path.name} is outside its folder.")
-    return os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    pinned = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    if below is None:
+        return pinned
+    try:
+        return plan_store.open_below(pinned, below)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):     # a link, or a file, where one of the folders belongs
+            raise ValueError(f"The folder of this conversation's {path.name} is a link or not a folder; Memories "
+                             "only edits real files.") from exc
+        raise
+    finally:
+        os.close(pinned)
 
 
 def _open(name: str, folder: int) -> int | None:
@@ -102,7 +135,7 @@ def _open(name: str, folder: int) -> int | None:
         return None
     except OSError as exc:
         if exc.errno == errno.ELOOP:          # the name is a link
-            raise ValueError(f"{name} is a link; Lucid Control only edits real files.") from exc
+            raise ValueError(f"{name} is a link; Memories only edits real files.") from exc
         raise
 
 
@@ -125,7 +158,7 @@ def _snapshot_at(folder: int, path: Path) -> tuple[str, str | None, int]:
             before = os.fstat(fd)
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError(f"{path.name} is a folder or special file here, not a text file; rename it to "
-                                 "use it from Lucid Control.")
+                                 "use it from Memories.")
             if before.st_size > MAX_TEXT:
                 # Never shown in part: an edit of a cut copy would drop the rest at the next save (gate S3 round 2).
                 raise ValueError(f"{path.name} is too large to edit here (over {MAX_TEXT // 1000} KB); open it in "
@@ -141,8 +174,9 @@ def _snapshot_at(folder: int, path: Path) -> tuple[str, str | None, int]:
     raise ValueError(f"{path.name} keeps changing; try again in a moment.")
 
 
-def _entry(scope: str, key: str, snap: tuple[str, str | None, int] | None = None) -> dict:
-    path, label, about, editable, root = _resolve(scope, key)
+def _entry(scope: str, key: str, snap: tuple[str, str | None, int] | None = None,
+           session_id: str | None = None) -> dict:
+    path, label, about, editable, root = _resolve(scope, key, session_id)
     problem = None
     if snap is None:
         try:
@@ -163,13 +197,14 @@ def _style_source() -> str:
         return "default"
 
 
-def overview() -> dict:
+def overview(session_id: str | None = None) -> dict:
     """Both file columns, the response styles (EE shows its weasel facts) and where the memories live."""
     active = settings.response_style()
     workspace = _workspace()
     return {
         "global": [_entry("global", key) for key in _GLOBAL],
-        "project": ([_entry("project", key) for key in _PROJECT] if workspace is not None else []),
+        "project": ([_entry("project", key, session_id=session_id) for key in _PROJECT]
+                    if workspace is not None else []),
         "workspace": str(workspace) if workspace is not None else None,
         "memory_dir": str(config.MEMORY_DIR),
         "styles": [{"key": key, "label": response_styles.label(key), "summary": response_styles.SUMMARIES[key],
@@ -180,10 +215,10 @@ def overview() -> dict:
     }
 
 
-def read(scope: str, key: str) -> dict:
-    path, *_rest, root = _resolve(scope, key)
+def read(scope: str, key: str, session_id: str | None = None) -> dict:
+    path, *_rest, root = _resolve(scope, key, session_id)
     snap = _snapshot(path, root)
-    return {**_entry(scope, key, snap), "text": snap[0]}
+    return {**_entry(scope, key, snap, session_id), "text": snap[0]}
 
 
 def _write(folder: int, path: Path, text: str, new_mode: int = 0o600) -> bool:
@@ -243,8 +278,8 @@ def _umask() -> int:
     return 0o077          # unknown: owner-only, never broader than the owner meant
 
 
-def save(scope: str, key: str, payload: dict) -> dict:
-    path, label, _about, editable, root = _resolve(scope, key)
+def save(scope: str, key: str, payload: dict, session_id: str | None = None) -> dict:
+    path, label, _about, editable, root = _resolve(scope, key, session_id, writing=True)
     if not editable:
         raise ValueError(f"{label} is read-only here.")
     text = payload.get("text")
@@ -264,11 +299,13 @@ def save(scope: str, key: str, payload: dict) -> dict:
             if payload.get("stamp") != _snapshot_at(folder, path)[1]:
                 raise ValueError(f"{label} changed since you opened it. Reload it, then make your edit again.")
             # a new global file is the owner's alone; a new project file is an ordinary repository file (gate S3 r4)
-            durable = _write(folder, path, text, 0o600 if scope == "global" else 0o666 & ~_umask())
+            # DREAM-598: a conversation's own plan sits in Dream's folder under the workspace: the owner's alone too
+            private = scope == "global" or _about is _OWN_PLAN
+            durable = _write(folder, path, text, 0o600 if private else 0o666 & ~_umask())
             snap = _snapshot_at(folder, path)
         finally:
             os.close(folder)
-        return {**_entry(scope, key, snap), "saved": True, **({} if durable else {
+        return {**_entry(scope, key, snap, session_id), "saved": True, **({} if durable else {
             "warning": "Saved, but the disk did not confirm it; check the file after a restart."})}
 
 
@@ -347,17 +384,21 @@ def routes(server):
             return JSONResponse({"error": "Origin does not match this session."}, status_code=403)
         try:
             scope, key = request.path_params.get("scope"), request.path_params.get("key")
-            if request.method == "GET":
-                result = await run_in_threadpool(read, scope, key) if key else await run_in_threadpool(overview)
+            # DREAM-598: the conversation this window shows; its plan is the one on the plan card.
+            session = server._session
+            shown = session.get("session_id") if isinstance(session, dict) else None
+            shown = shown if isinstance(shown, str) and shown else None
+            if request.method != "POST":
+                result = (await run_in_threadpool(read, scope, key, shown) if key
+                          else await run_in_threadpool(overview, shown))
             else:
-                body = await request.body()
-                if len(body) > MAX_JSON:
-                    return JSONResponse({"error": "That request is too large."}, status_code=413)
-                payload = json.loads(body)
+                payload = await StudioServer._bounded_body(request, max_bytes=MAX_JSON)
                 if not isinstance(payload, dict):
                     raise ValueError("Expected an object.")
-                result = await run_in_threadpool(save, scope, key, payload)
+                result = await run_in_threadpool(save, scope, key, payload, shown)
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except RequestBodyTooLarge:
+            return JSONResponse({"error": "That request is too large."}, status_code=413)
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except OSError:

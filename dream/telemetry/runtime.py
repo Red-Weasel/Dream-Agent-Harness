@@ -35,6 +35,10 @@ class RunMeter:
     prompt_tokens: int = 0
     output_tokens: int = 0
     cached_tokens: int = 0
+    # DREAM-537: the conversation's SIZE -- the lead's last request, and its largest this run. prompt_tokens above
+    # is the sum over every request and says what was spent, not how full the window is.
+    context_tokens_last: int = 0
+    context_tokens_peak: int = 0
     phases: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
     _lock: Any = field(default_factory=threading.RLock, repr=False)
@@ -106,6 +110,13 @@ class RunMeter:
             self.tools += 1
             self.record("tool_started", tool=name)
 
+    def check_reserved_tool(self) -> None:
+        """Recheck after asynchronous admission without charging a reserved tool twice."""
+        with self._lock:
+            if self.profile.max_run_tokens and self.prompt_tokens + self.output_tokens >= self.profile.max_run_tokens:
+                raise RunLimit("Run token budget reached; completed work is retained.")
+            self.check_time()
+
     def usage(self, usage: dict, phase: str = "lead") -> None:
         """A backend may add ``head_hash`` to the usage it reports (Dream fix #38): 12 hex of that
         request's head (system text + tools JSON). A prefix-cached engine reuses nothing past a byte
@@ -119,6 +130,9 @@ class RunMeter:
             self.prompt_tokens += incoming
             self.output_tokens += outgoing
             self.cached_tokens += cache
+            if phase == "lead" and incoming:
+                self.context_tokens_last = incoming
+                self.context_tokens_peak = max(self.context_tokens_peak, incoming)
             p = self.phases.setdefault(phase, {"requests": 0, "prompt_tokens": 0, "output_tokens": 0})
             p["requests"] += 1
             p["prompt_tokens"] += incoming
@@ -159,6 +173,8 @@ class RunMeter:
             wall_limit = getattr(self.profile, "max_wall_seconds", None)
             return {"tools": self.tools, "failures": self.failures, "prompt_tokens": self.prompt_tokens,
                     "output_tokens": self.output_tokens, "cached_tokens": self.cached_tokens,
+                    "context_tokens_last": self.context_tokens_last,
+                    "context_tokens_peak": self.context_tokens_peak,
                     "elapsed_s": round(wall, 3), "active_elapsed_s": round(active, 3),
                     "approval_wait_s": round(approval, 3),
                     "remaining_active_s": (round(max(0.0, self.profile.max_run_seconds - active), 3)

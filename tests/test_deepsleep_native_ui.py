@@ -3,8 +3,9 @@ from copy import deepcopy
 
 import pytest
 from playwright.async_api import async_playwright, expect
+from deepsleep_catalog import CATALOG_JS, model_catalog
 
-from test_deepsleep_ui import BoardAPI, STATIC, avatar_asset, xterm_assets
+from test_deepsleep_ui import BoardAPI, STATIC, avatar_asset, sync, xterm_assets
 
 
 class NativeBoardAPI(BoardAPI):
@@ -74,6 +75,7 @@ async def native_page():
         errors = []
         page.on('pageerror', lambda error: errors.append(str(error)))
         await page.route('**/api/deepsleep', api.route)
+        await page.route('**/api/model-catalog**', model_catalog(api))
         await page.route('**/assets/avatars/*', avatar_asset)
         await page.route('**/api/deepsleep/files', api.files)
         await page.route('**/api/deepsleep/upload?*', api.upload)
@@ -82,7 +84,7 @@ async def native_page():
         await page.goto('http://dream.test/')
         for path in [terminal_css, STATIC / 'deepsleep.css', STATIC / 'deepsleep-drawer.css']:
             await page.add_style_tag(path=str(path))
-        for path in [terminal_js, fit_js, STATIC / 'deepsleep-drawer.js', STATIC / 'deepsleep-activity.js', STATIC / 'deepsleep-flow.js', STATIC / 'deepsleep.js']:
+        for path in [terminal_js, fit_js, STATIC / 'deepsleep-drawer.js', STATIC / 'deepsleep-activity.js', STATIC / 'deepsleep-flow.js', CATALOG_JS, STATIC / 'deepsleep.js']:
             await page.add_script_tag(path=str(path))
         await expect(page.get_by_label('New terminal provider')).to_have_value('anthropic')
         yield page, api, errors
@@ -90,11 +92,21 @@ async def native_page():
 
 
 async def create(page, provider='anthropic', profile='native', expand=True):
-    await page.get_by_label('New terminal provider').select_option(provider)
-    if provider != 'machx':
-        await page.get_by_label('Terminal experience').select_option(profile)
     await page.get_by_role('button', name='Add terminal', exact=True).click()
-    await expect(page.get_by_role('button', name='Add terminal', exact=True)).to_be_enabled()
+    dialog = page.get_by_role('dialog', name='New terminal', exact=True)
+    if not await dialog.locator('.ds-terminal-advanced').evaluate('node => node.open'):
+        await dialog.locator('.ds-terminal-advanced > summary').click()
+    await dialog.get_by_label('New terminal provider').select_option(provider)
+    if provider != 'machx':
+        await dialog.get_by_label('Terminal experience').select_option(profile)
+        if profile == 'dream':
+            # A Dream workflow terminal on a hosted provider takes no provider default: the picker is required
+            # there, and the owner chooses a model from the provider's list before Create does anything.
+            picker = dialog.get_by_label('New terminal model', exact=True)
+            await expect(picker.locator('option:not([value=""])').first).to_be_attached()
+            await picker.select_option(index=1)
+    await dialog.get_by_role('button', name='Create terminal', exact=True).click()
+    await expect(dialog).not_to_be_visible()
     node_id = await page.locator('.ds-node').last.get_attribute('data-node')
     card = page.locator('[data-node="' + node_id + '"]')
     if expand:
@@ -108,7 +120,7 @@ async def test_native_shortcuts_type_into_the_terminal_prompt_and_never_submit(n
     card = await create(page)
     assert api.calls[0]['profile'] == 'native'
     await expect(card.locator('.xterm')).to_be_visible()
-    await expect(card.get_by_label('Launch workspace')).to_contain_text('sample-repo')
+    await expect(card.get_by_label('Session repository', exact=True)).to_contain_text('sample-repo')
     await expect(card.locator('.ds-launch-info')).to_have_text('At launch: effort high · permissions ask')
     await expect(card.get_by_label('Prompt Claude')).to_have_count(0)
     for name, command in (('Model in Claude', '/model'), ('Voice controls in Claude', '/voice'), ('Remote control in Claude', '/remote-control')):
@@ -168,7 +180,8 @@ async def test_files_and_uploads_type_their_paths_into_the_prompt_with_error_rec
     await expect(card.locator('.ds-node-note')).to_contain_text('Upload refused')
     assert 'bad.txt' not in ''.join(m.get('data', '') for _, m in api.socket_messages if m.get('type') == 'input')
     api.files_fail = True
-    await card.get_by_role('button', name='File explorer for Claude').click()
+    await expect(card.locator('.ds-file-explorer')).to_be_visible()
+    await card.get_by_role('button', name='Return to workspace root').click()
     await expect(card.locator('.ds-file-list')).to_contain_text('Workspace unavailable')
     api.files_fail = False
     await card.get_by_role('button', name='Retry loading files').click()
@@ -209,7 +222,7 @@ async def test_small_terminal_keeps_footer_reachable(native_page):
     page, api, errors = native_page
     card = await create(page)
     api.state['nodes'][0]['layout'].update(width=360, height=320)
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync(page)
     await expect(card).to_have_css('width', '360px')
     bounds = await card.bounding_box()
     # The bottom bar's Tools and Out stay inside the resized terminal (the draft's Copy button went, 2026-10-10).
@@ -226,17 +239,18 @@ async def test_workflow_minimal_footer_readable_and_shortcuts_copy_commands(nati
     await page.set_viewport_size({'width':viewport_size[0], 'height':viewport_size[1]})
     card = await create(page, 'anthropic', 'dream', expand=False)
     api.state['nodes'][0]['layout'].update(x=6,y=6,width=pane_size[0],height=pane_size[1])
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync(page)
     await expect(card).to_have_css('width', f'{pane_size[0]}px')
     prompt = card.get_by_label('Prompt Claude')
-    repo = card.get_by_label('Launch workspace')
-    effort = card.get_by_role('button', name='Effort in Claude')
+    repo = card.get_by_label('Session repository', exact=True)
+    effort = card.get_by_role('button', name='Effort in Claude', include_hidden=True)
     await expect(repo).to_have_text('sample-repo')
-    await expect(repo).to_have_attribute('title', 'Launch workspace: /work/sample-repo')
+    await expect(repo).to_have_attribute('title', 'Session repository: /work/sample-repo\nFixed at launch; this is not the terminal’s live working directory.')
     await expect(effort).to_have_text('Effort ↗')
     await expect(card.locator('.ds-tools-drawer')).to_be_hidden()
     await expect(card.get_by_label('Handoff receiver for Claude')).to_be_hidden()
-    for name in ['Reference attached files in the prompt','File explorer for Claude','Dictate into the prompt']:
+    await expect(card.get_by_role('button', name='File explorer for Claude')).to_be_visible()
+    for name in ['Reference attached files in the prompt','Dictate into the prompt']:
         await expect(card.get_by_role('button',name=name)).to_be_hidden()
     remote = card.locator('[data-command=remote]')
     await expect(remote).to_be_hidden()
@@ -287,18 +301,18 @@ async def test_workflow_repository_badge_wraps_and_remote_cannot_stage_commands(
     # A workflow has no verified remote-control implementation, even if stale
     # metadata advertises a provider shortcut. Never stage or enable it.
     api.state['nodes'][0]['capabilities']['commands']['remote'] = '/remote-control'
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync(page)
     await expect(card).to_have_css('width', f'{width}px')
-    repo = card.get_by_label('Launch workspace')
+    repo = card.get_by_label('Session repository', exact=True)
     await expect(repo).to_have_text(basename)
-    await expect(repo).to_have_attribute('title', 'Launch workspace: /work/projects/' + basename)
+    await expect(repo).to_have_attribute('title', 'Session repository: /work/projects/' + basename + '\nFixed at launch; this is not the terminal’s live working directory.')
     await expect(repo.locator('svg')).to_be_visible()
     await repo.hover()
     tools = card.get_by_role('button', name='Terminal tools for Claude')
     badge_box, tools_box = await repo.bounding_box(), await tools.bounding_box()
     assert badge_box['x'] >= tools_box['x'] + tools_box['width']
     assert abs(badge_box['y']+badge_box['height']/2-tools_box['y']-tools_box['height']/2) <= 2
-    assert await card.evaluate('(n)=>n.scrollWidth<=n.clientWidth')
+    assert await card.evaluate('(n)=>n.scrollWidth<=n.clientWidth'), await card.evaluate('n=>({width:n.clientWidth,scroll:n.scrollWidth,overflow:[...n.querySelectorAll("*")].filter(e=>e.getBoundingClientRect().right>n.getBoundingClientRect().right+1).map(e=>({cls:e.className,width:e.getBoundingClientRect().width})).slice(0,12)})')
     assert await repo.evaluate('(n)=>n.getBoundingClientRect().right<=n.closest(".ds-node").getBoundingClientRect().right')
     remote = card.locator('[data-command=remote]')
     await expect(remote).to_be_disabled()
@@ -315,7 +329,7 @@ async def test_workflow_repository_badge_wraps_and_remote_cannot_stage_commands(
     assert not errors
 
 
-async def test_workflow_uploads_and_files_type_into_the_prompt_and_the_warm_palette_holds(native_page):
+async def test_workflow_uploads_and_files_type_into_the_prompt_and_the_dark_palette_holds(native_page):
     # Was test_workflow_tools_hold_optional_draft_and_staging_reopens_it: the optional draft went (2026-10-10);
     # uploads and chosen files now type their paths into the terminal's own prompt.
     page, api, errors = native_page
@@ -346,12 +360,12 @@ async def test_workflow_uploads_and_files_type_into_the_prompt_and_the_warm_pale
     assert ''.join(m.get('data', '') for _, m in api.socket_messages if m.get('type') == 'input').endswith('"/work/sample-repo/README.md"')
     assert '\r' not in ''.join(m.get('data', '') for _, m in api.socket_messages if m.get('type') == 'input').replace('normal terminal input', '')       # nothing submitted
     assert not [call for call in api.calls if call['action'] == 'send']
-    # The host and actual xterm viewport keep the warm palette even when the
+    # The host and actual xterm viewport keep the black and pink palette even when the
     # enclosing app has older purple variables.
     await page.evaluate("document.documentElement.style.setProperty('--bg','#221133')")
-    await expect(page.locator('.ds-toolbar')).to_have_css('background-color', 'rgb(25, 22, 18)')
-    await expect(card.locator('.ds-node-head')).to_have_css('background-color', 'rgb(24, 22, 18)')
-    await expect(card.locator('.xterm-viewport')).to_have_css('background-color', 'rgb(17, 16, 14)')
+    await expect(page.locator('.ds-toolbar')).to_have_css('background-color', 'rgb(0, 0, 0)')
+    await expect(card.locator('.ds-node-head')).to_have_css('background-color', 'rgb(5, 5, 5)')
+    await expect(card.locator('.xterm-viewport')).to_have_css('background-color', 'rgb(0, 0, 0)')
     await page.screenshot(path='/tmp/dream269-workflow-warm-draft.png')
     assert not errors
 
@@ -415,14 +429,14 @@ async def test_six_native_terminals_tile_in_view_with_large_terminal_area(native
     await first.get_by_role('button', name='Maximize Claude').click()
     maximized = await first.bounding_box()
     assert maximized['width'] >= viewport['width'] - 14
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync(page)
     await expect(first.get_by_role('button', name='Restore Claude')).to_be_visible()
     await first.get_by_role('button', name='Restore Claude').click()
     assert [node['layout'] for node in api.state['nodes']] == layouts
     await expect(first).to_have_css('width', str(layouts[0]['width']) + 'px')
     await first.get_by_role('button', name='Resize Claude; use arrow keys').press('ArrowRight')
     await expect(first).to_have_css('width', str(layouts[0]['width'] + 10) + 'px')
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync(page)
     await expect(first).to_have_css('width', str(layouts[0]['width'] + 10) + 'px')
     assert not errors
 
@@ -435,7 +449,7 @@ async def test_failed_process_is_not_reported_connected_and_cannot_receive_input
     api.state['nodes'][0]['state'] = 'failed'
     api.state['nodes'][0]['error'] = 'Provider command exited before startup'
     api.sockets['node-1'].send(json.dumps({'type':'state','state':'failed'}))
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync(page)
     await expect(card.locator('.ds-state')).to_have_text('failed')
     await expect(card.locator('.ds-terminal-status')).to_contain_text('Process failed · transport ready')
     await expect(card.get_by_role('button', name='Restart Claude')).to_be_visible()
@@ -492,7 +506,7 @@ async def test_tiled_layout_survives_browser_reload(native_page):
     terminal_js, fit_js, terminal_css = xterm_assets()
     for path in [terminal_css, STATIC / 'deepsleep.css', STATIC / 'deepsleep-drawer.css']:
         await page.add_style_tag(path=str(path))
-    for path in [terminal_js, fit_js, STATIC / 'deepsleep-drawer.js', STATIC / 'deepsleep-activity.js', STATIC / 'deepsleep-flow.js', STATIC / 'deepsleep.js']:
+    for path in [terminal_js, fit_js, STATIC / 'deepsleep-drawer.js', STATIC / 'deepsleep-activity.js', STATIC / 'deepsleep-flow.js', CATALOG_JS, STATIC / 'deepsleep.js']:
         await page.add_script_tag(path=str(path))
     await expect(page.locator('.ds-node')).to_have_count(2)
     for i, shape in enumerate(saved, 1):
@@ -522,12 +536,14 @@ async def test_old_http_snapshot_cannot_resurrect_failed_socket_state(native_pag
         else:
             await api.route(route)
     await page.route('**/api/deepsleep', delayed_snapshot)
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await page.get_by_role('button', name='Workspace menu', exact=True).click()
+    await page.get_by_role('button', name='Sync workspace', exact=True).click()
     await asyncio.wait_for(held.wait(), timeout=3)
     api.sockets['node-1'].send(json.dumps({'type':'state','state':'failed'}))
     await expect(card.locator('.ds-state')).to_have_text('failed')
     release.set()
-    await expect(page.get_by_role('button', name='Refresh workspace')).to_be_enabled()
+    await expect(page.get_by_role('button', name='Sync workspace', exact=True)).to_be_enabled()
+    await page.get_by_role('button', name='Close workspace menu', exact=True).click()
     await expect(card.locator('.ds-state')).to_have_text('failed')
     await expect(card.locator('.ds-terminal-status')).to_contain_text('Process failed')
     await card.locator('.xterm-helper-textarea').focus()
@@ -535,7 +551,7 @@ async def test_old_http_snapshot_cannot_resurrect_failed_socket_state(native_pag
     assert not [msg for _, msg in api.socket_messages if msg.get('type') == 'input']
     # Metadata/layout refresh is still applied while socket state remains failed.
     api.state['nodes'][0]['layout']['x'] = 85
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync(page)
     await expect(card).to_have_css('left', '85px')
     await expect(card.locator('.ds-state')).to_have_text('failed')
     await api.sockets['node-1'].close()
@@ -564,10 +580,10 @@ async def test_links_between_native_and_workflow_terminals_are_drawn_and_labelle
     target = await create(page, target_provider, target_profile, expand=False)
     source_title = api.state['nodes'][0]['title']
     target_title = api.state['nodes'][1]['title']
-    await page.get_by_role('button', name='Show connections and delivery activity').click()
+    await page.get_by_role('button', name='Message Board: show connections and delivery activity').click()
     await page.locator('.ds-channel-connections>summary').click()
     await page.get_by_label('Automatically forward completed replies on new links').check()
-    await page.get_by_role('button', name='Show connections and delivery activity').click()
+    await page.get_by_role('button', name='Message Board: show connections and delivery activity').click()
     await source.get_by_role('button', name='Link from '+source_title).click()
     await target.get_by_role('button', name='Link to '+target_title).click()
     assert api.calls[-1] == {'action':'link','source':'node-1','target':'node-2','auto_forward':False}

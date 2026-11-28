@@ -38,6 +38,8 @@ class LocalHelpers:
         # switched to another keeps its tools. None: not checked.
         self._lead = lead
         self.running: list[Any] = []
+        # Retain uncertain cleanup and its kernel lease until explicit close or process exit.
+        self._owned_helpers: dict[int, tuple[Any, Any]] = {}
         # Captured by the owning Claude backend before its first tool call. None
         # preserves the legacy standalone-helper fallback for non-Claude callers.
         self._standing_head = None
@@ -91,31 +93,43 @@ class LocalHelpers:
             return (f"[Dream] The local engine at {url} serves several models "
                     f"({', '.join(entry['id'] for entry in models)}), and roles.main.model names none of them: set it "
                     "to the one the helpers should use, then call again. Nothing was run."), True
-        helper = self._helper(model)
+        from ..desktop.session_resources import acquire_engine_user
+        lease = acquire_engine_user() if self.provider.key == 'machx' else None
         try:
-            await helper.connect()
-        except Exception as exc:
-            await helper.disconnect()
-            return (f"[Dream] delegate_local could not connect to the local engine at {url}: {type(exc).__name__}: "
-                    f"{exc}. Nothing was run."), True
-        started = time.monotonic()
-        self.running.append(helper)
-        scopes = [CancelScope() for _ in tasks]
-        # Each task its own loop-guard history: two tasks alike are two workers, not one worker repeating itself. Past
-        # what runs at once (the helper's gate: lanes, max agents) a worker waits its turn, queued on its card.
-        futures = [asyncio.ensure_future(helper._bounded_task(
-            {"subagent_type": task["subagent_type"], "prompt": task["prompt"]}, {}, scope))
-            for task, scope in zip(tasks, scopes)]
-        try:
-            outcomes = await asyncio.gather(*(asyncio.shield(future) for future in futures), return_exceptions=True)
-        except asyncio.CancelledError:
-            for scope in scopes:
-                scope.cancel()
-            await asyncio.gather(*futures, return_exceptions=True)          # every card ends before this call does
+            helper = self._helper(model)
+        except BaseException:
+            if lease is not None:
+                lease.close()
             raise
+        self._owned_helpers[id(helper)] = (helper, lease)
+        try:
+            try:
+                await helper.connect()
+            except Exception as exc:
+                return (f"[Dream] delegate_local could not connect to the local engine at {url}: {type(exc).__name__}: "
+                        f"{exc}. Nothing was run."), True
+            started = time.monotonic()
+            self.running.append(helper)
+            peer_scope = helper._begin_peer_turn()
+            try:
+                scopes = [CancelScope() for _ in tasks]
+                # One loop-guard history and cancellation scope per task.
+                futures = [asyncio.ensure_future(helper._bounded_task(
+                    {"subagent_type": task["subagent_type"], "prompt": task["prompt"]}, {}, scope))
+                    for task, scope in zip(tasks, scopes)]
+                try:
+                    outcomes = await asyncio.gather(*(asyncio.shield(future) for future in futures), return_exceptions=True)
+                except asyncio.CancelledError:
+                    for scope in scopes:
+                        scope.cancel()
+                    await asyncio.gather(*futures, return_exceptions=True)
+                    raise
+            finally:
+                helper._end_peer_turn(peer_scope)
         finally:
-            self.running.remove(helper)
-            await helper.disconnect()
+            if helper in self.running:
+                self.running.remove(helper)
+            await self._disconnect(helper)
         wall = time.monotonic() - started
         if meter is not None:
             try:
@@ -137,6 +151,25 @@ class LocalHelpers:
             status = "not completed" if failed else "completed"
             sections.append(_bounded(f"### Task {number} · {task['subagent_type']} · {status}\n{body}", share))
         return "\n\n".join(sections), False
+
+    async def _disconnect(self, helper) -> None:
+        """Release authority only after the backend confirms teardown."""
+        await helper.disconnect()
+        owned = self._owned_helpers.pop(id(helper), None)
+        if owned is not None and owned[1] is not None:
+            owned[1].close()
+
+    async def close(self) -> None:
+        """Explicit owner shutdown retries uncertain cleanup; it never replays helper work."""
+        failure = None
+        for helper, _ in list(self._owned_helpers.values()):
+            try:
+                await self._disconnect(helper)
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
 
     async def _served_models(self) -> list[dict]:
         """The engine's /v1/models entries (their id and root); empty when nothing answers."""
@@ -169,7 +202,8 @@ class LocalHelpers:
             system_prompt=self._standing_head if self._standing_head is not None else "",
             tools=self.tools, permission_cb=self.permission_cb,
             subagents=self._subagents if self._subagents is not None else local_subagents(),
-            profile=resolve_profile(self.provider, model=model), worker_streaming=self.emit is not None)
+            profile=resolve_profile(self.provider, model=model), worker_streaming=self.emit is not None,
+            worker_messaging=True)
         if self.emit is not None:
             helper.enable_background_filing(self.emit)
         return helper
@@ -179,6 +213,6 @@ def _bounded(text: str, limit: int) -> str:
     """`text`, or as much of it as fits in `limit` characters with the note saying how much more was cut."""
     if len(text) <= limit:
         return text
-    note = "\n[… {:,} more characters cut; see this worker's card in Nested Dream]"
+    note = "\n[… {:,} more characters cut; see this worker's card in Lucid Dream]"
     keep = limit - len(note.format(len(text)))                # the note, with at most that many digits, fits too
     return text[:keep] + note.format(len(text) - keep)

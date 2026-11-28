@@ -37,6 +37,11 @@ def _main() -> None:
 
         raise SystemExit(launch(argv[1:]))
 
+    if argv and argv[0] == "bots":
+        from .bots.cli import main as bots_main
+
+        raise SystemExit(bots_main(argv[1:]))
+
     if argv and argv[0] in {"status", "profile", "settings", "engine", "extensions", "backup", "runs"}:
         from .management import main as manage
         raise SystemExit(manage(argv))
@@ -114,8 +119,16 @@ def _main() -> None:
         help="Start Dream Studio — a browser pane showing this session live, "
              "alongside the terminal; its address is printed once. Loopback only, token-guarded.",
     )
+    parser.add_argument("--bot", metavar="HOME", default=None,
+                        help="Run manually as the bot whose folder is HOME (the Bots host runs engines in-process).")
     parser.add_argument(
         "--loop", metavar="GOAL", default=None, help="Run autonomously toward GOAL, then exit."
+    )
+    parser.add_argument(
+        "--goal", metavar="CONDITION", default=None,
+        help="Run a session goal with separate tool-free completion evaluation, then exit. "
+             "Requires explicit --mode; exits 0 only when achieved. Unlike --loop, "
+             "this does not start the durable autonomous worker.",
     )
     parser.add_argument("--iterations", type=int, default=None,
                         help="Optional positive autonomous iteration limit; unlimited when omitted.")
@@ -129,7 +142,7 @@ def _main() -> None:
                         help="Explicit owner report about one uncertain managed action; repeat for multiple actions.")
     parser.add_argument(
         "--mode",
-        choices=["ask", "accept-edits", "auto"],
+        choices=["ask", "accept-edits", "auto", "plan"],
         default=None,
         help="Permission mode. Headless --loop defaults to 'auto': confined shell "
              "commands run without asking, anything reaching outside the workspace "
@@ -137,8 +150,23 @@ def _main() -> None:
              "keep the interactive default, where every shell command is declined.",
     )
     args = parser.parse_args(argv)
+    if args.goal is not None:
+        if not args.goal.strip() or len(args.goal) > 4000 or "\x00" in args.goal:
+            parser.error("--goal requires a nonempty condition of at most 4000 characters without NUL characters")
+        conflicts = [flag for flag, value in (
+            ("--loop", args.loop), ("--resume-run", args.resume_run),
+            ("--phase-plan", args.phase_plan), ("--resume-schedule", args.resume_schedule),
+            ("--iterations", args.iterations), ("--bot", args.bot),
+        ) if value is not None]
+        if conflicts:
+            parser.error("--goal cannot be combined with " + ", ".join(conflicts))
+        if args.mode is None:
+            parser.error("--goal requires --mode ask, accept-edits, auto or plan")
+        args.goal = args.goal.strip()
     if args.iterations is not None and args.iterations < 1:
         parser.error("--iterations must be a positive integer; omit it for no iteration limit")
+    if args.bot is not None and args.mode is None:
+        parser.error("--bot requires --mode")   # a bot runs at its saved level, never Dream's default (DREAM-300)
 
     from .core.run_resume import reconciliation_actions
     try:
@@ -201,6 +229,7 @@ def _main() -> None:
             consolidate_on_exit=config.CONSOLIDATE_ON_EXIT and not args.no_consolidate,
             workspace=args.workspace,
             gui=args.gui or config.GUI,
+            bot=args.bot,
         )
         # A headless loop has nobody to answer a permission prompt, so accept-edits —
         # which asks for EVERY shell command — silently refuses all of them. Measured:
@@ -211,7 +240,10 @@ def _main() -> None:
             app.mode = args.mode
         elif args.loop or phase_plan is not None:
             app.mode = "auto"
-        if phase_plan is not None:
+        if args.goal is not None:
+            result = asyncio.run(app.run_goal(args.goal))
+            raise SystemExit(0 if isinstance(result, dict) and result.get("state") == "achieved" else 1)
+        elif phase_plan is not None:
             asyncio.run(app.run_phase_schedule(phase_plan, resume_schedule_id=args.resume_schedule,
                 resume_note=args.resume_note, reconciled_actions=reconciled_actions,
                 reconciled_checks=reconciled_checks))
@@ -221,7 +253,8 @@ def _main() -> None:
         else:
             asyncio.run(app.run())
     except KeyboardInterrupt:
-        pass
+        if args.goal is not None:
+            raise SystemExit(1) from None
     finally:
         if phase_plan is not None:
             close = getattr(phase_plan, 'close', None)

@@ -62,7 +62,10 @@ async def test_catalog_is_metadata_only_and_submission_executes_selected_skill(s
 
 async def test_terminal_skill_command_calls_same_expansion(skill):
     from dream.tui.app import App
-    app = SimpleNamespace(_ask=AsyncMock(), renderer=SimpleNamespace(error=lambda _: None))
+    app = App.__new__(App)
+    app._ask = AsyncMock()
+    app._automation = lambda create=False: None
+    app.renderer = SimpleNamespace(error=lambda _: None)
     assert await App._command(app, '/skill "chosen skill" Inspect the project') is False
     assert 'ONLY CHOSEN BODY' in app._ask.call_args.args[0]
 

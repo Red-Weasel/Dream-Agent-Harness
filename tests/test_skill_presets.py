@@ -25,10 +25,9 @@ from dream.skills import loader  # noqa: E402
 from dream.tools import installed_skill_tools as ist, registry  # noqa: E402
 from dream.tools.capability_tools import CAPABILITY_TOOLS  # noqa: E402
 from dream.tools.demonstration_tools import DEMONSTRATION_TOOLS  # noqa: E402
-from dream.tools.moe_tools import moe_tools  # noqa: E402
 from dream.tools.native import NATIVE_TOOLS  # noqa: E402
 
-EXTRA = list(NATIVE_TOOLS) + DEMONSTRATION_TOOLS + CAPABILITY_TOOLS + list(moe_tools())  # what the Engine adds
+EXTRA = list(NATIVE_TOOLS) + DEMONSTRATION_TOOLS + CAPABILITY_TOOLS  # what the Engine adds
 LEGAL_GROUPS = {"web", "library_tools", "export_tools", "vision"}   # plus the one tool show_to_user
 
 
@@ -109,8 +108,8 @@ def test_legal_cuts_the_tools_to_the_core_and_its_groups():
     built = registry.build(extra_tools=EXTRA)
     names = set(built["names"])
     groups = {t.name: t.handler.__module__.rsplit(".", 1)[-1] for t in built["catalog"]}
-    # DREAM-251..285 added artifact_read (a core tool), ram_read and ram_post.
-    assert len(built["catalog"]) == 116 and len(names) == 36
+    # Catalog includes subsequent memory/Craft tool additions; Legal membership remains exact below.
+    assert len(built["catalog"]) == 136 and len(names) == 36      # 136: + agent_wait and plan_gate (DREAM-781); 134 had Sandman's two (DREAM-739), without consult and council (DREAM-740)
     assert names == set(presets.CORE_TOOLS) | {n for n, g in groups.items() if g in LEGAL_GROUPS} | {"show_to_user"}
 
 
@@ -211,7 +210,7 @@ async def test_the_workspace_overview_edits_and_the_terminal_command(tmp_path, m
     over = presets.overview([])
     costs = {p["name"]: p["cost"] for p in over["presets"]}
     assert over["session"] == over["active"] == "Default" and costs["Legal"]["tools"] == 36
-    assert costs["Default"]["tools"] == 116 and {"name": "web", "tools": 2, "core": 0, "names": ["web_search", "browse"]} in over["groups"]
+    assert costs["Default"]["tools"] == 136 and {"name": "web", "tools": 2, "core": 0, "names": ["web_search", "browse"]} in over["groups"]
     presets.edit("create", {"name": "Contracts"}, over["sha256"])
     sha = presets.listing()["sha256"]
     with pytest.raises(presets.Conflict):                                   # the second view's stale revision

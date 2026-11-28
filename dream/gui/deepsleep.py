@@ -23,21 +23,21 @@ import sys
 import tempfile
 import termios
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.request import Request, ProxyHandler, build_opener
 from urllib.request import HTTPRedirectHandler
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from ..core.login_execution import login_supervised_command
 from ..core.model_catalog import model_choices
 from ..core.provider_login import login_env
 from ..desktop.protocol import session_address
 from ..memory.ram import Board, RamError, render
-from ..core.cli_discovery import find_cli
 from ..core.execution import run_owned
-from .native_terminals import (CLI_NAMES, board_deregister_argv, board_register_argv, capabilities,
+from .native_terminals import (board_register_argv, capabilities,
                                compatible_codex_argv, native_launch)
 
 PROVIDERS = {'anthropic': 'Claude', 'grok': 'Grok', 'antigravity': 'Gemini', 'codex': 'Codex', 'machx': 'Local · Mach X'}
@@ -47,6 +47,23 @@ MESSAGE_LIMIT = 65_536
 BOARD_SHOWN = 60          # board posts in the owner's Message Board
 LINK_HOURLY = 20          # messages one link carries in any hour (the owner, 2026-10-10: loop prevention)
 LINK_LIMIT = f'This link carried {LINK_HOURLY} messages in the last hour, the limit; delivery blocked. Post to the board instead, or wait.'
+CROSS_REPOSITORY = 'Automatic links must stay within one repository. Create separate workflows for different repositories.'
+
+
+def _child_session(base, token):
+    request = Request(base + '/api/session', headers={'x-dream-token': token})
+    with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=5) as response:
+        raw = response.read(65537)
+    if len(raw) > 65536:
+        raise ValueError('Child session identity exceeded limit.')
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError('Invalid child session identity.')
+    return value
+
+
+class LayoutChanged(ValueError):
+    pass
 
 
 class ChildRefused(ValueError):
@@ -91,10 +108,20 @@ def _descendant(pid, parent):
     return False
 
 
-def _request(base, token, payload=None):
+def session_headers(expected):
+    return ({'X-Dream-Workspace': quote(expected['workspace'], safe=''),
+             'X-Dream-Session': quote(expected['session_id'], safe='')} if expected else {})
+
+
+def confirm_session_identity(result, expected):
+    if expected and (not isinstance(result, dict) or result.get('identity') != expected):
+        raise ChildRefused('The child session changed. Refresh or restart this terminal before sending more work.')
+
+
+def _request(base, token, payload=None, *, expected=None):
     data = None if payload is None else json.dumps(payload).encode()
     req = Request(base + '/api/link-message', data=data, headers={
-        'X-Dream-Token': token, 'Content-Type': 'application/json'})
+        'X-Dream-Token': token, 'Content-Type': 'application/json', **session_headers(expected)})
     try:
         with build_opener(ProxyHandler({}), _NoRedirect()).open(req, timeout=3) as response:
             raw = response.read(10_000_001)
@@ -105,6 +132,7 @@ def _request(base, token, payload=None):
     if len(raw) > 10_000_000:
         raise ValueError('Child receipt response exceeded limit.')
     result = json.loads(raw)
+    confirm_session_identity(result, expected)
     if not isinstance(result, dict) or result.get('ok') is not True:
         raise ValueError('Child did not acknowledge the request.')
     return result['result']
@@ -113,10 +141,10 @@ def _request(base, token, payload=None):
 CONTROL_ACTIONS = ('permission_mode', 'permission_mode_status', 'fresh_start', 'read_twice', 'tile_status')
 
 
-def _control(base, token, payload):
+def _control(base, token, payload, *, expected=None):
     """One of a tile's own controls, on its Dream terminal's control route (the Chat tab's mode and Handoff)."""
     req = Request(base + '/api/control', data=json.dumps(payload).encode(), headers={
-        'X-Dream-Token': token, 'Content-Type': 'application/json'})
+        'X-Dream-Token': token, 'Content-Type': 'application/json', **session_headers(expected)})
     try:
         with build_opener(ProxyHandler({}), _NoRedirect()).open(req, timeout=10) as response:
             raw = response.read(100_001)
@@ -127,6 +155,7 @@ def _control(base, token, payload):
             said = None
         raise ValueError(str(said)[:500] if said else 'The terminal refused this control.') from None
     result = json.loads(raw) if len(raw) <= 100_000 else None
+    confirm_session_identity(result, expected)
     if not isinstance(result, dict) or result.get('ok') is not True:
         raise ValueError('The terminal did not confirm this control.')
     return result.get('result')
@@ -148,6 +177,13 @@ class Node:
     bridge_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     output: str = ''
     subscribers: set = field(default_factory=set)
+    # Presentation-only attachment history, scoped to the process generation.
+    # Never persisted or used as proof that a tool/action finished.
+    terminal_attached_generation: int | None = None
+    terminal_segments: list = field(default_factory=list, repr=False)
+    terminal_sequence: int = 0
+    terminal_output_truncated: bool = False
+    terminal_replies: dict = field(default_factory=dict, repr=False)
     agents: list = field(default_factory=list)
     tasks: list = field(default_factory=list)
     close_task: asyncio.Task | None = None
@@ -157,50 +193,154 @@ class Node:
     launch_generation: int = 0
     spawn_task: asyncio.Task | None = None
     tools_used_at: float | None = None   # when this pane's agent last reached Dream through its tools (account light)
+    workspace: str = ''
+    workspace_identity: tuple = ()
+    session_id: str = ''
+    operation_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+
+    def __setattr__(self, name, value):
+        if name == 'workspace' and getattr(self, 'workspace', '') and self.workspace != value:
+            raise ValueError('A terminal repository cannot change. Create another terminal for that repository.')
+        super().__setattr__(name, value)
 
     def view(self):
-        result = {k: getattr(self, k) for k in ('id', 'provider', 'model', 'title', 'layout', 'state', 'error', 'agents', 'profile', 'initial_effort')}
+        result = {k: getattr(self, k) for k in ('id', 'provider', 'model', 'title', 'layout', 'state', 'error', 'agents', 'profile', 'initial_effort', 'workspace', 'launch_generation')}
         result['capabilities'] = capabilities(self.provider, self.profile)
         result['initial_permissions'] = 'Auto' if self.profile == 'dream' else 'Native CLI settings'
         return result
 
+    def terminal_snapshot(self):
+        # The sequence-zero fallback covers output supplied by fixture/custom
+        # launchers before the normal PTY reader starts.
+        return [dict(segment) for segment in self.terminal_segments] or [
+            {'sequence': 0, 'data': self.output}]
+
+    def record_output(self, text):
+        if not self.terminal_segments and self.output:
+            self.terminal_segments = [{'sequence': 0, 'data': self.output}]
+        self.terminal_sequence += 1
+        if len(text) > TERMINAL_LIMIT:
+            text = text[-TERMINAL_LIMIT:]
+            self.terminal_output_truncated = True
+        self.terminal_segments.append({'sequence': self.terminal_sequence, 'data': text})
+        size = sum(len(segment['data']) for segment in self.terminal_segments)
+        while len(self.terminal_segments) > 1 and (size > TERMINAL_LIMIT or len(self.terminal_segments) > 4096):
+            removed = self.terminal_segments.pop(0)
+            size -= len(removed['data'])
+            self.terminal_replies.pop(removed['sequence'], None)
+            self.terminal_output_truncated = True
+        self.output = ''.join(segment['data'] for segment in self.terminal_segments)
+        return {'type': 'output', 'data': text, 'sequence': self.terminal_sequence,
+                'launch_generation': self.launch_generation}
+
+    def claim_terminal_reply(self, sequence, ordinal):
+        if type(sequence) is not int or type(ordinal) is not int or not 0 <= ordinal < 256:
+            raise ValueError('Invalid terminal reply identity.')
+        if not any(segment['sequence'] == sequence for segment in self.terminal_snapshot()):
+            raise ValueError('Terminal reply output is no longer retained. Reconnect its display.')
+        replies = self.terminal_replies.setdefault(sequence, set())
+        if ordinal in replies:
+            return False
+        # Reserve before dispatch. A failed/uncertain PTY write must not replay.
+        replies.add(ordinal)
+        return True
+
 
 class DeepSleep:
-    def __init__(self, workspace, base_url, *, launcher=None, child_request=None, control_request=None):
+    def __init__(self, workspace, base_url, *, launcher=None, child_request=None, control_request=None, session_request=None):
         original = workspace()
         self.workspace_path = Path(original).resolve() if original else None
         self.workspace, self.base_url = lambda: self.workspace_path, base_url
+        self.default_workspace = workspace
         self.nodes, self.links, self.receipts, self.groups = {}, {}, {}, {}
+        # DREAM-688: when a removed terminal last used Dream's tools, by provider (the account light, gui/server.py)
+        self.tools_used_by_removed: dict[str, float] = {}
         self.handoffs = {}
         self._channel_attempts = {}
         self._launcher = launcher
         self._request = child_request or _request
         self._control = control_request or _control
+        self._session_request = session_request or _child_session
+        self._legacy_bytes = None
+        self._legacy_version = 2
+        self._layout_bytes = None
+        self._detached = []
         self._closed = False
         self._routing = set()
-        self._board_entries = set()   # grok/agy with Dream's DeepSleep MCP entry saved in their config
+        self._board_entries = {}   # (provider, repository) -> directory identity; no credentials
+        self._registration_lock = asyncio.Lock()
         self._lock = asyncio.Lock()
         self._load()
+        from .factory_nodes import FactoryNodes
+        self.factory = FactoryNodes(self)
 
     def _path(self):
         ws = self.workspace()
         return Path(ws) / '.dream' / 'deepsleep.json' if ws else None
 
-    def _load(self):
-        path = self._path()
+    @staticmethod
+    def _read_layout(path):
+        if path is None:
+            return None
+        if path.parent.is_symlink() or path.is_symlink():
+            raise ValueError('DeepSleep storage must stay inside this workspace.')
         try:
-            if path is None or path.parent.is_symlink() or path.is_symlink() or path.stat().st_size > 65_536:
+            with path.open('rb') as stream:
+                contents = stream.read(65_537)
+        except FileNotFoundError:
+            return None
+        if len(contents) > 65_536:
+            raise ValueError('Factory layout exceeds its storage limit.')
+        return contents
+
+    def _load(self):
+        try:
+            self._restore_layout(self._read_layout(self._path()))
+        except (OSError, ValueError):
+            return
+
+    def _restore_layout(self, contents):
+        previous = self.nodes
+        self.nodes, self.links = {}, {}
+        self._layout_bytes = contents
+        self._legacy_bytes = None
+        try:
+            if contents is None:
                 return
-            data = json.loads(path.read_text())
+            data = json.loads(contents)
+            version = data.get('version', 2)
+            if version not in (1, 2, 3):
+                raise ValueError('Unsupported Factory storage version.')
+            if version < 3:
+                self._legacy_bytes = contents
+                self._legacy_version = version
             for raw in data.get('nodes', [])[:12]:
-                node = self._node_config(raw)
+                node = self._node_config(raw, loading=True)
                 self.nodes[node.id] = node
             for raw in data.get('links', [])[:64]:
-                self._link(raw['source'], raw['target'], raw.get('auto_forward', False), raw.get('id'))
+                try:
+                    self._link(raw['source'], raw['target'], raw.get('auto_forward', False), raw.get('id'), loading=True)
+                except ValueError:
+                    continue  # Never revive an unsafe cross-repository route.
         except (OSError, ValueError, TypeError, KeyError):
             self.nodes, self.links = {}, {}
+        finally:
+            # A reload replaces every saved field. Only the process handles and
+            # session-local state of the same terminal stay attached.
+            binding = ('provider', 'model', 'profile', 'initial_effort', 'workspace', 'workspace_identity')
+            for key, old in previous.items():
+                saved = self.nodes.get(key)
+                if saved and all(getattr(old, k) == getattr(saved, k) for k in binding):
+                    old.title, old.layout = saved.title, saved.layout
+                    self.nodes[key] = old
+                elif (old.process is not None and old.process.returncode is None
+                      or old.spawn_task or old.state in ('starting', 'stopping')
+                      or old.master is not None or old.private):
+                    # The shared board no longer owns this entry. This window
+                    # still owns its supervisor and must reap it on shutdown.
+                    self._detached.append(old)
 
-    def _node_config(self, raw):
+    def _node_config(self, raw, *, loading=False):
         provider = raw.get('provider')
         if provider == 'gemini':
             provider = 'antigravity'
@@ -221,30 +361,110 @@ class DeepSleep:
         title = raw.get('title') or PROVIDERS[provider]
         if not isinstance(title, str) or not title.strip() or len(title) > 100:
             raise ValueError('Terminal title must have 1–100 characters.')
-        return Node(ident(raw.get('id') or secrets.token_hex(8)), provider, model, title, layout(raw.get('layout', {})),
-                    profile=profile, initial_effort=effort)
+        workspace = raw.get('workspace', str(self.workspace_path or '') if loading else str(self.default_workspace() or ''))
+        if not isinstance(workspace, str) or not workspace.strip() or '\0' in workspace or not Path(workspace).is_absolute():
+            raise ValueError('Choose an absolute repository directory.')
+        # Preserve significant whitespace. Saved canonical paths must never be
+        # resolved onto a replacement symlink when restoring a board.
+        if not loading:
+            workspace = str(Path(workspace).resolve(strict=True))
+        identity = raw.get('workspace_identity', ()) if loading else ()
+        if not isinstance(identity, (list, tuple)) or identity and (len(identity) != 2 or any(type(v) is not int for v in identity)):
+            raise ValueError('Invalid saved repository identity.')
+        node = Node(ident(raw.get('id') or secrets.token_hex(8)), provider, model, title, layout(raw.get('layout', {})),
+                    profile=profile, initial_effort=effort, workspace=workspace, workspace_identity=tuple(identity))
+        try:
+            self.node_workspace(node)
+        except (OSError, ValueError) as exc:
+            if not loading:
+                raise ValueError('Repository is unavailable: ' + str(exc)) from None
+            node.state, node.error = 'failed', 'Repository is unavailable: ' + str(exc)
+        return node
 
-    def save(self):
+    def node_workspace(self, node):
+        """The immutable launch root, independent of parent or shell cwd changes."""
+        if not node.workspace:  # Internal legacy Node constructors, never HTTP input.
+            node.workspace = str(self.workspace_path or '')
+        path = Path(node.workspace)
+        if not node.workspace or not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
+            raise ValueError('The terminal repository is missing or has been replaced by a symlink.')
+        info = path.stat()
+        identity = (info.st_dev, info.st_ino)
+        if node.workspace_identity and node.workspace_identity != identity:
+            raise ValueError('The terminal repository was replaced. Create a new terminal for this directory.')
+        node.workspace_identity = identity
+        return path
+
+    def same_workspace(self, *nodes):
+        if len({str(self.node_workspace(node)) for node in nodes}) > 1:
+            raise ValueError(CROSS_REPOSITORY)
+
+    @contextmanager
+    def _reserve_layout(self):
         path = self._path()
         if path is None:
+            yield None
             return
         path.parent.mkdir(exist_ok=True, mode=0o700)
         if path.parent.is_symlink() or path.is_symlink() or path.parent.resolve().parent != Path(self.workspace()).resolve():
             raise ValueError('DeepSleep storage must stay inside this workspace.')
-        data = {'version': 2, 'nodes': [{k: n.view()[k] for k in ('id', 'provider', 'model', 'title', 'layout', 'profile', 'initial_effort')} for n in self.nodes.values()], 'links': list(self.links.values())}
+        fd = os.open(path.with_name('.deepsleep.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError('Another window is changing the Factory layout. Try again shortly.') from None
+            current = self._read_layout(path)
+            if current != self._layout_bytes:
+                self._restore_layout(current)
+                raise LayoutChanged('The Factory layout changed in another window. This window reloaded it. Review the layout before retrying.')
+            yield path
+        finally:
+            os.close(fd)
+
+    def save(self):
+        with self._reserve_layout() as path:
+            self._save_layout(path)
+
+    def _save_layout(self, path):
+        if path is None:
+            return
+        for node in self.nodes.values():
+            if not node.workspace:
+                self.node_workspace(node)
+        if self._legacy_bytes is not None:
+            # Exclusive private backup before the first additive schema migration.
+            backup = path.with_name(f'deepsleep.v{self._legacy_version}.backup.json')
+            try:
+                fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                if backup.is_symlink() or not backup.is_file() or backup.stat().st_mode & 0o077:
+                    raise ValueError('Factory migration backup is not private.') from None
+            else:
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(self._legacy_bytes)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            self._legacy_bytes = None
+        data = {'version': 3, 'nodes': [dict({k: n.view()[k] for k in ('id', 'provider', 'model', 'title', 'layout', 'profile', 'initial_effort', 'workspace')}, workspace_identity=n.workspace_identity) for n in self.nodes.values()], 'links': list(self.links.values())}
+        contents = json.dumps(data).encode('utf-8')
+        if len(contents) > 65_536:
+            raise ValueError('Factory layout exceeds its storage limit.')
         fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.deepsleep-')
         try:
-            with os.fdopen(fd, 'w') as stream:
-                json.dump(data, stream)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(contents)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
+            self._layout_bytes = contents
         finally:
             Path(temporary).unlink(missing_ok=True)
 
     def snapshot(self):
         workspace = str(self.workspace()) if self.workspace() else ''
-        return {'nodes': [dict(n.view(), workspace=workspace) for n in self.nodes.values()], 'workspace': workspace, 'links': list(self.links.values()),
+        return {**self.factory.snapshot(), 'nodes': [n.view() for n in self.nodes.values()], 'workspace': workspace,
+                'default_workspace': str(self.default_workspace() or ''), 'links': list(self.links.values()),
                 'receipts': [self.public_receipt(r) for r in self.receipts.values()][-80:],
                 'groups': list(self.groups.values()),
                 'handoffs': list(self.handoffs.values())[-40:],
@@ -391,7 +611,12 @@ class DeepSleep:
         if n.state != 'ready' or not n.address:
             raise ValueError('Target session is not ready. Check its terminal or sign in and restart.')
         try:
-            return await asyncio.to_thread(self._control, *n.address, {'action': action})
+            await self.verify_child(n)
+            binding = (n.launch_generation, n.address, n.process)
+            result = await asyncio.to_thread(self._control, *n.address, {'action': action}, **self.child_scope(n))
+            if binding != (n.launch_generation, n.address, n.process):
+                raise ValueError('The terminal changed before its control was confirmed.')
+            return result
         except (OSError, json.JSONDecodeError):
             raise ValueError('The terminal did not answer; check that it is still running.') from None
 
@@ -403,21 +628,26 @@ class DeepSleep:
 
     async def create(self, raw):
         async with self._lock:
-            if self._closed or len(self.nodes) >= 12:
-                raise ValueError('DeepSleep supports up to twelve terminal sessions.')
-            n = self._node_config(raw)
-            if n.id in self.nodes:
-                raise ValueError('Terminal already exists.')
-            if not raw.get('title'):
-                count = sum(other.provider == n.provider for other in self.nodes.values())
-                if count:
-                    n.title += ' ' + str(count + 1)
-            self.nodes[n.id] = n
-            if 'layout' not in raw:
-                index = len(self.nodes) - 1
-                n.layout.update(x=40 + (index % 2) * 640, y=40 + (index // 2) * 520)
-            self.save()
+            with self._reserve_layout() as path:
+                n = self._add_node(raw, path)
         await self.start(n)
+        return n
+
+    def _add_node(self, raw, path):
+        if self._closed or len(self.nodes) >= 12:
+            raise ValueError('DeepSleep supports up to twelve terminal sessions.')
+        n = self._node_config(raw)
+        if n.id in self.nodes or n.id in self.factory.nodes:
+            raise ValueError('Terminal already exists.')
+        if not raw.get('title'):
+            count = sum(other.provider == n.provider for other in self.nodes.values())
+            if count:
+                n.title += ' ' + str(count + 1)
+        self.nodes[n.id] = n
+        if 'layout' not in raw:
+            index = len(self.nodes) - 1
+            n.layout.update(x=40 + (index % 2) * 640, y=40 + (index // 2) * 520)
+        self._save_layout(path)
         return n
 
     async def start(self, n):
@@ -443,15 +673,16 @@ class DeepSleep:
             return
         n.tasks = []
         self._release(n)
-        n.error, n.address, n.output = '', None, ''
+        n.error, n.address, n.output, n.session_id = '', None, '', ''
+        n.terminal_segments, n.terminal_sequence, n.terminal_replies = [], 0, {}
+        n.terminal_output_truncated = False
+        n.terminal_attached_generation = None
         n.bridge_token = secrets.token_urlsafe(32)
         try:
+            workspace = self.node_workspace(n)
             if self._launcher:
                 await self._launcher(n)
                 return
-            workspace = self.workspace()
-            if workspace is None:
-                raise ValueError('Open a workspace first.')
             discovery = None
             if n.profile == 'native':
                 # The pane's key for the board and its links: a private file its MCP tools read, never argv/config.
@@ -501,6 +732,7 @@ class DeepSleep:
                 if n.model:
                     argv += ['--model', n.model]
             command = login_supervised_command(argv)
+            self.node_workspace(n)  # Preflight may have yielded while the directory changed.
             n.master, slave = pty.openpty()
             os.set_blocking(n.master, False)
             try:
@@ -532,11 +764,11 @@ class DeepSleep:
                         loop.remove_reader(n.master)
                         return
                     text = decoder.decode(chunk)
-                    n.output = (n.output + text)[-TERMINAL_LIMIT:]
+                    packet = n.record_output(text)
                     for queue in tuple(n.subscribers):
                         if queue.full():
                             queue.get_nowait()
-                        queue.put_nowait({'type': 'output', 'data': text})
+                        queue.put_nowait(packet)
                 except BlockingIOError:
                     pass
                 except OSError:
@@ -575,7 +807,8 @@ class DeepSleep:
 
     async def _watch(self, n, discovery):
         started = time.monotonic()
-        while n.process and n.process.returncode is None:
+        generation, process = n.launch_generation, n.process
+        while n.process is process and process and process.returncode is None and n.launch_generation == generation:
             if n.address is None:
                 try:
                     info = discovery.lstat()
@@ -584,16 +817,26 @@ class DeepSleep:
                     raw = json.loads(discovery.read_text())
                     pid = raw.get('pid')
                     if type(pid) is int and _descendant(pid, n.process.pid):
-                        n.address = session_address(discovery, pid)
-                        if n.address:
+                        address = session_address(discovery, pid)
+                        if address:
+                            session = await asyncio.to_thread(self._session_request, *address)
+                            if n.launch_generation != generation or n.process is not process:
+                                return
+                            self._check_child_session(n, session)
+                            n.session_id = session['session_id']
+                            n.address = address
                             n.state, n.error = 'ready', ''
-                except (OSError, ValueError, TypeError):
-                    pass
+                except (OSError, ValueError, TypeError) as exc:
+                    if isinstance(exc, ValueError):
+                        n.error = str(exc)
                 if time.monotonic() - started > 90 and not n.address:
                     n.error = 'Startup has not published a session. Check this terminal; sign in if requested.'
             if n.address:
                 try:
-                    records = await asyncio.to_thread(self._request, *n.address)
+                    await self.verify_child(n)
+                    records = await asyncio.to_thread(self._request, *n.address, **self.child_scope(n))
+                    if n.launch_generation != generation or n.process is not process:
+                        return
                     if isinstance(records, dict):
                         n.agents = records.get('agents', [])[:50]
                         records = records.get('receipts', [])
@@ -604,32 +847,75 @@ class DeepSleep:
                     pass
             await asyncio.sleep(0.75)
 
+    def _check_child_session(self, n, session):
+        workspace = str(self.node_workspace(n))
+        if (not isinstance(session, dict) or session.get('workspace') != workspace
+                or not isinstance(session.get('session_id'), str) or not session['session_id']
+                or n.session_id and n.session_id != session['session_id']):
+            raise ValueError('Child session does not match this terminal repository and conversation. Restart this terminal.')
+
+    async def verify_child(self, n):
+        self.node_workspace(n)
+        if not n.session_id:
+            return  # Native PTYs (and injected test launchers) have no managed session.
+        binding = (n.launch_generation, n.process, n.address)
+        session = await asyncio.to_thread(self._session_request, *n.address)
+        if binding != (n.launch_generation, n.process, n.address):
+            raise ValueError('The terminal changed while verifying its session.')
+        try:
+            self._check_child_session(n, session)
+        except ValueError as exc:
+            n.address, n.state, n.error = None, 'failed', str(exc)
+            raise
+
+    def child_scope(self, node):
+        return {'expected': {'workspace': str(self.node_workspace(node)), 'session_id': node.session_id}} if node.session_id else {}
+
     async def _save_board_entry(self, n, executable, env, workspace):
+        generation = n.launch_generation
+        async with self._registration_lock:
+            if n.launch_generation != generation or self._closed:
+                return
+            self.node_workspace(n)
+            await self._save_board_entry_locked(n, executable, env, workspace)
+
+    async def _save_board_entry_locked(self, n, executable, env, workspace):
         """grok and agy read MCP servers only from their saved list: add Dream's entry (no key in it) once."""
         command = board_register_argv(n.provider, executable)
-        if command is None or n.provider in self._board_entries:
+        binding = (n.provider, str(workspace))
+        if command is None or binding in self._board_entries:
             return
         result = await run_owned(command, cwd=workspace, env=env, timeout=20, max_output=4096)
         if result.timed_out or result.returncode:
             n.error = ('The board and link tools could not be added to this CLI; the terminal works without them. '
                        + result.output.decode('utf-8', 'replace')[:200])
         else:
-            self._board_entries.add(n.provider)
+            self._board_entries[binding] = n.workspace_identity
 
-    async def _drop_board_entry(self, provider):
-        """The last running pane of grok or agy closed: take Dream's entry out of that CLI's saved list."""
-        if provider not in self._board_entries or any(
-                other.provider == provider and other.profile == 'native' and other.process
+    async def _drop_board_entry(self, node):
+        async with self._registration_lock:
+            await self._drop_board_entry_locked(node)
+
+    async def _drop_board_entry_locked(self, node):
+        """Forget local registration claims after the last pane; never delete unproven CLI state."""
+        provider, workspace = node.provider, node.workspace
+        if not any(item[0] == provider for item in self._board_entries) or any(
+                other.provider == provider and other.workspace == workspace and other.profile == 'native' and other.process
                 and other.process.returncode is None for other in self.nodes.values()):
             return
-        self._board_entries.discard(provider)
-        executable = find_cli(CLI_NAMES[provider])
-        command = executable and board_deregister_argv(provider, executable)
-        if command:
-            try:
-                await run_owned(command, cwd=Path(self.workspace() or '/'), env=dict(os.environ), timeout=10, max_output=1024)
-            except Exception:
-                pass   # a stale entry is harmless: without a pane's key its tools refuse
+        # A provider may store its MCP registration globally. Never remove it
+        # while another repository still has a live pane using that provider.
+        if any(other is not node and other.provider == provider and other.profile == 'native'
+               and (other.state == 'starting' or other.process and other.process.returncode is None)
+               for other in self.nodes.values()):
+            return
+        bindings = [item for item in self._board_entries if item[0] == provider]
+        for item in bindings:
+            self._board_entries.pop(item)
+        # CLI registration APIs provide no compare-and-remove operation. A
+        # fixed-name entry may have been replaced by the owner or another board.
+        # Retain it rather than deleting unproven state; private pane keys are
+        # still destroyed by _release, so a retained entry grants no authority.
 
     async def _wait(self, n):
         process = n.process
@@ -642,14 +928,18 @@ class DeepSleep:
         self._release(n)
         await self._interrupt_receipts(n)
         if n.profile == 'native':
-            await self._drop_board_entry(n.provider)
+            await self._drop_board_entry(n)
 
     async def _interrupt_receipts(self, n):
         """Close and process-exit races must settle both research and synthesis."""
+        if any(n is old for old in self._detached):
+            return
         groups = set()
         for receipt in self.receipts.values():
             if receipt['target'] == n.id and receipt['state'] in ('queued', 'running', 'sending', 'uncertain'):
                 receipt.update(state='interrupted', error='Target terminal exited before a completion receipt.')
+                self.factory.settle(receipt)
+                self.factory.receipt(receipt)
                 if receipt['_group']:
                     groups.add(receipt['_group'])
                 group = self.groups.get(receipt['root_id'])
@@ -739,14 +1029,20 @@ class DeepSleep:
         self._release(n)
         n.state = 'exited'
         if n.profile == 'native':
-            await self._drop_board_entry(n.provider)
+            await self._drop_board_entry(n)
 
     async def stop(self):
         self._closed = True
-        await asyncio.gather(*(self.close(n) for n in self.nodes.values()))
+        # Invalidate workflow dispatch/timers before terminal exits emit receipts.
+        await self.factory.shutdown()
+        await asyncio.gather(*(self.close(n) for n in [*self.nodes.values(), *self._detached]))
 
-    def _link(self, source, target, auto_forward, key=None):
+    def _link(self, source, target, auto_forward, key=None, *, loading=False):
         source, target = self.node(source).id, self.node(target).id
+        self.same_workspace(self.node(source), self.node(target))
+        factory = getattr(self, 'factory', None)  # Terminal state loads before its sidecar.
+        if not loading and factory and factory.blocks_legacy_link(source, target):
+            raise ValueError('This connection is managed by a workflow. Restore its direct connection explicitly first.')
         manual = any(self.node(k).profile != 'dream' for k in (source, target))
         if manual and auto_forward is not False:
             raise ValueError('Automatic links require Dream workflow terminals. Native CLI links prepare explicit handoffs.')
@@ -767,6 +1063,7 @@ class DeepSleep:
     def prepare_handoff(self, source, target, prompt, identifier):
         """Stage external text; never send PTY input or claim agent completion."""
         source, target = self.node(source).id, self.node(target).id
+        self.same_workspace(self.node(source), self.node(target))
         if source == target or not self.linked(source, target):
             raise ValueError('Connect a directed link before preparing a handoff.')
         if (not isinstance(prompt, str) or not prompt.strip() or '\0' in prompt
@@ -794,13 +1091,19 @@ class DeepSleep:
         return any(l['source'] == source and l['target'] == target for l in self.links.values())
 
     async def send(self, target, prompt, *, source=None, message_id=None, root_id=None, visited=None, hops=0, group=None):
+        if self._closed:
+            raise ValueError('This workspace is closing; no further task was dispatched.')
         n = self.node(target)
+        self.node_workspace(n)
         if n.profile != 'dream' and source is None:
             raise ValueError('Use the native terminal input. Structured task delivery requires a Dream workflow terminal.')
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 32768 or '\0' in prompt or len(prompt.encode()) > MESSAGE_LIMIT:
             raise ValueError('Message must contain text, at most 64 KiB.')
         if source is not None:
-            self.node(source)
+            self.same_workspace(self.node(source), n)
+            if (self.factory.storage_error or self.factory.blocks_legacy_link(source, target)
+                    or self.factory.reserves_terminal(source)):
+                raise ValueError('Workflow routing owns this connection or requires review. Use the workflow controls before sending directly.')
             if not self.linked(source, target):
                 raise ValueError('Connect a directed link before sending between sessions.')
         visited = list(visited or [])
@@ -841,16 +1144,24 @@ class DeepSleep:
                       _group=group, _created_at=time.monotonic())
         self.receipts[key] = record  # intent exists before any child delivery
         try:
-            result = await asyncio.to_thread(self._request, *n.address, envelope)
+            await self.verify_child(n)
+            binding = (n.launch_generation, n.address, n.process)
+            result = await asyncio.to_thread(self._request, *n.address, envelope, **self.child_scope(n))
+            if binding != (n.launch_generation, n.address, n.process):
+                if record['state'] not in ('completed', 'failed', 'interrupted'):
+                    record.update(state='interrupted', error='The terminal changed before this delivery was confirmed. No retry was started.')
+                return self.public_receipt(record)
             if not isinstance(result, dict) or result.get('id') != key:
                 raise ValueError('Child returned an unrelated receipt.')
             await self._settle(n, result)
         except ChildRefused as exc:
-            record.update(state='failed', error=str(exc))
-            if group:
-                await self._join(group)
+            if record['state'] == 'sending':
+                record.update(state='failed', error=str(exc))
+                if group:
+                    await self._join(group)
         except (OSError, ValueError, KeyError, TypeError):
-            record.update(state='uncertain', error='Acknowledgement unavailable. Check receipts; this message will not be resent automatically.')
+            if record['state'] == 'sending':
+                record.update(state='uncertain', error='Acknowledgement unavailable. Check receipts; this message will not be resent automatically.')
         return self.public_receipt(record)
 
     @staticmethod
@@ -858,7 +1169,7 @@ class DeepSleep:
         return {k: v for k, v in record.items() if not k.startswith('_') and k != 'prompt'}
 
     async def _settle(self, n, result):
-        if not isinstance(result, dict):
+        if any(n is old for old in self._detached) or not isinstance(result, dict):
             return
         record = self.receipts.get(result.get('id'))
         if record is None:
@@ -882,24 +1193,35 @@ class DeepSleep:
         state = result.get('state')
         if state not in ('queued', 'running', 'completed', 'failed', 'interrupted'):
             return
+        if record['state'] == 'running' and state == 'queued':
+            return
         answer = result.get('result', '')
         if not isinstance(answer, str) or len(answer.encode()) > MESSAGE_LIMIT:
             state, answer = 'failed', ''
         record.update(state=state, result=answer, error=str(result.get('error', ''))[:1000])
         if result.get('result_truncated') is True:
             record['result_truncated'] = True
+        # The scheduler sees the complete receipt contract, including truncation.
+        workflow_owned = self.factory.owns_receipt(record['id'])
+        self.factory.settle(record)
+        self.factory.receipt(record)
         if state not in ('completed', 'failed', 'interrupted'):
             return
         record['_completed_at'] = time.monotonic()
+        # DREAM-684: whose terminal completed it, as of now (the id may be reused by another provider later)
+        record['_provider'] = getattr(self.nodes.get(record.get('target')), 'provider', None)
         group_result = self.groups.get(record['root_id'])
         if group_result and group_result.get('synthesis_message') == record['id']:
             group_result['state'] = state
         # Each completion starts routing once; it is never based on terminal output.
         if record['_group']:
             await self._join(record['_group'])
-        elif state == 'completed':
+        elif state == 'completed' and not workflow_owned:
             for link in tuple(self.links.values()):
                 if link['source'] == n.id and link['auto_forward']:
+                    if self.factory.storage_error or self.factory.blocks_legacy_link(link):
+                        record['routing_error'] = 'Workflow routing requires review; direct forwarding is blocked.'
+                        continue
                     try:
                         await self.send(link['target'], answer, source=n.id, root_id=record['root_id'],
                             visited=record['visited'] + [n.id], hops=record['hops'] + 1)
@@ -911,6 +1233,7 @@ class DeepSleep:
             raise ValueError('Choose one to eight distinct research sessions.')
         if self.node(synthesis_target).profile != 'dream':
             raise ValueError('Group synthesis requires a Dream workflow terminal.')
+        self.same_workspace(self.node(synthesis_target), *(self.node(target) for target in targets))
         if synthesis_target in targets:
             raise ValueError('Use a separate synthesis terminal.')
         for target in targets:
@@ -954,42 +1277,62 @@ class DeepSleep:
             except ValueError as exc:
                 group.update(state='failed', error=str(exc))
 
+    async def restart(self, n, data):
+        """Replace only the process generation the owner explicitly reviewed.
+
+        A plain restart retains its old exited-only behavior. The per-node lock
+        prevents a concurrent restart/remove from retargeting this operation;
+        the Factory lock fences workflow admission during replacement.
+        """
+        replace = data.get('replace', False)
+        if type(replace) is not bool:
+            raise ValueError('Terminal replacement must be explicitly confirmed.')
+        expected = data.get('expected_generation')
+        if replace and (type(expected) is not int or expected < 0):
+            raise ValueError('A confirmed replacement requires the reviewed terminal generation.')
+        if n.operation_lock.locked():
+            raise ValueError('Another operation is already changing this terminal. Refresh its status.')
+        async with n.operation_lock:
+            async with self.factory.lock:
+                if self._closed or self.nodes.get(n.id) is not n:
+                    raise ValueError('The terminal or workspace changed. Refresh before restarting.')
+                if replace and n.launch_generation != expected:
+                    raise ValueError('The terminal generation changed. Review its current session before restarting.')
+                if replace and (n.state in ('starting', 'stopping') or n.spawn_task is not None):
+                    raise ValueError('Another operation is already changing this terminal. Refresh its status.')
+                if self.factory.storage_error:
+                    raise ValueError('Factory state needs review before replacing this terminal.')
+                if any(run['state'] in ('running', 'waiting', 'paused', 'uncertain')
+                       and n.id in run['terminal_identities'] for run in self.factory.workflow_runs.values()):
+                    raise ValueError('Stop or resolve the workflow owning this terminal before replacing it.')
+                if any(run['state'] in ('sending', 'queued', 'running', 'uncertain')
+                       and run.get('target') == n.id for run in self.factory.runs.values()):
+                    raise ValueError('Resolve the active workflow step before replacing this terminal.')
+                self.node_workspace(n)
+                if not replace:
+                    await self.start(n)
+                    return
+                process = n.process
+                await self.close(n)
+                if (self._closed or self.nodes.get(n.id) is not n or n.process is not process
+                        or n.launch_generation != expected + 1):
+                    raise ValueError('The terminal changed while stopping. No replacement was started.')
+                if n.state != 'exited' or process is not None and process.returncode is None:
+                    raise ValueError(n.error or 'The terminal has not stopped. No replacement was started.')
+                await self.start(n)
+
     async def action(self, data):
         action = data.get('action')
+        if isinstance(action, str) and action.startswith('factory_'):
+            await self.factory.action(data)
+            return self.snapshot()
         if action == 'create':
             await self.create(data)
         elif action == 'restart':
-            await self.start(self.node(data.get('node')))
-        elif action == 'layout':
-            n = self.node(data.get('node'))
-            n.layout = layout(data)
-            self.save()
-        elif action == 'rename':
-            n = self.node(data.get('node'))
-            title = data.get('title')
-            if (not isinstance(title, str) or not title.strip() or len(title.strip()) > 100
-                    or any(ord(char) < 32 or ord(char) == 127 for char in title)):
-                raise ValueError('Terminal name must have 1–100 characters on one line.')
-            previous = n.title
-            n.title = title.strip()
-            try:
-                self.save()
-            except (OSError, ValueError):
-                n.title = previous
-                raise
-        elif action == 'link':
-            self._link(data.get('source'), data.get('target'), data.get('auto_forward', False))
-            self.save()
-        elif action == 'unlink':
-            self.links.pop(ident(data.get('id')), None)
-            self.save()
-        elif action == 'close':
-            n = self.node(data.get('node'))
-            await self.close(n)
-            if n.state != 'stopping':
-                del self.nodes[n.id]
-                self.links = {k: l for k, l in self.links.items() if n.id not in (l['source'], l['target'])}
-                self.save()
+            await self.restart(self.node(data.get('node')), data)
+        elif action in ('layout', 'rename', 'link', 'unlink', 'close'):
+            with self._reserve_layout() as path:
+                await self._change_layout(action, data, path)
         elif action == 'send':
             return {'ok': True, 'result': await self.send(data.get('target'), data.get('prompt'), source=data.get('source'))}
         elif action == 'channel_send':
@@ -1006,11 +1349,62 @@ class DeepSleep:
         snap['receipts'] = [self.public_receipt(r) for r in self.receipts.values()][-80:]
         return snap
 
+    async def _change_layout(self, action, data, path):
+        if action == 'layout':
+            n = self.node(data.get('node'))
+            n.layout = layout(data)
+            self._save_layout(path)
+        elif action == 'rename':
+            n = self.node(data.get('node'))
+            title = data.get('title')
+            if (not isinstance(title, str) or not title.strip() or len(title.strip()) > 100
+                    or any(ord(char) < 32 or ord(char) == 127 for char in title)):
+                raise ValueError('Terminal name must have 1–100 characters on one line.')
+            previous = n.title
+            n.title = title.strip()
+            try:
+                self._save_layout(path)
+            except (OSError, ValueError):
+                n.title = previous
+                raise
+        elif action == 'link':
+            self._link(data.get('source'), data.get('target'), data.get('auto_forward', False))
+            self._save_layout(path)
+        elif action == 'unlink':
+            key = ident(data.get('id'))
+            if key in self.links and self.factory.blocks_legacy_link(self.links[key]):
+                raise ValueError('This connection is managed by a workflow. Restore its direct connection explicitly first.')
+            self.links.pop(key, None)
+            self._save_layout(path)
+        elif action == 'close':
+            n = self.node(data.get('node'))
+            if n.operation_lock.locked():
+                raise ValueError('Another operation is already changing this terminal. Refresh its status.')
+            async with n.operation_lock:
+                try:
+                    await self.close(n)
+                except asyncio.CancelledError:
+                    # close() shields its cleanup task. Keep its reservation
+                    # through cleanup even when the HTTP client disconnects.
+                    while n.close_task is not None and not n.close_task.done():
+                        try:
+                            await asyncio.shield(n.close_task)
+                        except asyncio.CancelledError:
+                            continue
+                    raise
+                if n.state != 'stopping':
+                    self.factory.terminal_removed(n.id)
+                    if n.tools_used_at is not None:
+                        self.tools_used_by_removed[n.provider] = max(
+                            n.tools_used_at, self.tools_used_by_removed.get(n.provider, n.tools_used_at))
+                    del self.nodes[n.id]
+                    self.links = {key: link for key, link in self.links.items()
+                                  if n.id not in (link['source'], link['target'])}
+                    self._save_layout(path)
+
     def _board_op(self, source, op, data):
         """The project's open board for a bridge caller, posting and reading as that terminal (RAM's pace applies)."""
-        workspace = self.workspace()
-        if workspace is None:
-            raise ValueError('Open a workspace first.')
+        workspace = self.node_workspace(source)
         ram, session = Board.for_workspace(workspace), 'deepsleep-' + source.id
         number = lambda name: None if data.get(name) is None else (
             data[name] if type(data[name]) is int and data[name] > 0 else (_ for _ in ()).throw(ValueError(name + ' must be a post number.')))
@@ -1031,6 +1425,7 @@ class DeepSleep:
                        and secrets.compare_digest(n.bridge_token, token) and n.state == 'ready'), None)
         if source is None:
             raise PermissionError('Session connection is not authorized.')
+        self.node_workspace(source)
         # An agent calling its tools here is running, so its account works: the light for providers with no
         # sign-in status command (Antigravity) reads this (gui/server.py, the owner, 2026-10-11).
         source.tools_used_at = time.monotonic()
@@ -1091,7 +1486,7 @@ class DeepSleep:
                 matches = matching()
                 if not matches and source.address:
                     generation = source.launch_generation
-                    records = await asyncio.to_thread(self._request, *source.address)
+                    records = await asyncio.to_thread(self._request, *source.address, **self.child_scope(source))
                     if (self.nodes.get(source.id) is not source or source.launch_generation != generation
                             or source.state != 'ready' or not secrets.compare_digest(source.bridge_token, token)):
                         raise PermissionError('Session connection is not authorized.')

@@ -1,7 +1,7 @@
 """A Dream terminal opened from DeepSleep starts in auto: nobody sits at a swarm's panes to answer each write.
 
 The owner, 2026-10-09, after one prompt kept a session waiting 98 minutes (runtime log: approval_wait_s 5905 of 5955):
-"do whatever needs to be to stop making me approve everything". Every Dream terminal was launched with --mode ask,
+[feedback]. Every Dream terminal was launched with --mode ask,
 in which each workspace write and each shell command asks.
 """
 from dream.gui import deepsleep

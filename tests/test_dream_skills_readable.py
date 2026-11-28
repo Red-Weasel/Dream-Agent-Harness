@@ -1,6 +1,6 @@
 """run_bash's sandbox shows Dream's own skills folder READ-ONLY as `$DREAM_SKILLS` (the owner's decision, 2026-10-01).
 
-Live 2026-10-01 15:28 (workspace "00 -- jarvis bots"): the understand skill told the model to copy its bundled glue.py
+Live 2026-10-01 15:28 (a real workspace): the understand skill told the model to copy its bundled glue.py
 into the workspace. skill_file returned the 98 KB file shortened ("[... 73921 chars elided]"), so write_file saved a
 broken file; run_bash could not see Dream's skills folder, so `cat` gave nothing and its redirect left a 0-byte file.
 The owner's rule stays: the shell writes only inside the workspace. It may now READ Dream's skills, so a skill copies

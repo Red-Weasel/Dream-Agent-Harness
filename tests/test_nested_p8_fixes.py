@@ -58,13 +58,13 @@ async def test_escape_and_a_cancel_a_pending_digit_and_escape_works_inside_the_c
         # Escape inside the composer closes an open drawer
         await page.locator('#nd-drawer-btn').click()
         await expect(drawer).to_be_visible()
-        await page.locator('#nd-compose').click()
+        await page.locator('#input').click()
         await s.page.keyboard.type('a1')
-        await expect(page.locator('#nd-compose')).to_have_value('a1')
+        await expect(page.locator('#input')).to_have_value('a1')
         await expect(drawer).to_be_visible()
         await s.page.keyboard.press('Escape')
         await expect(drawer).to_be_hidden()
-        await expect(page.locator('#nd-compose')).to_have_value('a1')
+        await expect(page.locator('#input')).to_have_value('a1')
         assert s.errors == []
 
 

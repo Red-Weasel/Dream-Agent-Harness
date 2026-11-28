@@ -91,7 +91,15 @@ class ProjectDocuments:
         with _directory(self.root) as directory:
             return self._read(directory,_id(identifier))
 
-    def save(self,payload,identifier=None):
+    def import_reference(self, source_id, title, content):
+        # Stable identity makes retry after a partial multi-file publication safe.
+        # An existing reference may have owner edits; never overwrite it on retry.
+        if not isinstance(source_id, str) or not re.fullmatch('[0-9a-f]{64}', source_id):
+            raise ProjectError('Invalid source identity.')
+        return self.save({'title':title, 'content':content, 'kind':'reference', 'include':False},
+                         _import_identifier='source-'+source_id)
+
+    def save(self,payload,identifier=None, *, _import_identifier=None):
         title,content=payload.get('title'),payload.get('content')
         kind,include=payload.get('kind','reference'),payload.get('include',False)
         if not isinstance(title,str) or not 1<=len(title.strip())<=160:
@@ -102,7 +110,15 @@ class ProjectDocuments:
             raise ProjectError('Choose reference or memory and an explicit context selection.')
         with self._locked() as directory:
             documents=self._list(directory)
-            if identifier is not None:
+            if _import_identifier is not None:
+                try:
+                    return self._read(directory, _import_identifier)
+                except FileNotFoundError:
+                    pass
+                if len(documents)>=100:
+                    raise ProjectError('Project has reached 100 documents.')
+                identifier = _id(_import_identifier)
+            elif identifier is not None:
                 previous=self._read(directory,identifier)
                 if payload.get('expected_sha256')!=previous['sha256']:
                     raise StaleRevision('Document changed since it was opened. Keep your draft and reload the saved version.')

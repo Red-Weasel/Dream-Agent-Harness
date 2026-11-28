@@ -233,6 +233,46 @@ def model_facts(recommendation, capabilities, selection, *, path=None):
                             'source': 'Installed engine' if supported is not None else 'Not reported'}}
 
 
+# DREAM-698: the engine's field names that differ from this screen's.
+LAUNCH_NAMES = {'spec': 'speculative'}
+DREAM_REASONS = {
+    'context_overflow': "Dream's own: when the context fills, old history is compacted so the conversation keeps going.",
+    'subagent_overflow': "Dream's own: a helper that fills its context hands back what it has instead of failing.",
+}
+NO_TESTED_LAUNCH = 'No tested settings for this model on this machine yet; these are Dream\'s defaults.'
+
+
+def tested_launch(capabilities, options):
+    """The engine's tested launch for this model as {field: (value, reason)}, or None when it has none (the key is
+    null, or this engine is older than the key). Only fields this screen has; a value the screen's own rules
+    refuse is left out, so Dream's default stays for it."""
+    from .settings import validate_options
+    block = capabilities.get('recommended_launch') if isinstance(capabilities, dict) else None
+    if not isinstance(block, dict):
+        return None
+    found = {}
+    for key, entry in block.items():
+        name = LAUNCH_NAMES.get(key, key)
+        if not isinstance(entry, dict) or 'value' not in entry:
+            continue
+        value = entry['value']
+        if name in ('gpus', 'ctx'):
+            if type(value) is not int or value < 1:
+                continue
+        elif name not in options:
+            continue
+        else:
+            try:
+                value = validate_options({name: value})[name]
+            except (ValueError, KeyError, TypeError):
+                continue
+        why = ' '.join(str(entry.get('why') or '').split())
+        source = ' '.join(str(entry.get('source') or '').split())
+        reason = (why[:1].upper() + why[1:] if why else 'The engine\'s tested setting') + (f' ({source})' if source else '')
+        found[name] = (value, 'Engine: ' + reason[:300])
+    return found
+
+
 def recommend(path,capabilities,*,hardware=None):
     controls=available_controls(capabilities)
     options={c.name:c.default for c in controls};sources={c.name:c.source for c in controls}
@@ -272,10 +312,30 @@ def recommend(path,capabilities,*,hardware=None):
     elif smallest and smallest<16384:ctx=16384
     if hardware.get('ram_total_gb',64)<16:ctx=min(ctx,8192)
     if limit:ctx=min(ctx,limit)
+    # DREAM-698: the engine's own tested launch for this model, where it has one, over Dream's cautious start.
+    launch=tested_launch(capabilities,options)
+    for name,(value,_) in (launch or {}).items():
+        if name=='ctx':ctx=min(value,limit) if limit else value
+        elif name=='gpus':gpus=min(value,len(devices)) if devices else value
+        else:options[name]=value
     if 'max_tokens' in options:
         bounded=min(options['max_tokens'],max(1,ctx//2))
         if bounded!=options['max_tokens']:sources['max_tokens']+='; bounded to half the selected context'
         options['max_tokens']=bounded
     sources.update(gpus='Detected discrete GPUs + engine limit' if devices else 'Engine auto; hardware detection unavailable',ctx='Dream conservative starting context'+('; capped by model training limit' if limit else ''))
-    notes.append('Context is a starting recommendation, not a calculated memory-fit maximum. Advanced can increase it; live preflight and the engine still validate allocation.')
+    for name,reason in DREAM_REASONS.items():
+        if name in options:sources[name]=reason
+    if launch:
+        sources.update({name:reason for name,(_,reason) in launch.items()})
+        if 'max_tokens' in launch and options.get('max_tokens')!=launch['max_tokens'][0]:
+            # the screen's own rule, said where it applies: a reply may use at most half the context
+            sources['max_tokens']+=(f"; Dream keeps it to half the context here: {options['max_tokens']:,} "
+                                    f"of the {launch['max_tokens'][0]:,} recommended")
+        if 'ctx' in launch:
+            if limit and launch['ctx'][0]>limit:sources['ctx']+='; capped by the model\'s training limit'
+            notes.append('Context is the engine\'s tested setting for this model on this machine; live preflight and the engine still validate allocation.')
+    else:
+        notes.insert(0,NO_TESTED_LAUNCH)
+    if not launch or 'ctx' not in launch:
+        notes.append('Context is a starting recommendation, not a calculated memory-fit maximum. Advanced can increase it; live preflight and the engine still validate allocation.')
     return {'gpus':gpus,'ctx':ctx,'options':options,'sources':sources,'context_limit':limit,'notes':notes,'metadata':meta,'modes':modes}

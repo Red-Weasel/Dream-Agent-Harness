@@ -79,7 +79,7 @@ def test_new_gate_runs_fixed_required_fixture_paths_via_existing_qualifier(quali
         junit = Path(next(value.split('=', 1)[1] for value in argv if value.startswith('--junitxml=')))
         junit.write_text('<testsuite tests="1" failures="0" errors="0" skipped="0"><testcase classname="synthetic" name="contract"/></testsuite>')
         return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(qualifier.subprocess, 'run', fixture_process)
+    monkeypatch.setattr(qualifier, '_run_fixture_process', fixture_process)
     output = report_path(tmp_path)
     assert qualifier.main(['--gate', gate, '--gate', gate, '--timeout', '23', '--output', str(output)]) == 0
     report = json.loads(output.read_text())
@@ -135,7 +135,7 @@ def test_skipped_new_gate_is_unverified_and_drops_private_fixture_output(qualifi
             '<testcase classname="synthetic" name="required_case"><skipped>' + marker + '</skipped>'
             '<system-out>' + marker + '</system-out></testcase></testsuite>')
         return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(qualifier.subprocess, 'run', fixture_process)
+    monkeypatch.setattr(qualifier, '_run_fixture_process', fixture_process)
     output = report_path(tmp_path)
     assert qualifier.main(['--gate', gate, '--output', str(output)]) == 1
     report = json.loads(output.read_text())

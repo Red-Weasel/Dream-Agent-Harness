@@ -38,7 +38,7 @@ formulas fixed here so every model gets the same numbers:
   otherwise, before any measurement (Pillow's RGB conversion would clip them to 0-255);
   the header line says the image was scaled.
 
-Numbers, not visual evidence. `see` shows the picture when image input is on.
+Numbers, not visual evidence. `view_image` shows the picture when image input is on.
 """
 
 from __future__ import annotations
@@ -112,7 +112,7 @@ def _flag(value: Any) -> bool | None:
     "pixels changed by >= 16 levels, the mean absolute difference and grayscale SSIM (1.0 = identical) "
     "against a second image. `ocr: true` reads visible text with tesseract when it is installed "
     "(seconds on a large image). "
-    "Exact numbers, not visual evidence; use `see` for layout when image input is on. No approval needed.",
+    "Exact numbers, not visual evidence; use `view_image` for layout when image input is on. No approval needed.",
     {
         "type": "object",
         "properties": {

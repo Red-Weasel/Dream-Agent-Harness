@@ -83,15 +83,53 @@ def presets() -> dict[str, Any]:
 
 
 def _normal(name: str, preset: Any) -> dict[str, frozenset[str]]:
-    if name == DEFAULT or not isinstance(preset, dict) or not all(
+    if name == DEFAULT:
+        raise PresetsError("Default is a reserved preset name; it cannot be replaced.")
+    if not isinstance(preset, dict) or not all(
             isinstance(preset.get(k, []), list) and all(isinstance(v, str) for v in preset.get(k, [])) for k in KEYS):
-        raise PresetsError(f"preset '{name}' needs lists of names for {', '.join(KEYS)}"
-                           + (" and cannot be called Default" if name == DEFAULT else ""))
+        raise PresetsError(f"preset '{name}' needs lists of names for {', '.join(KEYS)}")
     return {k: frozenset(v.casefold() for v in preset.get(k, [])) for k in KEYS}
 
 
 def active() -> str:
     return _read_user()[0].get("active", DEFAULT)
+
+
+def initial_skill_names(skills):
+    """Fresh installs select no skills; an explicitly saved legacy choice survives."""
+    from .skills import loader
+    try:
+        data, _ = _read_user()
+        if 'active' not in data:
+            return [], 'No skills selected', ''
+        name = data['active']
+        found = presets()
+        if name != DEFAULT and name not in found:
+            return [], 'No skills selected', f"Saved skill profile '{name}' does not exist or is malformed; choose a profile in Skills."
+        preset = None if name == DEFAULT else _normal(name, found[name])
+        return ([s.name for s in skills if loader.enabled(s) and keeps_skill(s, preset)],
+                'Saved profile: ' + name, '')
+    except (OSError, PresetsError) as exc:
+        return [], 'No skills selected', 'Saved skill profile could not be read: ' + str(exc)
+
+
+def save_skill_profile(name, names, expected_sha256):
+    """Save only named skills in the existing preset store; no activation or tool edits."""
+    from .skills.activation import validated_names
+    chosen = validated_names(names)
+    if not isinstance(expected_sha256, str):
+        raise ValueError('The profiles revision is required. Refresh the Skills page.')
+    def change(data):
+        mine = data.setdefault('presets', {})
+        known = {**_builtins(), **mine}
+        target = name.strip() if isinstance(name, str) else ''
+        if target not in known:
+            target = _new_name(target, known)
+        previous = known.get(target, {})
+        _normal(target, previous)
+        mine[target] = {**previous, 'skills': chosen}
+        return target
+    return {'preset': _write(change, expected_sha256)}
 
 
 def start_session() -> tuple[str, str | None]:
@@ -176,8 +214,15 @@ def overview(skills: list[Any]) -> dict[str, Any]:
     builtin, mine = _builtins(), ({} if listed["error"] else _read_user()[0].get("presets", {}))
     rows = [{"name": DEFAULT, "origin": "default", "items": None, "cost": cost(DEFAULT, _CATALOG, skills)}]
     for name, entry in found.items():
+        edited, warning = name in mine, None
+        if edited:
+            try:
+                _normal(name, mine[name])
+            except PresetsError:
+                edited, warning = False, 'Saved override is malformed and ignored; showing the built-in preset.'
         rows.append({"name": name, "items": {k: list(entry.get(k, [])) for k in KEYS},
-                     "origin": ("edited" if name in mine else "builtin") if name in builtin else "user",
+                     "origin": ("edited" if edited else "builtin") if name in builtin else "user",
+                     "warning": warning,
                      "cost": cost(name, _CATALOG, skills, found)})
     groups: dict[str, list[str]] = {}
     for tool in _CATALOG:
@@ -218,8 +263,10 @@ def set_active(name: str, expected_sha256: str | None = None) -> dict[str, Any]:
 
 def _new_name(value: Any, taken) -> str:
     name = value.strip() if isinstance(value, str) else ""
-    if not 0 < len(name) <= 60 or any(ord(c) < 32 for c in name):
+    if not 0 < len(name) <= 60:
         raise ValueError("A preset name is 1 to 60 characters.")
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        raise ValueError("A preset name must not contain control characters.")
     if name.casefold() in {DEFAULT.casefold(), *(t.casefold() for t in taken)}:
         raise ValueError(f"A preset called '{name}' already exists.")
     return name

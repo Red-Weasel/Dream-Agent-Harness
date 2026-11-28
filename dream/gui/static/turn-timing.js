@@ -30,6 +30,8 @@
     provider_rate_limit: ['Provider rate limit', 'Check the provider retry guidance and account availability before explicitly continuing.'],
     provider_connection: ['Provider connection', 'Inspect partial results and provider status before continuing; delivery of the previous request may be uncertain.'],
     interrupted: ['Interrupted request', 'Inspect saved effects, then explicitly continue. Do not replay uncertain actions.'],
+    review: ['End-of-turn check needs a look', 'No tool failed. The check raised points or could not verify the work; what it said is in the conversation and goes to the model with your next message.'],
+    incomplete: ['Reply stopped before it finished', 'The reason is shown in the conversation. Send a message to continue.'],
     unknown: ['Unclassified failure', 'Inspect the original error locally and identify the failing operation before retrying.']
   };
   function row(list, title, value) {

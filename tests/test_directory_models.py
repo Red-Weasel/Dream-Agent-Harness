@@ -72,7 +72,8 @@ def test_catalog_includes_directory_checkpoint(checkpoint, monkeypatch):
     monkeypatch.setattr(models.machx, 'served_model_id', lambda: None)
     monkeypatch.setattr(models.machx, 'available', lambda: True)
     monkeypatch.setattr(picker, 'detect_providers', lambda: [])
-    rows = startup.catalog()['choices']
+    # the catalogue also lists the account and API-key choices now; the checkpoint is its one local model
+    rows = [row for row in startup.catalog()['choices'] if row['kind'] == 'local']
     assert len(rows) == 1
     assert rows[0]['path'] == str(checkpoint)
     assert rows[0]['kind'] == 'local'

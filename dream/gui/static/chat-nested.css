@@ -13,21 +13,21 @@
 html.dream-design.companion :is(body>header,#dream-workbar){display:none!important}
 
 html.dream-design.companion{
-  --nd-bg:#0b0a0e;--nd-card:#151318;--nd-raised:#1c1a21;--nd-hover:#221f28;--nd-select:#2a1f33;
-  --nd-line:#26232c;--nd-line-strong:#48434f;
-  --nd-fg1:#fafafa;--nd-fg2:#b3aeba;--nd-fg3:#918b98;
-  --nd-accent:#ff8a4c;--nd-on-accent:#1a0e08;--nd-rose:#ff7aa8;
-  --nd-accent-wash:rgba(255,138,76,.10);--nd-accent-line:rgba(255,138,76,.45);
+  --nd-bg:#000000;--nd-card:#000000;--nd-raised:#050505;--nd-hover:#101010;--nd-select:#131313;
+  --nd-line:#303030;--nd-line-strong:#505050;
+  --nd-fg1:#f2f2f2;--nd-fg2:#b8b8b8;--nd-fg3:#a6a6a6;
+  --nd-accent:#f0609e;--nd-on-accent:#070707;--nd-rose:#f0609e;
+  --nd-accent-wash:rgba(240,96,158,.10);--nd-accent-line:rgba(240,96,158,.45);
   --nd-ok:#58c98a;--nd-fail:#ff5566;
   --nd-mono:ui-monospace,"SFMono-Regular",Menlo,monospace;
   --nd-shadow:0 0 0 1px rgba(0,0,0,.4),0 24px 48px rgba(0,0,0,.55);
   --bg0:var(--nd-bg);--bg:var(--nd-card);--bg2:var(--nd-raised);--panel:var(--nd-raised);--raised:var(--nd-hover);
   --line:var(--nd-line);--line-strong:var(--nd-line-strong);--fg:var(--nd-fg1);--dim:var(--nd-fg2);--faint:var(--nd-fg3);
-  --ember:var(--nd-accent);--ember-soft:#ffa06c;--ember-ink:var(--nd-on-accent);--plum:var(--nd-select);--plum-line:var(--nd-line-strong);
+  --ember:var(--nd-accent);--ember-soft:#ff82b7;--ember-ink:var(--nd-on-accent);--plum:var(--nd-select);--plum-line:var(--nd-line-strong);
   --violet:var(--nd-fg2);--violet-soft:var(--nd-fg1);--cyan:var(--nd-fg2);--ok:var(--nd-ok);--err:var(--nd-fail);
   --ch-surface:var(--nd-card);--ch-code:var(--nd-bg);--ch-bubble:var(--nd-hover);--ch-field:var(--nd-raised);
   --ch-line:var(--nd-line);--ch-line-strong:var(--nd-line-strong);--ch-text:var(--nd-fg1);--ch-quiet:var(--nd-fg2);--ch-faint:var(--nd-fg3);
-  --ch-action:var(--nd-accent);--ch-action-hover:#ffa06c;--ch-action-ink:var(--nd-on-accent);--ch-focus:var(--nd-fg2);
+  --ch-action:var(--nd-accent);--ch-action-hover:#ff82b7;--ch-action-ink:var(--nd-on-accent);--ch-focus:var(--nd-fg2);
   --dream-glass:var(--nd-card);
 }
 html.dream-design.companion body{background:var(--nd-bg);color:var(--nd-fg1)}
@@ -149,7 +149,7 @@ html.dream-design.companion:not([data-dream-view=nested]) :is(#cn-recording,#cn-
 .cn-recording::before{content:"";flex:none;width:6px;height:6px;border-radius:50%;background:currentColor}
 html.dream-design.companion:not([data-dream-view=nested]) :is(#cn-recording,#cn-recording-float).cn-unknown{border-color:var(--nd-line-strong);background:none;color:var(--nd-fg2)}
 #cn-float{display:none;position:absolute;right:16px;bottom:16px;z-index:8;gap:8px}
-html.dream-design.companion:is([data-dream-view=projects],[data-dream-view=skills],[data-dream-view=sleepwalk]) #cn-float{display:flex}
+html.dream-design.companion:is([data-dream-view=projects],[data-dream-view=skills],[data-dream-view=sleepwalk],[data-dream-view=studio]) #cn-float{display:flex}   /* DREAM-650: Artifacts has no composer either */
 html.dream-design.companion:not([data-dream-view=nested]) #cn-float :is(#cn-approval-float,#cn-recording-float){box-shadow:var(--nd-shadow)}
 .cn-chip[hidden],.cn-menu[hidden],.cn-stat[hidden]{display:none!important}
 .cn-chip .cn-dot,.cn-stat .cn-dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--nd-fg3)}
@@ -185,7 +185,9 @@ html.dream-design.companion:not([data-dream-view=nested]) #artbody{border-color:
    whichever way the preview was opened beside the chat.) */
 @media (min-width:1000px){
   html.dream-design.companion[data-dream-view=chat] body.has-artifact:is(.chat-art,:not(.chat-art)){--ch-col:none}
-  html.dream-design.companion[data-dream-view=chat] body.has-artifact:is(.chat-art,:not(.chat-art)) .split{overflow:visible}
+  /* DREAM-671: visible downwards (the preview runs beside the footer), clipped sideways: the preview's right
+     border sits 1px past the window, which made the whole page 1px wider than the window */
+  html.dream-design.companion[data-dream-view=chat] body.has-artifact:is(.chat-art,:not(.chat-art)) .split{overflow-x:clip;overflow-y:visible}
   html.dream-design.companion[data-dream-view=chat] body.has-artifact:is(.chat-art,:not(.chat-art)) #main{flex:0 0 clamp(360px,var(--dream-chat-share,46%),calc(100% - 388px));min-width:0;border-top-left-radius:15px}
   html.dream-design.companion[data-dream-view=chat] body.has-artifact:is(.chat-art,:not(.chat-art)) #artpanel{flex:1 1 0;min-width:0;margin:0 -1px calc(-1 * var(--cn-foot-h,0px)) 0;border:solid var(--nd-line);border-width:0 1px 0 1px;border-radius:0 15px 0 0}
   html.dream-design.companion[data-dream-view=chat] body.has-artifact:is(.chat-art,:not(.chat-art)).cn-column #artpanel{border-bottom-width:1px;border-bottom-right-radius:16px}
@@ -208,8 +210,8 @@ html.dream-design.companion .dream-library .library-heading{border-color:var(--n
 html.dream-design.companion .library-status{color:var(--nd-fg2)!important}
 html.dream-design.companion .library-status[data-error=true]{color:var(--nd-fail)!important}
 /* The main action of a page or a dialog: the corona, as Nested's Send. */
-html.dream-design.companion :is(.dream-library button.primary,.sw-dialog button.primary,#dream-prompt-optimizer button.po-primary,.dc-dialog .dc-primary,#dream-council .council-primary,#ua-empty button,#ua-changes button){background:var(--nd-accent);border-color:var(--nd-accent);color:var(--nd-on-accent);font-weight:600;border-radius:6px;box-shadow:none}
-html.dream-design.companion :is(.dream-library button.primary,.sw-dialog button.primary,#dream-prompt-optimizer button.po-primary,.dc-dialog .dc-primary,#dream-council .council-primary,#ua-empty button,#ua-changes button):hover:not(:disabled){background:#ffa06c;border-color:#ffa06c;color:var(--nd-on-accent)}
+html.dream-design.companion :is(.dream-library button.primary,.sw-dialog button.primary,#dream-prompt-optimizer button.po-primary,.dc-dialog .dc-primary,#dream-council .council-primary,#ua-empty button,#ua-changes button){background:var(--nd-raised);border-color:var(--nd-line-strong);color:var(--nd-fg1);font-weight:500;border-radius:6px;box-shadow:none}
+html.dream-design.companion :is(.dream-library button.primary,.sw-dialog button.primary,#dream-prompt-optimizer button.po-primary,.dc-dialog .dc-primary,#dream-council .council-primary,#ua-empty button,#ua-changes button):hover:not(:disabled){background:var(--nd-hover);border-color:var(--nd-accent);color:var(--nd-fg1)}
 /* What is selected: Nested's selected tab. */
 html.dream-design.companion :is(.dream-library .sw-tabs button[aria-selected=true],.dc-dialog .dc-tabs [aria-selected=true],#dream-understand .ua-bar button[aria-selected=true],.sw-dialog button.sw-day[aria-pressed=true]:not(:disabled)){background:var(--nd-select);border-color:var(--nd-line-strong);color:var(--nd-fg1);box-shadow:none}
 html.dream-design.companion .sw-tabs{padding:2px;border-color:var(--nd-line);border-radius:8px;background:var(--nd-card)}

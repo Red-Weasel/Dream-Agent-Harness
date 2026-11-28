@@ -14,16 +14,20 @@ transfers verbatim.
 from __future__ import annotations
 
 import asyncio
+import errno
+import fnmatch
 import json
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk import tool
 
 from . import mirror
+from .safe_write import FileChanged, replace_text, revision, write_turn
 from .context import ctx, err, in_thread, ok
 
 _NEAR_MISS_QUOTE = 600
@@ -44,11 +48,11 @@ def _near_miss_hint(text: str, old: str) -> str:
         # No whitespace near miss: name the first old_string line the file lacks and the file's closest line. The
         # model's recall of its own earlier write drifted by look-alike characters (`"Fac”` for `"Fac"]`, 2026-09-23).
         import difflib
-        file_lines = [l.strip() for l in text.split("\n")]
+        file_lines = [entry.strip() for entry in text.split("\n")]
         for i, line in enumerate(old.split("\n"), 1):
             want = line.strip()
             if want and want not in text:
-                close = difflib.get_close_matches(want, [l for l in file_lines if l], n=1, cutoff=0.8)   # 0.6 named unrelated lines
+                close = difflib.get_close_matches(want, [entry for entry in file_lines if entry], n=1, cutoff=0.8)   # 0.6 named unrelated lines
                 if close and len(close[0]) <= _NEAR_MISS_QUOTE:
                     at = file_lines.index(close[0]) + 1
                     return (f" Line by line, line {i} of old_string is not in the file; closest is line {at}: "
@@ -64,6 +68,8 @@ def _near_miss_hint(text: str, old: str) -> str:
 
 _GREP_MAX_FILES = 3000
 _GREP_MAX_HITS = 100
+_GREP_MAX_BYTES = 2 * 1024 * 1024
+_GREP_PATTERN_CHARS = 4096
 _GREP_CONTEXT = 2
 _GREP_LINE_CHARS = 300
 _GREP_SKIP_DIRS = {
@@ -107,8 +113,8 @@ def _count_overlapping(text: str, needle: str) -> int:
     "or several matches are refused with the count. For zero matches, reread the file "
     "and copy its current text exactly; for several, include surrounding lines until "
     "unique. Pass `edits` for several replacements in one atomic call "
-    "(all or none); use path+old_string+new_string OR path+edits, not both. Prefer this "
-    "over rewriting a whole file, and read the file first so old_string is exact.",
+    "(all or none); use path+old_string+new_string OR path+edits, not both. Read the file "
+    "first; prefer this to rewriting a file.",
     {
         "type": "object",
         "properties": {
@@ -117,6 +123,7 @@ def _count_overlapping(text: str, needle: str) -> int:
             "new_string": {"type": "string"},
             "edits": {
                 "type": "array",
+                "minItems": 1,
                 "items": {
                     "type": "object",
                     "properties": {"old_string": {"type": "string"},
@@ -126,6 +133,12 @@ def _count_overlapping(text: str, needle: str) -> int:
             },
         },
         "required": ["path"],
+        "oneOf": [
+            {"required": ["old_string", "new_string"], "not": {"required": ["edits"]}},
+            {"required": ["edits"], "not": {"anyOf": [
+                {"required": ["old_string"]}, {"required": ["new_string"]},
+            ]}},
+        ],
     },
 )
 async def str_replace_edit(args: dict[str, Any]) -> dict[str, Any]:
@@ -157,6 +170,7 @@ async def str_replace_edit(args: dict[str, Any]) -> dict[str, Any]:
     p = _resolve(raw)
     if not p.is_file():
         return err(f"No file at {p}")
+    read_at = revision(p)
     try:
         # newline="" keeps the file's own line endings: a CRLF file edited on one
         # line must not come back LF on every line.
@@ -192,9 +206,19 @@ async def str_replace_edit(args: dict[str, Any]) -> dict[str, Any]:
                 f"was changed."
             )
         new = new.replace(old, rep, 1)
+    if revision(p) != read_at:
+        # DREAM-567: something else wrote the file while this edit was being worked out.
+        return err(f"{p} changed while it was being edited. Nothing was changed; read it again and redo the edit.")
     try:
-        with p.open("w", encoding="utf-8", newline="") as fh:
-            fh.write(new)
+        # DREAM-567: never open the file for writing before the new text is known to be writable -- that
+        # empties it, and a text that then failed to encode left the file empty.
+        async with write_turn(p):                 # DREAM-590: a busy lock is waited for with the loop running
+            replace_text(p, new, expect=read_at)  # DREAM-581: checked again at the last moment before the write
+    except FileChanged:
+        return err(f"{p} changed while it was being edited. Nothing was changed; read it again and redo the edit.")
+    except UnicodeEncodeError as e:
+        return err(f"new_string contains a character that cannot be written as UTF-8 (position {e.start}: "
+                   f"{e.object[e.start:e.start + 1]!r}), usually a broken \\u escape. Nothing was changed.")
     except Exception as e:
         return err(f"{type(e).__name__}: {e}")
     mirror.file_written(p)   # the shown page reloads in the owner's pane (DREAM-104)
@@ -206,91 +230,323 @@ async def str_replace_edit(args: dict[str, Any]) -> dict[str, Any]:
 
 @tool(
     "grep",
-    "Search file contents for a regex (Python re, case-insensitive). Each match returns "
+    "Search file contents for a regex (Python regex syntax, case-insensitive). Each match returns "
     "file path, line number, and 2 lines of context either side. Searches up to 3000 "
-    "files under the workspace, skipping .git, .venv, node_modules, other dot-folders, "
-    "and binaries; no approval needed; "
-    "returns up to 100 matches — past the cap, narrow the pattern or scope with `path` "
-    "(a directory searches under it, a file searches just it).",
+    "file candidates under the workspace, skipping .git, .venv, node_modules, other "
+    "dot-folders, symlinks, special files, binaries and files over 2 MiB. Skips and "
+    "search caps are reported. No approval needed. Returns up to 100 matches; narrow "
+    "the pattern, use glob, or scope with path (directory or file).",
     {
         "type": "object",
         "properties": {
-            "pattern": {"type": "string"},
-            "path": {"type": "string", "description": "Directory or file to limit the "
-                                                       "search to; default: whole workspace."},
+            "pattern": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "path": {"type": "string", "maxLength": 4096,
+                     "description": "Directory or file; default: whole workspace. Symlinks are not followed."},
+            "glob": {"type": "string", "minLength": 1, "maxLength": 1024,
+                     "description": "Shell wildcard filter: without / matches each basename (e.g. *.md); "
+                                    "with / matches the path relative to the search root. "
+                                    "Uses fnmatch wildcards; * can span /; no brace expansion."},
+            "head_limit": {"type": "integer", "minimum": 1, "maximum": 100,
+                           "description": "Maximum matching lines; default 100."},
+            "-i": {"type": "boolean", "const": True,
+                   "description": "Optional true only; search is always case-insensitive."},
         },
         "required": ["pattern"],
+        "additionalProperties": False,
     },
 )
 async def grep(args: dict[str, Any]) -> dict[str, Any]:
+    unknown = set(args) - {"pattern", "path", "glob", "head_limit", "-i"}
+    if unknown:
+        return err(f"Unsupported grep arguments: {', '.join(sorted(unknown))}.")
     pattern = args.get("pattern")
-    if not pattern:
-        return err("grep needs a 'pattern' argument.")
+    if not isinstance(pattern, str) or not pattern or len(pattern) > _GREP_PATTERN_CHARS:
+        return err("grep needs a non-empty 'pattern' string of at most 4096 characters.")
+    raw = args.get("path", ".")
+    if not isinstance(raw, str) or len(raw) > 4096 or "\0" in raw:
+        return err("grep path must be a string of at most 4096 characters without NUL bytes.")
+    glob = args.get("glob")
+    if glob is not None and (not isinstance(glob, str) or not glob or len(glob) > 1024 or "\0" in glob):
+        return err("grep glob must be a non-empty string of at most 1024 characters without NUL bytes.")
+    limit = args.get("head_limit", _GREP_MAX_HITS)
+    if type(limit) is not int or not 1 <= limit <= _GREP_MAX_HITS:
+        return err("grep head_limit must be an integer from 1 to 100.")
+    if "-i" in args and args["-i"] is not True:
+        return err("grep is always case-insensitive; omit -i or set it to true.")
     try:
         rx = re.compile(pattern, re.IGNORECASE)
     except re.error as e:
         return err(f"Bad regex /{pattern}/: {e}")
-    root = _resolve(args.get("path") or ".")
-    if not root.exists():
+    timed = _timed_pattern(pattern)
+    if timed is not None:
+        rx = timed                    # DREAM-583: a time limit per line; no pattern needs refusing
+    runaway = None if timed is not None else _runaway_pattern(pattern)
+    if runaway:
+        return err(f"Pattern refused: {runaway} Such a pattern can take minutes on one line and freezes Dream "
+                   "meanwhile. Nothing was searched. Use a plain word or a pattern without a repeated group that "
+                   "itself repeats; search for the literal text first and narrow from there.")
+    # Do not resolve away a symlink before the descriptor-based no-follow checks.
+    root = Path(os.path.abspath(ctx().workspace / Path(raw or ".").expanduser()))
+    if not os.path.lexists(root):
         return err(f"No such path: {root}")
-    return ok(await in_thread(_grep, rx, root, ctx().workspace))
+    return ok(await in_thread(_grep, rx, root, ctx().workspace, glob, limit))
 
 
-def _iter_files(root: Path):
-    if root.is_file():
+# DREAM-578: a line this long is one minified file; past it the search sees only the head.
+_GREP_SEARCH_LINE_CHARS = 20_000
+# A quantifier applied to a group that itself ends in a quantifier: the shape whose time doubles per character
+# of a near-match. `(a+)+`, `(a*)*`, `(a+)*`, `(\\w*\\s?)*`, `(.*b)+`; a `?` on the group is not a repeat.
+_NESTED_QUANTIFIER = re.compile(r"\)\s*(?:[*+]|\{\s*\d+\s*,\s*\d*\s*\})\??")
+
+
+_GREP_LINE_SECONDS = 1.0      # DREAM-583: the most one line may take to match
+_GREP_SLOW_LINES = 5          # after this many such lines the search stops and says it is incomplete
+
+
+def _timed_pattern(pattern: str):
+    """`pattern` compiled by the `regex` library, which takes a time limit per search and lets other threads
+    run while it matches (DREAM-583); None when the library is absent or reads the pattern differently, and
+    the standard engine (with the runaway refusal) is used instead."""
+    try:
+        import regex
+        return regex.compile(pattern, regex.IGNORECASE)
+    except Exception:
+        return None
+
+
+def _has_quantifier(text: str) -> bool:
+    """Whether `text` (a pattern fragment) holds a repeat -- `*`, `+`, `?` or `{n,m}` -- outside a class and not
+    escaped. The `?` that opens `(?:`, `(?=`, `(?P<...>` and the flag groups is a group marker, not a repeat."""
+    text = re.sub(r"^\?(?:P<[^>]*>|P=[^)]*|<[=!]|[:=!]|[aiLmsux-]+:?)", "", text)
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "[":
+            j = i + 1
+            if j < n and text[j] == "^":
+                j += 1
+            if j < n and text[j] == "]":
+                j += 1
+            while j < n and text[j] != "]":
+                j += 2 if text[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c in "*+?" or (c == "{" and re.match(r"\{\s*\d+\s*(?:,\s*\d*\s*)?\}", text[i:])):
+            return True
+        i += 1
+    return False
+
+
+def _runaway_pattern(pattern: str) -> str | None:
+    """Why `pattern` is refused, or None: a repeated group (`(...)+`, `(...)*`, `(...){2,}`) that itself holds a
+    repeat -- `(a+)+`, `(\\w*\\s?)*`, `(.*b)+`, `(a|b+)+` -- the shape whose time doubles with each character of a
+    near-match. A pattern this does not catch is still bounded per line by _GREP_SEARCH_LINE_CHARS."""
+    starts: list[int] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "[":                               # a class: its contents are not groups
+            j = i + 1
+            if j < n and pattern[j] == "^":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 2 if pattern[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c == "(":
+            starts.append(i)
+        elif c == ")" and starts:
+            inner = pattern[starts.pop() + 1:i]
+            if _NESTED_QUANTIFIER.match(pattern, i) and _has_quantifier(inner):
+                return f"the group ending at position {i + 1} repeats, and so does something inside it."
+        i += 1
+    return None
+
+
+def _grep_open_nofollow(path: Path, *, directory: bool = False) -> int:
+    """Pin each parent directory, refusing links even if a parent is replaced.
+
+    The leaf is opened nonblocking before fstat: an lstat/is_file check alone
+    races with a replacement FIFO and can leave the worker waiting for a writer.
+    """
+    if not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_DIRECTORY")):
+        raise OSError(errno.ENOTSUP, "Safe no-follow search is unavailable on this platform")
+    path = Path(os.path.abspath(path))
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+    parent = os.open(path.anchor, dir_flags)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, dir_flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        flags = dir_flags if directory else os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        return os.open(path.name or ".", flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def _iter_files(root: Path, errors: list[OSError] | None = None):
+    # A non-directory root is still a candidate, so explicit FIFOs/links are
+    # refused and counted rather than silently reported as an empty directory.
+    if not stat.S_ISDIR(root.lstat().st_mode):
         yield root
         return
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in _GREP_SKIP_DIRS and not d.startswith(".")
-        )
-        for fn in sorted(filenames):
-            yield Path(dirpath) / fn
-
-
-def _grep(rx: re.Pattern[str], root: Path, workspace: Path) -> str:
-    hits: list[str] = []
-    seen_files = 0
-    hit_capped = file_capped = False
-    for f in _iter_files(root):
-        seen_files += 1
-        if seen_files > _GREP_MAX_FILES:
-            file_capped = True
-            break
-        try:
-            data = f.read_bytes()
-        except OSError:
-            continue
-        if b"\0" in data[:8000]:
-            continue  # binary
-        lines = data.decode("utf-8", "replace").splitlines()
-        try:
-            shown = f.relative_to(workspace)
-        except ValueError:
-            shown = f
-        for i, line in enumerate(lines):
-            if not rx.search(line):
-                continue
-            lo, hi = max(0, i - _GREP_CONTEXT), min(len(lines), i + _GREP_CONTEXT + 1)
-            block = "\n".join(
-                f"{'>' if j == i else ' '} {j + 1}: {lines[j][:_GREP_LINE_CHARS]}"
-                for j in range(lo, hi)
+    fd = _grep_open_nofollow(root, directory=True)
+    try:
+        # fwalk pins traversal to directories and never follows directory links.
+        # Reopening leaf paths below also refuses substituted ancestor links.
+        for dirpath, dirnames, filenames, dirfd in os.fwalk(
+                ".", dir_fd=fd, follow_symlinks=False,
+                onerror=errors.append if errors is not None else None):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in _GREP_SKIP_DIRS and not d.startswith(".")
             )
-            hits.append(f"{shown}:{i + 1}\n{block}")
-            if len(hits) >= _GREP_MAX_HITS:
-                hit_capped = True
+            for dirname in dirnames[:]:
+                try:
+                    if stat.S_ISLNK(os.stat(dirname, dir_fd=dirfd, follow_symlinks=False).st_mode):
+                        dirnames.remove(dirname)
+                        if errors is not None:
+                            errors.append(OSError(errno.ELOOP, "Symlink directory skipped"))
+                except OSError as exc:
+                    dirnames.remove(dirname)
+                    if errors is not None:
+                        errors.append(exc)
+            for fn in sorted(filenames):
+                yield root / dirpath / fn
+    finally:
+        os.close(fd)
+
+
+def _grep_read(path: Path) -> tuple[bytes | None, str | None]:
+    fd = None
+    try:
+        fd = _grep_open_nofollow(path)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None, "special files or symlinks"
+        if info.st_size > _GREP_MAX_BYTES:
+            return None, "files over 2 MiB"
+        # st_size is advisory: a regular file may grow after fstat (or report 0).
+        # Read at most limit+1 so neither case becomes an unbounded allocation.
+        chunks: list[bytes] = []
+        remaining = _GREP_MAX_BYTES + 1
+        while remaining:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
                 break
-        if hit_capped:
-            break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if remaining == 0:
+            return None, "files over 2 MiB"
+        data = b"".join(chunks)
+        if b"\0" in data[:8000]:
+            return None, "binary files"
+        return data, None
+    except OSError as exc:
+        reason = "special files or symlinks" if exc.errno in (errno.ELOOP, errno.ENOTDIR) else "unreadable files"
+        return None, reason
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _grep(rx: re.Pattern[str], root: Path, workspace: Path,
+          glob: str | None = None, head_limit: int = _GREP_MAX_HITS) -> str:
+    hits: list[str] = []
+    seen_files = long_lines = slow_lines = 0
+    hit_capped = file_capped = gave_up = False
+    # DREAM-583: the `regex` library's compiled pattern (its type lives in `_regex`) takes a time limit.
+    limited = type(rx).__module__.lstrip("_").split(".")[0] == "regex"
+    skipped: dict[str, int] = {}
+    walk_errors: list[OSError] = []
+    try:
+        bot = getattr(ctx(), "bot", None)
+    except RuntimeError:
+        bot = None
+    candidates = _iter_files(root, walk_errors)
+    try:
+        for f in candidates:
+            if bot is not None:
+                from ..bots.policy import classify_paths
+                classified = classify_paths(bot, [f])
+                if classified["denied"] or classified["other_bot"] or classified["outside"]:
+                    skipped["files excluded by bot policy"] = skipped.get("files excluded by bot policy", 0) + 1
+                    continue
+            seen_files += 1
+            if seen_files > _GREP_MAX_FILES:
+                file_capped = True
+                break
+            if glob:
+                relative = f.relative_to(root).as_posix() if f != root else f.name
+                if not fnmatch.fnmatchcase(relative if "/" in glob else f.name, glob):
+                    continue
+            data, reason = _grep_read(f)
+            if reason:
+                skipped[reason] = skipped.get(reason, 0) + 1
+                continue
+            assert data is not None
+            lines = data.decode("utf-8", "replace").splitlines()
+            try:
+                shown = f.relative_to(workspace)
+            except ValueError:
+                shown = f
+            for i, line in enumerate(lines):
+                if len(line) > _GREP_SEARCH_LINE_CHARS:
+                    long_lines += 1              # DREAM-578: one minified line is searched on its head
+                try:
+                    found = (rx.search(line[:_GREP_SEARCH_LINE_CHARS], timeout=_GREP_LINE_SECONDS) if limited
+                             else rx.search(line[:_GREP_SEARCH_LINE_CHARS]))
+                except TimeoutError:
+                    slow_lines += 1              # DREAM-583: this line would not finish; skipped and said
+                    if slow_lines >= _GREP_SLOW_LINES:
+                        gave_up = True
+                        break
+                    continue
+                if not found:
+                    continue
+                lo, hi = max(0, i - _GREP_CONTEXT), min(len(lines), i + _GREP_CONTEXT + 1)
+                block = "\n".join(
+                    f"{'>' if j == i else ' '} {j + 1}: {lines[j][:_GREP_LINE_CHARS]}"
+                    for j in range(lo, hi)
+                )
+                hits.append(f"{shown}:{i + 1}\n{block}")
+                if len(hits) >= head_limit:
+                    hit_capped = True
+                    break
+            if hit_capped or gave_up:
+                break
+    except OSError as exc:
+        walk_errors.append(exc)
+    finally:
+        candidates.close()
     notes: list[str] = []
     if hit_capped:
-        notes.append(f"[capped at {_GREP_MAX_HITS} matches — narrow the pattern or "
+        notes.append(f"[capped at {head_limit} matches — narrow the pattern or "
                      f"scope it with `path`]")
     if file_capped:
-        notes.append(f"[stopped after {_GREP_MAX_FILES} files — scope the search with "
-                     f"`path`]")
+        notes.append(f"[stopped after {_GREP_MAX_FILES} file candidates — scope the search with `path`]")
+    if slow_lines:
+        notes.append(f"[{slow_lines} line(s) took over {_GREP_LINE_SECONDS:g} s to match and were skipped"
+                     + ("; the search stopped there and is incomplete" if gave_up else "")
+                     + " — the pattern backtracks heavily; use a simpler one]")
+    if long_lines:
+        notes.append(f"[{long_lines} line(s) longer than {_GREP_SEARCH_LINE_CHARS:,} characters were searched on "
+                     f"their first {_GREP_SEARCH_LINE_CHARS:,} only]")
+    if walk_errors:
+        skipped["unreadable directories or unsafe paths"] = len(walk_errors)
+    if skipped:
+        notes.append("[skipped " + "; ".join(f"{count} {reason}" for reason, count in sorted(skipped.items())) + "]")
     if not hits:
-        return "\n".join([f"No matches for /{rx.pattern}/ under {root}", *notes])
+        coverage = " in searched text (search incomplete)" if notes else " in searched text"
+        return "\n".join([f"No matches for /{rx.pattern}/{coverage} under {root}", *notes])
     return "\n\n".join([*hits, *notes])
 
 
@@ -346,6 +602,8 @@ async def copy_files(args: dict[str, Any]) -> dict[str, Any]:
         if src.is_dir() and (dest == src or dest.is_relative_to(src)):
             return err(f"files[{i}]: cannot copy a folder into itself ({src}). "
                        f"Nothing was copied.")
+        if _bot_copy_refused(src, write=bool(f.get("move"))) or _bot_copy_refused(dest, write=True):
+            return err("That copy includes a protected bot file or an unsafe link. Nothing was copied.")
         plan.append((src, dest, bool(f.get("move"))))
     result = await in_thread(_copy, plan, ctx().workspace)
     if not result.get("is_error"):
@@ -360,6 +618,8 @@ def _copy(plan: list[tuple[Path, Path, bool]], workspace=None) -> dict[str, Any]
     done: list[str] = []
     for src, dest, move in plan:
         try:
+            if _bot_copy_refused(src, write=move) or _bot_copy_refused(dest, write=True):
+                return err("The copy now includes a protected bot file or unsafe link. Copy refused.")
             # Retain whole-batch preflight, then recheck effective paths after
             # earlier operations. This is a file-tool guard, not an OS sandbox
             # against unrelated same-user processes racing the filesystem.
@@ -379,6 +639,30 @@ def _copy(plan: list[tuple[Path, Path, bool]], workspace=None) -> dict[str, Any]
             return err(f"Failed at {src} → {dest}: {type(e).__name__}: {e}{before}")
         done.append(f"{'moved' if move else 'copied'} {src} → {dest}")
     return ok("\n".join(done))
+
+
+def _bot_copy_refused(src: Path, *, write: bool = False) -> bool:
+    try:
+        bot = getattr(ctx(), "bot", None)
+    except RuntimeError:
+        bot = None
+    if bot is None:
+        return False
+    from ..bots.policy import classify_paths
+    def refused(path):
+        classes = classify_paths(bot, [path])
+        return bool(classes["denied"] or classes["other_bot"] or classes["outside"] or write and classes["self"])
+    if refused(src) or src.is_symlink() and src.is_dir():
+        return True
+    if src.is_dir():
+        for directory, dirs, files in os.walk(src):
+            # copytree follows directory symlinks; os.walk does not. Refuse them
+            # rather than certify only the unexpanded side of a nested link.
+            if any((Path(directory) / name).is_symlink() for name in dirs):
+                return True
+            if any(refused(Path(directory) / name) for name in dirs + files):
+                return True
+    return False
 
 
 # --- delete_file ------------------------------------------------------------------------
@@ -462,7 +746,7 @@ _SVG_ATTR = re.compile(r"""\b(width|height|viewBox)\s*=\s*["']([^"']*)["']""", r
     "Reports dimensions (width×height), format, whether the format supports "
     "transparency, whether any pixel is actually transparent (decodes and scans the "
     "alpha channel), and whether it is animated (with frame count for GIF/APNG/WebP). "
-    "Supports PNG, GIF, JPEG, WebP, BMP, SVG. This is not visual evidence. Use `see` "
+    "Supports PNG, GIF, JPEG, WebP, BMP, SVG. This is not visual evidence. Use `view_image` "
     "to inspect pixels if listed, or load it once when tool_schema lists it as deferred. "
     "Otherwise visual inspection is unavailable.",
     {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},

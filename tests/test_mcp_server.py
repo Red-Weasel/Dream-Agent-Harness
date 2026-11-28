@@ -87,7 +87,7 @@ def test_build_server_exposes_the_expected_tools():
         "recall_sessions",
         "web_search",
     }
-    assert "browse" not in names and "see" not in names
+    assert "browse" not in names and "view_image" not in names
 
 
 def test_both_mcp_servers_report_the_package_version():

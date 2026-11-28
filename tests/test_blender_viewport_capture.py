@@ -38,6 +38,8 @@ sys.path.insert(0, RUNTIME)
 import addon
 server = addon.BlenderMCPServer()
 out, n = [], [0]
+# Keep decorative object extras out of scene-content pixel identity checks.
+next(a for a in bpy.context.screen.areas if a.type == "VIEW_3D").spaces.active.overlay.show_extras = False
 
 def shot():
     path = os.path.join(OUT, f"shot{len(out)}.png")
@@ -110,7 +112,8 @@ def display():
 def _run(display: str, tmp_path: Path) -> list[dict]:
     script = tmp_path / "scenario.py"
     script.write_text(f"RUNTIME = {str(RUNTIME)!r}\nOUT = {str(tmp_path)!r}\n" + textwrap.dedent(SCENARIO))
-    env = {**os.environ, "DISPLAY": display}
+    env = {**os.environ, "DISPLAY": display, "TMPDIR": str(tmp_path),
+           "TMP": str(tmp_path), "TEMP": str(tmp_path)}
     done = subprocess.run([str(BLENDER), "--factory-startup", "--python", str(script)], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=600)
     result = tmp_path / "result.json"

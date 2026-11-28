@@ -16,7 +16,6 @@ from ..memory.store import (
     MAX_RECALL_RESULTS,
     MemoryIndexError,
     ScopeError,
-    slugify,
 )
 from .context import ctx, err, in_thread, ok
 
@@ -144,11 +143,8 @@ async def remember(args: dict[str, Any]) -> dict[str, Any]:
         return err("remember: scope must be 'project' (default) or 'user'.")
     current = here()
     owner = projects.USER if scope == "user" else current
-    # scope='user' on this project's own memory promotes it -- deliberately, by name.
-    reassign = False
-    if scope == "user" and args.get("slug"):
-        row = c.store.get_memory(config.free_memory_name(slugify(str(args["slug"]))))
-        reassign = row is not None and (row.get("project") or "") == current
+    # Naming a slug with explicit user scope may promote the current project's row.
+    promote = scope == "user" and bool(args.get("slug"))
     # A playbook's steps are not facts; provenance tags fact memories.
     body = args["body"] if kind == "procedural" else longterm.tag_body(args["body"], prov)
     try:
@@ -166,9 +162,14 @@ async def remember(args: dict[str, Any]) -> dict[str, Any]:
             persist_markdown=True,
             embed=False,
             project=owner,
-            reassign=reassign,
+            allowed_existing_owners=(current, projects.USER) if promote else (owner,),
+            reassign=promote,
+            max_file_chars=config.MEMORY_FILE_MAX,
         )
     except ScopeError as e:
+        if e.owner == projects.USER and scope == "project":
+            return err("remember: this slug is user-wide. Leave out slug to save a project memory, "
+                       "or pass scope='user' to update the shared memory.")
         hint = ("Leave out slug to save a new memory here; memory_append(name, text, "
                 "if_version, project=...) changes it there.")
         return err("remember: " + not_here(f"memory {args.get('slug')!r}", e.owner, hint))
@@ -337,14 +338,19 @@ _FORGET_SCHEMA = {
 
 @tool("forget", "Delete a long-term memory by its slug.", _FORGET_SCHEMA)
 async def forget(args: dict[str, Any]) -> dict[str, Any]:
+    from .memory_file_tools import _locked_edit
+    return await in_thread(_locked_edit, _forget, args)
+
+
+def _forget(args: dict[str, Any]) -> dict[str, Any]:
     c = ctx()
-    row = await in_thread(c.store.get_memory, args["slug"])
+    row = c.store.get_memory(args["slug"])
     if row is not None and not owned(row.get("project") or "", here()):
         return err("forget: " + not_here(f"memory {args['slug']!r}", row.get("project") or "",
                                         "memory_delete(name, if_version, project=...) deletes it there."))
-    deleted = await in_thread(c.store.delete_memory, args["slug"])
+    deleted = c.store.delete_memory(args["slug"])
     if deleted:
-        await in_thread(longterm.delete_markdown, args["slug"])
+        longterm.delete_markdown(args["slug"])
         return ok(f"Forgot '{args['slug']}'.")
     return err(f"No memory with slug '{args['slug']}'.")
 
@@ -414,14 +420,16 @@ async def recall_sessions(args: dict[str, Any]) -> dict[str, Any]:
 
 @tool(
     "read_session",
-    "Open a past session at a point: the turns around `at` (a turn id from "
-    "recall_sessions), or its start. `window` turns each side, default 6. "
+    "Read a conversation like a document. With NO id, reads THE CURRENT conversation (the one you are in) "
+    "from its start -- use it to get up to speed, e.g. when you were just brought in; page with `window` or "
+    "the raw `offset`/`chars` cursor to read the rest. With an id (from recall_sessions), reads that past "
+    "session at a point: the turns around `at`, or its start. `window` turns each side, default 6. "
     "To page one exact turn, supply `at` and `offset` or `chars`; returns JSON "
     "with raw content and next_offset (null at end). Paging ignores window. "
     "Current-session recovery stops at the latest user request; its live tool log is excluded. "
     "Read additional pages only for missing detail relevant to the task.",
     {"type": "object", "properties": {
-        "id": {"type": "string", "description": "The session id."},
+        "id": {"type": "string", "description": "The session id; omit (or \"current\") to read the conversation you are in."},
         "at": {"type": "integer", "description": "A stored global turn id, not a session-local "
                "position; required and "
                "exact in page mode (1–9223372036854775807)."},
@@ -433,7 +441,7 @@ async def recall_sessions(args: dict[str, Any]) -> dict[str, Any]:
                   "description": "Maximum raw code points per page (default 12000). "
                   "Pages may be shorter to fit the serialized result limit. Requires at."},
         "project": PROJECT_ARG, "all_projects": ALL_PROJECTS_ARG},
-     "required": ["id"]},
+     "required": []},
 )
 async def read_session(args: dict[str, Any]) -> dict[str, Any]:
     import json
@@ -454,7 +462,14 @@ async def read_session(args: dict[str, Any]) -> dict[str, Any]:
         return err(f"read_session: {e}.")
     # Session IDs are opaque. Trimming can select a different stored session,
     # including when following the exact locator from recall_sessions.
-    sid = str(args.get("id") or "")
+    raw_id = args.get("id")
+    if raw_id is None or (isinstance(raw_id, str) and raw_id.strip().lower()
+                          in {"current", "this", "here", "now", "conversation", "the conversation"}):
+        # DREAM-464: "read the conversation" -- no id (or a current-sentinel) means the conversation the
+        # model is in, read like a document. A real id stays opaque and is never trimmed.
+        sid = c.session_id or ""
+    else:
+        sid = str(raw_id)
     sess = await in_thread(c.store.get_session, sid)
     owner = (sess.get("project") or "") if sess else ""
     if sess and scope is not None and owner not in scope and owner != current:

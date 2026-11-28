@@ -1,7 +1,6 @@
 """Dream Chat (DREAM-237), the owner's notes of 2026-10-03: the thinking box follows the text being written
-("it should auto scroll down so youre always at the bottom of the message seeing the text generate") unless the
-reader scrolled up inside it, and a file dropped anywhere on the window joins the draft ("drop anywhere
-attachments"). Real Chromium, synthetic events, no model."""
+([feedback]) unless the
+reader scrolled up inside it, and a file dropped anywhere on the window joins the draft ([feedback]). Real Chromium, synthetic events, no model."""
 from playwright.async_api import expect
 
 from dream.core.backends.base import Event

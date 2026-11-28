@@ -1,0 +1,18 @@
+{"query":"modify source","expect":["str_replace_edit"]}
+{"query":"find where a symbol appears across the repository","expect":["grep"]}
+{"query":"inspect a folder's entries","expect":["list_dir"]}
+{"query":"execute a command in the terminal","expect":["run_bash"]}
+{"query":"look something up on the internet","expect":["web_search"]}
+{"query":"open a website and extract its content","expect":["browse"]}
+{"query":"keep a fact for later conversations","expect":["remember"]}
+{"query":"retrieve a saved memory","expect":["recall"]}
+{"query":"write new contents into a text file","expect":["write_file"]}
+{"query":"keep track of phases and steps for the job","expect":["update_plan"]}
+{"query":"find the project overview and important modules","expect":["project_outline"]}
+{"query":"pause for a few seconds","expect":["sleep"]}
+{"query":"str_replace_edit","expect":["str_replace_edit"]}
+{"query":"read_file","expect":["read_file"]}
+{"query":"list_dir","expect":["list_dir"]}
+{"query":"run_bash","expect":["run_bash"]}
+{"query":"web_search","expect":["web_search"]}
+{"query":"update_plan","expect":["update_plan"]}

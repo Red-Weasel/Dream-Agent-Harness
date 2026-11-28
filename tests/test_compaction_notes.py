@@ -78,7 +78,7 @@ async def test_what_compaction_removes_is_one_read_notes_away(working):
     assert "PINEAPPLE-01" in hit
     # bounded: a 4,000-char body becomes a head, an ellipsis, and a tail
     note = next(n for n in working.notes(False) if n["id"] == note_id)["note"]
-    assert 800 < len(note) <= 1000 and "\n…\n" in note
+    assert b._NOTE_CHARS - 300 < len(note) <= b._NOTE_CHARS and "\n…\n" in note
 
     # the plain listing does not drown consolidation in elided bodies
     plain = _t(await read_notes.handler({}))
@@ -192,3 +192,23 @@ async def test_a_subagent_loop_compacts_without_saving_notes(working, monkeypatc
     # request that cannot fit is refused before it is sent, not sent over the window.
     assert failed and "no request was sent" in text and b._client.posted == []
     assert not [n for n in working.notes(False) if n["note"].startswith("[elided ")]
+
+
+async def test_elide_pass_keeps_a_running_size_instead_of_resumming():
+    # DREAM-497 (Astra #6): _elide_pass must not call the O(n) aggregate size() once per message visited (that was
+    # O(n^2) on long histories). With msg_size given it keeps a running total and calls size() only once.
+    from dream.core.backends import openai_compat as oc
+    msgs = [{"role": "system", "content": "s"}] + [
+        {"role": "tool", "tool_call_id": f"t{i}", "content": "x" * 2000} for i in range(60)]
+    size_calls = {"n": 0}
+    def size(ms):
+        size_calls["n"] += 1
+        return sum(len(str(m.get("content") or "")) for m in ms)
+    def msg_size(m):
+        return len(str(m.get("content") or ""))
+    target = size(msgs) // 4
+    size_calls["n"] = 0
+    oc._elide_pass(msgs, target, {0}, {}, None, size, msg_size)
+    calls = size_calls["n"]
+    assert calls <= 2, calls                 # one initial total, not one per message visited
+    assert size(msgs) <= target              # and it still elided enough to fit the target

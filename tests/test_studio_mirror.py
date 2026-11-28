@@ -177,7 +177,7 @@ async def test_a_change_the_shell_made_to_the_shown_file_is_caught_by_one_stat(p
 
     from dream.core import execution
 
-    async def shell_writes(command, context, *, timeout, max_output):
+    async def shell_writes(command, context, *, timeout, max_output, keep_tail=0):
         target = root / "page.html"
         target.write_text(PAGE2)
         stat = target.stat()
@@ -298,7 +298,8 @@ def test_a_connecting_pane_learns_the_mirror_is_off_after_the_retained_show(monk
             assert ws.receive_json()["kind"] == "hello"
             assert ws.receive_json() == {"kind": "studio", "data": show}
             srv.bus.publish(Event("system", "live"))
-            assert ws.receive_json() == {"kind": "system", "data": "live"}, "on by default: no extra message"
+            live = ws.receive_json()                     # (a live event carries its place in the stream now)
+            assert {k: v for k, v in live.items() if k != "event_sequence"} == {"kind": "system", "data": "live"}, "on by default: no extra message"
         srv.follow_model_view = False
         with client.websocket_connect(f"ws://127.0.0.1/ws?token={srv.token}") as ws:
             assert ws.receive_json()["kind"] == "hello"
@@ -474,7 +475,7 @@ def test_the_workspace_view_stays_put_for_mirrored_shows():
     ui = (UI / "index.html").read_text()
     assert 'new CustomEvent("dream:artifact", {detail: {mirror' in ui
     ws = (UI / "workspace.js").read_text()
-    listener = ws[ws.index("window.addEventListener('dream:artifact'"):ws.index("const councilTasks")]
+    listener = ws[ws.index("window.addEventListener('dream:artifact'"):ws.index("window.addEventListener('dream:project-reset'")]
     assert "e.detail?.mirror" in listener and "mirrorBroughtStudio" in listener
     assert "dialog[open]" in listener and "understand-open" in listener
     assert "mirrorBroughtStudio=false" in ws[ws.index("dream:project-reset"):]
@@ -570,7 +571,7 @@ async def test_the_pane_follows_show_html_reloads_on_edit_and_shows_a_screenshot
             await page.wait_for_function("(i => i.complete && i.naturalWidth > 0)(document.querySelector('#artbody img'))")
             assert await img.evaluate("i => i.naturalWidth") == 1280, "the hidden frame's 1280x800 capture"
             await img.evaluate("i => i.decode()")
-            assert await page.evaluate("getComputedStyle(document.getElementById('artbody')).backgroundColor") == "rgb(17, 17, 17)"
+            assert await page.evaluate("getComputedStyle(document.getElementById('artbody')).backgroundColor") == "rgb(1, 1, 1)"   # the viewer's canvas in the present palette
             await expect(page.locator("#artname")).to_have_text("cap.png")
             await page.screenshot(path=str(shots / "studio-mirror-image-2554x1338.png"))
 

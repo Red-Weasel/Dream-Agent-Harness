@@ -38,7 +38,8 @@ WIDE = [
     {"name": "Materials", "status": "pending", "summary": "", "steps": [{"name": "paint", "status": "pending"}, {"name": "chrome", "status": "pending"}]},
     {"name": "Render", "status": "pending", "summary": "", "steps": [{"name": "lights", "status": "pending"}, {"name": "camera", "status": "pending"}, {"name": "final", "status": "pending"}]},
 ]
-STRIP = "footer .composer > #plan-panel"
+# In the composer (the plain layout) or in the dock just above it (the chat workbench layout).
+STRIP = ":is(footer .composer, footer #cw-dock) > #plan-panel"
 NOWHERE_ELSE = "#main #plan-panel, #stream #plan-panel, #stream .plan-phase, #stream .plan-step"
 CONNECTED = re.compile(r"^(Ready|live)$")                       # the companion's word, the browser's
 
@@ -73,7 +74,10 @@ async def test_the_plan_is_a_strip_left_of_the_prompt_box_not_a_card_in_the_stre
     box, prompt = await strip.bounding_box(), await page.locator("#input").bounding_box()
     chat, composer = await page.locator("#main").bounding_box(), await page.locator("footer .composer").bounding_box()
     assert box["y"] >= chat["y"] + chat["height"] - 1, (box, chat)        # below the chat
-    assert composer["x"] <= box["x"] and box["y"] >= composer["y"], (box, composer)   # inside the prompt box's row
+    if layout == "browser":
+        assert composer["x"] <= box["x"] and box["y"] >= composer["y"], (box, composer)   # inside the prompt box's row
+    else:                                                                # the workbench: in the dock, above it
+        assert box["y"] + box["height"] <= composer["y"] + 1, (box, composer)
     if layout == "browser":
         assert box["x"] + box["width"] <= prompt["x"], (box, prompt)     # left of the prompt box
     else:                                                                # the 480 px pane: its own line just above
@@ -177,11 +181,13 @@ async def test_the_plan_nudge_travels_as_the_guards_note(live):
         [ev async for ev in live.ask_chat(ask)]
     notes = [t for t in live.store.session_turns(live.session_id, limit=1000)
              if t["role"] == "user" and t["content"].startswith("[Dream progress guard]")]
-    assert len(notes) == 9                                               # reads at 12, 18, ... 60 as before
+    # reads at 12, 18, ... 60 as before (nine), and the plan alone at call 40, where no read note is due
+    assert len(notes) == 10
     assert {t["tool_name"] for t in notes} == {"dream:progress_guard"}
     with_plan = [t["content"] for t in notes if "PLAN.md" in t["content"]]
-    assert len(with_plan) == 5                                           # calls 12, 24, 36, 48, 60
-    assert all(t.count("Update PLAN.md with update_plan") == 1 for t in with_plan)
+    assert len(with_plan) == 1                                           # call 40 (DREAM-631: it was every 12th)
+    assert all(t.count("update it with update_plan") == 1 for t in with_plan)
+    assert all("If nothing finished, ignore this and carry on." in t for t in with_plan)
     assert all("mark finished steps done" in t and "keep each phase's steps list" in t for t in with_plan)
     assert (live.workspace / "PLAN.md").read_text().startswith("# Plan: Model car")   # the guard never writes it
 
@@ -220,8 +226,9 @@ async def test_a_narrow_browser_window_keeps_the_prompt_box_usable_idle_and_busy
 
 
 async def test_the_age_is_whole_at_the_companions_side_by_side_breakpoint(studio):
-    """At exactly 1000 px the companion puts the strip left of the box; the gate's probe found a "2 h 22 min ago"
-    summary needing 340 px with 337 available, so the age's last pixels were cut."""
+    """The gate's probe found a "2 h 22 min ago" summary needing 340 px with 337 available at 1000 px, so the
+    age's last pixels were cut. The workbench layout gives the strip its own line above the box at every width;
+    the age must still be whole there."""
     srv, page, url, _, errors = studio
     await page.set_viewport_size({"width": 1000, "height": 800})
     await page.goto(url)
@@ -230,7 +237,7 @@ async def test_the_age_is_whole_at_the_companions_side_by_side_breakpoint(studio
     strip, summary = page.locator(STRIP), page.locator(STRIP + " > summary")
     await expect(summary).to_have_text("Plan · phase 3 of 6 · 5/14 steps · updated 2 h 22 min ago")
     box, prompt = await strip.bounding_box(), await page.locator("#input").bounding_box()
-    assert box["x"] + box["width"] <= prompt["x"], (box, prompt)         # left of the box from 1000 px
+    assert box["y"] + box["height"] <= prompt["y"], (box, prompt)        # its own line above the box
     assert prompt["width"] >= 150, prompt
     widths = await summary.evaluate("el => [el.scrollWidth, el.clientWidth]")
     assert widths[0] <= widths[1], widths                                 # nothing hidden behind an ellipsis

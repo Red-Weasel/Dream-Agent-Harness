@@ -11,10 +11,37 @@ transports. Run it from the development checkout with the development dependenci
 The fixed groups cover HTTP capabilities and effort, CLI/SDK completion and
 cancellation, computer-action outcomes, permissions and tool provenance. The
 watchdog bounds each fixture group. It does not add a model runtime budget.
+`board_ui` defaults to 360 seconds; other groups default to 180. `--timeout`
+overrides every selected group with the exact value supplied (1–1800 seconds).
+Report schema 2 records the effective `fixture_watchdog_seconds_by_gate` map;
+consumers of schema 1's single watchdog field must use that map instead.
+
+The CLI/SDK group uses current explicit-agent, shared-account, Home and Settings
+flows. The retired Council controls, tools and dialog are removed (DREAM-740), so there is
+no refusal left to check. The four test files that held the Council-panel UI suites stay
+outside this production inventory.
+
+`context` includes publication/storage-fault recovery, obsolete-reference
+retention, long-session owner-request recovery, rewind and CLM isolation.
+`settings_identity` checks workspace/session-bound saves and draft restoration.
+`tools` includes complete shipped-tool JSON metadata and guarded automation.
+`board` checks saved documents, tools, routes, imports, source recovery, portable
+bundles, free-positioned components and lock contention. `board_ui` checks the real software-browser editor,
+draft recovery, feedback scope, the actual Chat/editor split and temporary
+prototype interactions. `qualification` checks the runner's own report integrity,
+source-drift refusal, watchdog settings and child cleanup with synthetic fixtures.
+It mocks nested gate execution rather than recursively running this command. These are
+model-free fixtures; they do not establish live-model design quality.
 
 `delivery` checks failed completion attempts, verifier execution evidence and
 incomplete media. `continuity` checks bounded context, reported tool outcomes and
 memory directory durability failures.
+`bots_recovery` checks actual handler receipts, interrupted history, atomic
+continuations and lost acknowledgments, finalization/storage failures, group
+scope, explicit no-dispatch closure at capacity, successful handled-error turns,
+private Engine isolation and the real browser review dialog. `board_ui`
+also checks selected fix requests and updated-artifact before/after comparison.
+These tests use private state and synthetic engines, not owner Bots or providers.
 `package` checks synthetic archive rejection, curated selection and diagnostic
 assets; it does not build or install a wheel. Native UI and installation checks
 below remain separate.
@@ -37,6 +64,19 @@ Child configuration points to private HOME/XDG, Dream and Codex directories. Kno
 API credentials, ambient Dream options and Python import overrides are removed.
 Optional memory processing is disabled and accelerator devices are hidden from
 the child; the parent environment is unchanged.
+The report also records `fixture_process_cleanup` and its platform limits.
+Where non-reaping POSIX child observation is available, the runner creates an
+owned process group and keeps its leader unreaped through group signaling.
+Timeout, interruption and normal parent exit trigger bounded cleanup of that
+group. Environments without non-reaping observation use direct-child cleanup and
+report that narrower scope. A non-default POSIX child-reaping policy refuses
+launch because it can discard the child's true exit status; use a fresh CLI
+process with default signal handling.
+The termination grace and final direct-child reap allowances are additional to
+the fixture watchdog. Deliberately detached descendants and abrupt uncatchable
+termination of the runner are outside this cleanup boundary. Cleanup errors
+prevent verification; they do not erase the original failure or timeout.
+
 The runner does not intentionally call live models or use the owner's desktop.
 It is a test runner, not an OS sandbox for arbitrary pytest plugins or modified
 test code. Review checkout dependencies and test changes as normal.
@@ -82,7 +122,8 @@ installing the candidate wheel with `--no-deps`. Record the lockfile hash and ru
 `uv pip check` against that environment. Downloading Python dependencies does not
 qualify model inference, browser binaries or native desktop prerequisites.
 
-Controls → the Dream version details shows the process ID, package import time,
+In **Settings → Advanced**, open **Session status and diagnostics**, then
+**Dream version**. It shows the process ID, package import time,
 startup source ID and whether selected core files have changed on disk. The ID is
 a bounded content snapshot at package import, not a proof of every loaded module,
 plugin or provider version. Missing/unreadable selected files produce Unknown.

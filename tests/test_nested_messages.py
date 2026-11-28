@@ -299,78 +299,77 @@ async def test_a_receipt_that_beats_the_answer_is_not_counted_twice(studio):
         assert [b['text'] for b in bodies] == ['Quick.', 'Slow.'] and s.errors == []
 
 
-async def test_the_real_route_when_the_worker_takes_the_message_before_the_answer_leaves(monkeypatch):
-    """Gate P6 r1 #1 through the real route (/api/control -> App._runtime_control -> OpenAICompatBackend.worker_control):
-    the message goes into the worker's inbox, the worker's held first request then answers, and its next round takes
-    the message (message_received) and waits in its second request. The POST's answer ({pending: 1}, counted before
-    the worker took it) is held until the page shows that receipt: nothing waits, so the box says nothing, while the
-    worker is still working and once it is done."""
-    import contextlib
+async def test_the_real_route_when_the_worker_takes_the_message_before_the_answer_leaves(studio, monkeypatch):
     from types import SimpleNamespace
-    from playwright.async_api import async_playwright
-    from dream.gui.bus import EventBus
-    from dream.gui.server import StudioServer
+    from app_standin import app_standin
     from dream.tui.app import App
     from test_local_subagents import _sub_final, _sub_toolcall
     from test_nested_worker_control import _Engine, _researcher_backend, _until
-    monkeypatch.delenv('DREAM_DESKTOP_SESSION_FILE', raising=False)
+    from test_nested_worker_messages import FRAME
+
     client = _Engine([], {'inspect': [_sub_toolcall('web_search', {'query': 'q'}), _sub_final('done')]})
     first = client.gates[('inspect', 0)] = asyncio.Event()
     second = client.gates[('inspect', 1)] = asyncio.Event()
     shown = asyncio.Event()
-    holder = SimpleNamespace(engine=SimpleNamespace(backend=None))
+    events, requests, answers = [], [], []
+    backend = _researcher_backend(events, client)
+    holder = app_standin(mode='ask', engine=SimpleNamespace(backend=backend))
+    text = 'Use the smaller fix.'
 
-    async def control(payload):
-        result = await App._runtime_control(holder, payload)                          # the app's own route
-        if payload.get('action') == 'agent_message':
-            first.set()                                                               # its next round takes the message
-            await shown.wait()                                                        # the answer leaves after the receipt
-        return result
-    srv = StudioServer(EventBus(), on_prompt=lambda *_: None, on_control=control,
-                       session={'provider': 'MachX', 'model': 'fixture', 'session_id': 'messages-held', 'lanes': None})
-    url = await srv.start()
-    run = None
-    try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(args=['--disable-gpu'])
-            page = await browser.new_page(viewport={'width': 1600, 'height': 1000})
-            page.set_default_timeout(5000)
-            errors = []
-            page.on('pageerror', lambda e: errors.append(str(e)))
-            await page.goto(url.replace('/#', '/?companion=1#'))
-            await expect(page.locator('#stat')).to_have_text('Ready')
-            await page.locator('#dream-nav-nested').click()
-            events = []
-            b = _researcher_backend(events, client)
-            b._background_emit = lambda e: (events.append(e), srv.bus.publish(e))
-            holder.engine.backend = b
-            run = asyncio.ensure_future(b._run_subagent('researcher', 'inspect'))
+    async with studio() as s:
+        def publish(event):
+            events.append(event)
+            s.srv.bus.publish(event)
+
+        async def control(payload):
+            if payload == {'action': 'settings_get'}:
+                return {'sections': []}
+            if payload == {'action': 'context_management', 'op': 'status', 'session_id': 'nested-test'}:
+                return {'supported': False, 'available': False, 'session_id': 'nested-test'}
+            answer = await App._runtime_control(holder, payload)
+            if payload['action'] == 'agent_message':
+                requests.append(payload)
+                answers.append(answer)
+                first.set()
+                await shown.wait()
+            return answer
+
+        monkeypatch.setattr(s.srv, '_on_control', control)
+        backend._background_emit = publish
+        nested = await open_nested(s)
+        run = asyncio.ensure_future(backend._run_subagent('researcher', 'inspect'))
+        try:
             rid = await _until(lambda: client.run_ids.get('inspect'))
-            win = page.locator(f'#dream-nested-page .nd-win[data-run-id="{rid}"]')
+            win = nested.locator(f'.nd-win[data-run-id="{rid}"]')
             box = win.get_by_label('Message 1 researcher', exact=True)
-            await box.fill('Use the smaller fix.')
+            await box.fill(text)
             await box.press('Enter')
-            await page.wait_for_function('id => (window.DreamNested.lane(id)?.log || []).some(e => e.kind === "message")', arg=rid)
+            await s.page.wait_for_function(
+                '''([id, receipt]) => window.DreamNested.lane(id)?.log.some(
+                    e => e.kind === 'message' && e.text === receipt)''',
+                arg=[rid, f'Received your message: "{text}"'],
+            )
+            await _until(lambda: client.sent('inspect') == 2)
+            assert client.posted[1][1]['messages'][-1] == {'role': 'user', 'content': FRAME + text}
+            assert requests == [{'action': 'agent_message', 'run_id': rid, 'text': text}]
+            assert answers == [{'run_id': rid, 'agent': 'researcher', 'state': 'running', 'pending': 1}]
+            assert backend._workers[rid].inbox == []
             shown.set()
-            await expect(box).to_have_value('')                                       # the answer arrived
+            await expect(box).to_have_value('')
             await expect(win.locator('.nd-say-wait')).to_have_text('')
-            await expect(win.locator('.nd-state')).to_have_text('Working')            # in the request that carries it
-            assert b._workers[rid].inbox == []
+            await expect(win.locator('.nd-state')).to_have_text('Working')
             second.set()
             await asyncio.wait_for(run, 5)
             await expect(win.locator('.nd-state')).to_have_text('Done')
             await expect(win.locator('.nd-say-wait')).to_have_text('')
-            assert errors == []
-            await browser.close()
-    finally:
-        first.set()
-        second.set()
-        shown.set()
-        if run is not None and not run.done():
-            run.cancel()
+            assert s.prompts == [] and s.errors == []
+        finally:
+            first.set()
+            second.set()
+            shown.set()
+            if not run.done():
+                run.cancel()
             await asyncio.gather(run, return_exceptions=True)
-        with contextlib.suppress(Exception):
-            await srv.stop()
 
 
 async def test_a_worker_that_ends_has_nothing_waiting(studio):

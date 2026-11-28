@@ -426,7 +426,8 @@ async def test_recovery_report_survives_new_incomplete_turn_without_clearing_unc
     assert first.status == second.status == 'error'
     assert len(backend.prompts) == 2 and not reviews
     marker = 'Run reconciliation caller reports (JSON):\n'
-    reports = json.loads(backend.prompts[-1].split(marker, 1)[1])
+    # the reports block alone: the prompt carries more sections after it
+    reports, _ = json.JSONDecoder().raw_decode(backend.prompts[-1].split(marker, 1)[1])
     assert len(reports) == 1 and reports[0]['text'] == note
     rows = [json.loads(line) for line in (loop.workspace / 'ledger.jsonl').read_text().splitlines()]
     submitted = [row for row in rows if row['event'] == 'resume_requested']

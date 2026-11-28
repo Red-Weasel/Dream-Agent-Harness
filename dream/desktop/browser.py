@@ -8,8 +8,9 @@ from urllib.parse import urlsplit
 
 import gi
 gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
 gi.require_version('WebKit2', '4.1')
-from gi.repository import Gtk, WebKit2, GLib, Gio
+from gi.repository import Gdk, Gtk, WebKit2, GLib, Gio
 
 from .protocol import browser_address
 
@@ -66,6 +67,9 @@ def webview(*, local_only: bool = False, profile: Path | None = None) -> WebKit2
     if local_only:
         context.get_website_data_manager().set_network_proxy_settings(WebKit2.NetworkProxyMode.NO_PROXY, None)
     view = WebKit2.WebView.new_with_context(context)
+    if local_only:
+        # DREAM-451: Dream's own pages are dark; before one has loaded the view is the window's colour, not white.
+        view.set_background_color(Gdk.RGBA(red=0.02, green=0.02, blue=0.02, alpha=1.0))
     settings = view.get_settings()
     # DevTools for the Studio view only; a browsing view has no use for the surface.
     settings.set_enable_developer_extras(local_only)

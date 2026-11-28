@@ -8,7 +8,10 @@ from dream.workflows import WorkflowService
 
 
 class FixtureEngine:
-    def __init__(self, events, output=None):self.events=events;self.prompts=[];self.output=output
+    def __init__(self, events, output=None):
+        self.events=events;self.prompts=[];self.output=output
+        self.session_id='workflow-fixture';self.model='fixture';self.effort=None
+    def vision_status(self):return {'state':'unreported'}
     async def ask(self,prompt):
         self.prompts.append(prompt)
         if self.output:self.output()

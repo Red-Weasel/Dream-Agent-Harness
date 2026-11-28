@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from typing import Any
 
 from claude_agent_sdk import tool
@@ -154,4 +156,60 @@ async def task_list(args: dict[str, Any]) -> dict[str, Any]:
     return ok(f"{len(rows)} task(s):\n" + "\n".join(_fmt(t, current, cross) for t in rows))
 
 
-TASK_TOOLS = [task_add, task_update, task_list]
+@tool(
+    "mission_list",
+    "List saved Lucid missions in the current workspace. Missions preserve the owner's "
+    "goal and acceptance criteria across sessions. Read one with mission_read before working.",
+    {"type": "object", "properties": {}, "required": []},
+)
+async def mission_list(args: dict[str, Any]) -> dict[str, Any]:
+    from ..missions import MissionService
+
+    c = ctx()
+    if c.store is None or c.workspace is None:
+        return err("mission_list: choose a workspace with a task store first.")
+    try:
+        missions = await in_thread(MissionService(c.workspace, db_path=c.store.db_path).list)
+        rows = [{k: item[k] for k in ("id", "title", "updated_at", "counts") if k in item}
+                for item in missions]
+        return ok(json.dumps({"missions": rows}, ensure_ascii=False))
+    except (ValueError, OSError, sqlite3.Error):
+        return err("mission_list: saved missions could not be read. No work was started.")
+
+
+@tool(
+    "mission_read",
+    "Read a saved workspace mission's goal, acceptance criteria, decisions and current task "
+    "records. Owner labels describe planned responsibility, not running workers. Use task_update "
+    "with the actual task IDs to record progress. Ordinary done is reported, not verified. "
+    "Page through all tasks using next_offset; this read starts or resumes nothing.",
+    {"type": "object", "properties": {
+        "mission_id": {"type": "string"},
+        "offset": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10}},
+     "required": ["mission_id"]},
+)
+async def mission_read(args: dict[str, Any]) -> dict[str, Any]:
+    from ..missions import MissionService
+
+    c = ctx()
+    identifier = args.get("mission_id")
+    offset, limit = args.get("offset", 0), args.get("limit", 5)
+    if (not isinstance(identifier, str) or not identifier
+            or type(offset) is not int or offset < 0
+            or type(limit) is not int or not 1 <= limit <= 10):
+        return err("mission_read: provide a mission ID, nonnegative offset and limit from 1 to 10.")
+    if c.store is None or c.workspace is None:
+        return err("mission_read: choose a workspace with a task store first.")
+    try:
+        mission = await in_thread(MissionService(c.workspace, db_path=c.store.db_path).detail, identifier)
+        tasks = mission["tasks"]
+        mission["tasks"] = tasks[offset:offset + limit]
+        mission.update(tasks_total=len(tasks), offset=offset, has_more=offset + limit < len(tasks),
+                       next_offset=offset + limit if offset + limit < len(tasks) else None)
+        return ok(json.dumps(mission, ensure_ascii=False))
+    except (ValueError, KeyError, OSError, sqlite3.Error):
+        return err("mission_read: that saved mission is unavailable in this workspace. No work was started.")
+
+
+TASK_TOOLS = [task_add, task_update, task_list, mission_list, mission_read]

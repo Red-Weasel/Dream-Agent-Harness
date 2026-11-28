@@ -39,15 +39,6 @@ def inspect(tmp_path, monkeypatch, mode, html, *, omitted=(), additions=None, pr
 
 
 @pytest.mark.parametrize('mode', ['source', 'wheel'])
-@pytest.mark.parametrize('name', ['council.js', 'council.css'])
-@pytest.mark.parametrize('html', [CURRENT_PAGE, b'fixture'], ids=['current_page', 'no_refs'])
-def test_council_assets_are_required_even_without_page_reference(tmp_path, monkeypatch, mode, name, html):
-    row = inspect(tmp_path, monkeypatch, mode, html, omitted=['dream/gui/static/' + name])
-    assert row['status'] == 'fail'
-    assert row['code'] == ('assets_missing' if mode == 'source' else 'wheel_assets_missing')
-
-
-@pytest.mark.parametrize('mode', ['source', 'wheel'])
 @pytest.mark.parametrize('tag', [b'<script src="/assets/private-future.js?v=1&amp;x=2#frag"></script>',
                                  b'<link rel="stylesheet" href="/assets/private-future.css?x=1#frag">',
                                  b'<script src="/assets/private&#45;future.js"></script>'])

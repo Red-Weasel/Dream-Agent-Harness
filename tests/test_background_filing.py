@@ -128,6 +128,9 @@ async def test_required_verifier_stays_on_result_path_before_optional_queue(engi
         return 'NOTHING', False
 
     monkeypatch.setattr(OpenAICompatBackend, '_run_subagent', subagent)
+    # This fixture's engine has no page-inspection tools, and Dream now sends no verifier request without them
+    # (it reports the review as unverified instead). The order under test needs a verifier that can run.
+    monkeypatch.setattr(OpenAICompatBackend, '_verifier_unavailable', lambda self: '')
     backend._verify_at_turn_end = 'fixture.html'
     pending = asyncio.create_task(collect(engine.ask('hello fixture')))
     await asyncio.wait_for(started.wait(), 1)
@@ -278,14 +281,17 @@ async def test_disconnect_joins_filing_before_closing_client(engine, monkeypatch
 
 @pytest.mark.asyncio
 async def test_engine_stop_joins_optional_work_before_consolidation(engine, monkeypatch):
+    # DREAM-612: a session that is saved no longer cancels the filing in flight (it was lost): it waits for it to
+    # finish. The order pinned here is unchanged: the filer is done with before consolidation, then cleanup.
     engine, _ = engine
-    started = asyncio.Event()
+    started, release = asyncio.Event(), asyncio.Event()
     order = []
 
     async def subagent(self, kind, prompt):
         started.set()
         try:
-            await asyncio.Event().wait()
+            await release.wait()
+            return 'NOTHING', False
         finally:
             await asyncio.sleep(0)
             order.append('filer cleaned')
@@ -303,6 +309,11 @@ async def test_engine_stop_joins_optional_work_before_consolidation(engine, monk
     monkeypatch.setattr(Engine, '_cleanup', cleanup)
     await collect(engine.ask('hello fixture'))
     await asyncio.wait_for(started.wait(), 1)
-    summary = await engine.stop()
+    stopping = asyncio.create_task(engine.stop())
+    await asyncio.sleep(0.05)
+    assert not stopping.done() and order == []      # waited for, not cancelled
+    release.set()
+    summary = await asyncio.wait_for(stopping, 2)
     assert summary == 'fixture summary'
     assert order == ['filer cleaned', 'consolidated', 'engine cleaned']
+    assert engine.backend.background_status()['completed'] == 1

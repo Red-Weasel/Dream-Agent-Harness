@@ -1,7 +1,7 @@
 """Borrowed eyes (DREAM-098): a vision-capable API provider describes images for a session whose own model cannot see.
 
 Only when the owner opts in (the `vision_helper` profile setting / DREAM_VISION_HELPER), because the image leaves the
-machine. One single-turn request per `see` call: the image(s) and the model's question -- no session, no tools, no
+machine. One single-turn request per `view_image` call: the image(s) and the model's question -- no session, no tools, no
 memory -- and only the provider's words come back. Two wire shapes, both over httpx (the transport Dream's
 OpenAI-compatible backend already uses; the Claude backend drives the Claude Agent SDK, which has no Messages call,
 and the `anthropic` package is not a dependency of Dream):
@@ -70,7 +70,7 @@ def build_request(provider: Provider, images: list[dict[str, Any]], question: st
                   ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """(url, headers, body) for the one user turn: every image, then the question. Pure, so tests can pin the shape.
 
-    `images` are MCP image blocks as `see` builds them: {"data": <base64>, "mimeType": <image/...>, ...}.
+    `images` are MCP image blocks as `view_image` builds them: {"data": <base64>, "mimeType": <image/...>, ...}.
     """
     text = question.strip() if isinstance(question, str) and question.strip() else DEFAULT_QUESTION
     key, env = _api_key(provider)
@@ -141,6 +141,8 @@ async def describe(images: list[dict[str, Any]], question: str | None, provider:
     try:
         async with httpx.AsyncClient(transport=transport if transport is not None else TRANSPORT,
                                      timeout=httpx.Timeout(TIMEOUT_S, connect=15.0)) as client:
+            from .raw_trace import install_http_capture
+            install_http_capture(client, provider=provider.key)
             response = await client.post(url, headers=headers, json=body)
     except httpx.HTTPError as exc:
         raise HelperError(f"could not reach {label}: {type(exc).__name__}: {exc}") from exc

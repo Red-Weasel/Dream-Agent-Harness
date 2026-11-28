@@ -121,6 +121,9 @@ _SCAN_SKIP_DIRS = {
     ".git", ".cache", "node_modules", "__pycache__", ".Trash-1000",
     "$RECYCLE.BIN", "System Volume Information", ".snapshots",
 }
+# DREAM-749: what a training run keeps beside its new model until it finishes. `.writing` holds the model's config and
+# index with its weights still being written, so it would otherwise pass for a complete model.
+_UNFINISHED_DIR_SUFFIXES = (".writing", ".work")
 
 
 def _looks_like_models(name: str) -> bool:
@@ -181,7 +184,8 @@ def _find_ggufs(
             dirnames[:] = []  # deep enough; don't descend further
         else:
             dirnames[:] = [d for d in dirnames
-                           if d not in _SCAN_SKIP_DIRS and not d.startswith(".")]
+                           if d not in _SCAN_SKIP_DIRS and not d.startswith(".")
+                           and not d.endswith(_UNFINISHED_DIR_SUFFIXES)]
         found.extend(here / f for f in filenames if f.endswith(".gguf"))
         if "config.json" in filenames and "model.safetensors.index.json" in filenames:
             found.append(here)
@@ -191,6 +195,9 @@ def _find_ggufs(
 # MachX's safetensors-directory checkpoints: one resident two-card runtime each, host-RAM streaming (engine:
 # Engine::ds41_dir / Engine::mimo26_dir); parallel = 1 unless the architecture serves lanes (below).
 DIRECTORY_ARCHITECTURES = ("deepseek_v41", "mimo_v2")
+# DREAM-749: safetensors folders the engine loads whole (its memory planner says "resident"), so the streaming rules
+# that key on DIRECTORY_ARCHITECTURES do not apply to them. They are listed and picked like any other model.
+RESIDENT_DIRECTORY_ARCHITECTURES = ("inkling2_loop",)
 # DREAM-151: the architectures whose engine serves requests in lanes (engine P4 B4: MiMo-V2.6; DREAM-154: P4 B6b,
 # DeepSeek-V4.1, on two cards); their own `parallel` and sub-agent context (slot_ctx) are the load screen's.
 # `ie capabilities` cannot tell: it lists "parallel" among the load controls of every architecture. DREAM-207: since
@@ -199,15 +206,22 @@ DIRECTORY_ARCHITECTURES = ("deepseek_v41", "mimo_v2")
 # IE_P2P on qwen4exp; --spec and the 65,536-token slot default on the 27B; int8_kv on every lanes model). GLM-5.3 and
 # DeepSeek-V4-Flash run --parallel as turns and are not in the table: their own `parallel` (1-16,
 # local/settings.CONTROLS) reaches the command as before.
-LANE_ARCHITECTURES = ("mimo_v2", "deepseek_v41", "qwen4exp", "qwen35moe", "qwen35")
+# DREAM-778 (2026-11-27, the engine session): Inkling 2 Mini (inkling2_loop) serves lanes too since DREAM-771/772
+# -- a full-context main lane and sub-agent lanes sized by --slot-ctx -- so it is a lanes model here. It stays out
+# of DIRECTORY_ARCHITECTURES (resident, not streamed).
+LANE_ARCHITECTURES = ("mimo_v2", "deepseek_v41", "qwen4exp", "qwen35moe", "qwen35", "inkling2_loop")
 # How Dream names them to the owner: the refusals and notes at launch, the lists in the help and the docs.
 LANE_MODEL_NAMES = {"mimo_v2": "MiMo-V2.6", "deepseek_v41": "DeepSeek-V4.1", "qwen4exp": "Qwen3.8-Flash",
-                    "qwen35moe": "the 35B-A3B class", "qwen35": "Qwen3.8-27B"}
+                    "qwen35moe": "the 35B-A3B class", "qwen35": "Qwen3.8-27B", "inkling2_loop": "Inkling 2 Mini"}
 LANE_MODELS_LISTED = ", ".join(list(LANE_MODEL_NAMES.values())[:-1]) + " and " + list(LANE_MODEL_NAMES.values())[-1]
 # DREAM-154: of those, the ones whose engine also takes images at --parallel > 1 (V4.1: an image prompt prefills in a
 # serial turn while the other lanes wait, B6b). MiMo-V2.6 takes images at --parallel 1 only (B4), and a model Dream
 # cannot name on lanes is treated like it (core/profiles._own_vision).
-LANE_IMAGE_ARCHITECTURES = ("deepseek_v41",)
+# DREAM-438 (2026-11-14): Qwen3.8-Flash-Next (`qwen4exp`) has served images on every lane since engine v0.2.33
+# ("images on all 4 request lanes" in its load log); Dream had kept them off on its lanes.
+# DREAM-771 (2026-11-26, the engine session; the owner: [feedback]): Inkling 2 Mini encodes
+# images on card 0 for any lane; its load at --parallel 6 reports /props vision.ready true.
+LANE_IMAGE_ARCHITECTURES = ("deepseek_v41", "qwen4exp", "inkling2_loop")
 
 
 def read_checkpoint_json(path: Path) -> dict:
@@ -225,7 +239,7 @@ def read_checkpoint_json(path: Path) -> dict:
 def directory_model_files(path: Path) -> list[Path]:
     """Validate the directory format supported by MachX and its complete shard set."""
     config_path = path / "config.json"
-    if read_checkpoint_json(config_path).get("model_type") not in DIRECTORY_ARCHITECTURES:
+    if read_checkpoint_json(config_path).get("model_type") not in DIRECTORY_ARCHITECTURES + RESIDENT_DIRECTORY_ARCHITECTURES:
         raise ValueError("Unsupported directory checkpoint architecture")
     index_path = path / "model.safetensors.index.json"
     weights = read_checkpoint_json(index_path).get("weight_map")

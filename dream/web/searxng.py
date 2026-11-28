@@ -9,12 +9,14 @@ returns clear guidance and the agent can still ``browse`` direct URLs.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import anyio
 import httpx
@@ -150,6 +152,102 @@ async def ensure_up() -> bool:
     return False
 
 
+def _text(value: Any, maximum: int = 2500) -> str:
+    return value[:maximum] if isinstance(value, str) else ""
+
+
+def _http_url(value: Any) -> str:
+    if not isinstance(value, str) or len(value) > 8192 or any(c.isspace() for c in value):
+        return ""
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username and not parsed.password:
+            return value
+    except ValueError:
+        pass
+    return ""
+
+
+def _normalize_search(data: Any, query: str, limit: int) -> dict[str, Any]:
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ValueError("Invalid SearXNG response: expected an object with a results list.")
+    if data.get("error"):
+        raise ValueError("SearXNG response reports a search error.")
+    warnings = []
+    results = []
+    seen = set()
+    malformed = 0
+    # Do not rank by keyword overlap: legitimate niche results often have short,
+    # translated or otherwise different titles. Preserve the upstream ranking.
+    for item in data["results"][:200]:
+        if not isinstance(item, dict) or not (url := _http_url(item.get("url"))):
+            malformed += 1
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        engines = item.get("engines")
+        result = {
+            "title": _text(item.get("title"), 500), "url": url,
+            "content": _text(item.get("content")), "engine": _text(item.get("engine"), 100),
+            "engines": [_text(e, 100) for e in engines[:20] if isinstance(e, str)]
+            if isinstance(engines, list) else [],
+        }
+        # image_search uses source/thumbnail URLs and dimensions, not just the
+        # page URL. Keep this structured contract through the shared client.
+        for key in ("img_src", "thumbnail_src"):
+            if value := _http_url(item.get(key)):
+                result[key] = value
+        for key in ("img_width", "img_height", "width", "height"):
+            value = item.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 100000:
+                result[key] = value
+        if isinstance(item.get("resolution"), str):
+            result["resolution"] = _text(item["resolution"], 40)
+        results.append(result)
+        if len(results) == limit:
+            break
+    if malformed:
+        warnings.append(f"Skipped {malformed} malformed or non-HTTP result(s).")
+    if len(data["results"]) > 200 and len(results) < limit:
+        warnings.append("Result inspection stopped after 200 entries.")
+    failures = []
+    raw_failures = data.get("unresponsive_engines", [])
+    if isinstance(raw_failures, list):
+        for failure in raw_failures[:50]:
+            if isinstance(failure, (list, tuple)) and len(failure) >= 2:
+                failures.append({"engine": _text(failure[0], 100) or "unknown",
+                                 "reason": _text(failure[1], 300) or "unavailable"})
+            else:
+                warnings.append("A search engine failure could not be decoded.")
+    else:
+        warnings.append("Search engine health details were malformed.")
+    # SearXNG can normalize query syntax (for example !engine selectors), so a
+    # changed echo is a diagnostic, not proof that every result is unrelated.
+    reported_query = _text(data.get("query"), 2048)
+    if reported_query and reported_query != query:
+        warnings.append("SearXNG reported a different/normalized query; check result relevance.")
+    engines = sorted({e for r in results for e in [r["engine"], *r["engines"]] if e})
+    normalized = {
+        "query": query, "reported_query": reported_query, "results": results,
+        "engines": engines, "unresponsive_engines": failures, "warnings": warnings,
+        "status": "degraded" if failures or warnings else ("ok" if results else "no_results"),
+        "number_of_results": data.get("number_of_results")
+        if type(data.get("number_of_results")) is int and data["number_of_results"] >= 0 else None,
+    }
+    answers = data.get("answers")
+    # Current SearXNG serializes Answer objects as dictionaries; older versions
+    # returned strings. Keep both without stringifying arbitrary objects.
+    normalized["answers"] = [text for answer in answers[:6]
+                             if (text := _text(answer.get("answer") if isinstance(answer, dict) else answer, 500))] \
+        if isinstance(answers, list) else []
+    for key in ("suggestions", "corrections"):
+        values = data.get(key)
+        normalized[key] = [_text(v, 500) for v in values[:6] if isinstance(v, str)] \
+            if isinstance(values, list) else []
+    return normalized
+
+
 async def search(
     query: str,
     categories: str = "general",
@@ -161,6 +259,12 @@ async def search(
 
     Raises ``SearxngUnavailable`` if the instance can't be reached.
     """
+    if not isinstance(query, str) or not query.strip() or len(query) > 2048:
+        raise ValueError("Search query must be nonempty text of at most 2048 characters.")
+    if type(limit) is not int or not 1 <= limit <= 25:
+        raise ValueError("Search limit must be an integer from 1 to 25.")
+    if time_range not in (None, "", "day", "week", "month", "year"):
+        raise ValueError("Search time_range must be day, week, month or year.")
     if not await ensure_up():
         # The model reads this too (web_search, image_search), so it says plainly whether a retry can help
         # (2026-10-12: inside task containers there is no SearXNG to start); the user keeps the diagnosis.
@@ -186,24 +290,15 @@ async def search(
         params["time_range"] = time_range
 
     async with httpx.AsyncClient(timeout=config.HTTP_TIMEOUT_S) as client:
-        r = await client.get(config.SEARXNG_URL + "/search", params=params)
-        r.raise_for_status()
-        data = r.json()
-
-    results = []
-    for item in (data.get("results") or [])[:limit]:
-        results.append(
-            {
-                "title": item.get("title", ""),
-                "url": item.get("url", ""),
-                "content": item.get("content", ""),
-                "engine": item.get("engine", ""),
-            }
-        )
-    return {
-        "query": query,
-        "results": results,
-        "answers": data.get("answers") or [],
-        "suggestions": (data.get("suggestions") or [])[:6],
-        "number_of_results": data.get("number_of_results"),
-    }
+        async with client.stream("GET", config.SEARXNG_URL + "/search", params=params) as response:
+            response.raise_for_status()
+            body = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=65536):
+                if len(body) + len(chunk) > 4 * 1024 * 1024:
+                    raise ValueError("SearXNG response is too large (maximum 4 MiB).")
+                body.extend(chunk)
+            try:
+                data = json.loads(body)
+            except (ValueError, UnicodeError) as exc:
+                raise ValueError("Invalid SearXNG response: expected JSON.") from exc
+    return _normalize_search(data, query, limit)

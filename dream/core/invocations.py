@@ -24,12 +24,15 @@ def expand_invocation(text: str) -> str:
         return text
     command, rest = text.split(' ', 1)
     lexer = shlex.shlex(rest, posix=True)
+    lexer.whitespace += ''.join({char for char in rest if char.isspace()})
     lexer.whitespace_split = True
     lexer.commenters = ''
     try:
         name = next(lexer)
     except StopIteration:
         raise ValueError('Choose a skill or plugin and add your task.')
+    except ValueError as exc:
+        raise ValueError('The skill or plugin name has an unfinished quote or escape. Close it, then add your task.') from exc
     # shlex's token positions include the separating whitespace; preserve task
     # quotes/newlines instead of round-tripping the whole prompt as shell tokens.
     task = rest[lexer.instream.tell():].strip()
@@ -57,3 +60,33 @@ def expand_invocation(text: str) -> str:
             f'Use its available capabilities ({", ".join(plugin.parts) or "none declared"}). '
             'Discover and open the relevant skill or tool when needed; existing permissions still apply.\n\n'
             'Owner task:\n', task)
+
+
+def expand_scheduled_skill(text: str) -> str:
+    """Expand only enabled auto-invocable skills; every other slash is model text.
+
+    The caller must send the return value directly as a generated turn, never
+    route it through the owner command dispatcher.
+    """
+    if not isinstance(text,str) or not text.startswith('/'):
+        return text
+    try:
+        words=shlex.split(text)
+        if not words:return text
+        name=words[1] if words[0]=='/skill' and len(words)>1 else words[0][1:]
+        # Built-in management commands always remain literal, even if a skill
+        # attempts to shadow one of them.
+        from ..tui.terminal_commands import COMMANDS
+        if words[0][1:] in COMMANDS and words[0]!='/skill':
+            return text
+        from ..tools.installed_skill_tools import installed
+        matches=[s for s in installed(refresh=True) if s.name==name and not s.disable_model_invocation]
+        if len(matches)!=1:return text
+        # /skill needs a task. A bare scheduled skill receives its own recurring
+        # directive as the task without executing any nested slash command.
+        rest=text[len('/skill '):].strip() if words[0]=='/skill' else text[1:]
+        lexer=shlex.shlex(rest,posix=True);lexer.whitespace_split=True;lexer.commenters='';next(lexer)
+        task=rest[lexer.instream.tell():].strip() or 'Carry out this scheduled skill within the already authorized task scope.'
+        return expand_invocation('/skill '+shlex.quote(name)+' '+task)
+    except (ValueError,StopIteration,OSError):
+        return text

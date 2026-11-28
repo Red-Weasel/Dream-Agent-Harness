@@ -20,7 +20,7 @@ notebook, or a paper's published code and data.
 4. When a step fails, make the smallest change that gets past it, record it, and continue. Distinguish missing
    materials from errors in them.
 5. Compare the regenerated outputs with the reported ones: numbers with a stated tolerance, figures side by side (look
-   with `see`). Classify differences as exact match, within tolerance, small difference, or different conclusion.
+   with `view_image`). Classify differences as exact match, within tolerance, small difference, or different conclusion.
 6. Where results differ, try to find the cause: random seeds, package versions, data versions, undocumented steps.
 
 ## Output

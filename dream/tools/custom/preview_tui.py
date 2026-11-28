@@ -70,7 +70,7 @@ def _render(component: str, width: int) -> tuple[str, str | None]:
     "preview_tui",
     "Render one of Dream's own TUI components — 'landing' (wordmark + lockup), "
     "'welcome' (the boot panel), or 'stats' (the per-turn stats line) — to an image, "
-    "so you can look at your own interface with see() while restyling it. Returns "
+    "so you can look at your own interface with view_image() while restyling it. Returns "
     "the image path.",
     {
         "type": "object",
@@ -94,8 +94,8 @@ async def preview_tui(args: dict[str, Any]) -> dict[str, Any]:
     except Exception as e:
         return err(f"render failed: {type(e).__name__}: {e}")
     if png:
-        return ok(f"Rendered '{component}' → {png}\nLook at it with see(path=\"{png}\").")
+        return ok(f"Rendered '{component}' → {png}\nLook at it with view_image(path=\"{png}\").")
     return ok(
         f"Rendered '{component}' → {svg}. No chromium found to rasterize it; "
-        "see() needs a raster image, so either install chrome or open the SVG directly."
+        "view_image() needs a raster image, so either install chrome or open the SVG directly."
     )

@@ -135,7 +135,8 @@ def project(snapshot):
     return {'available': True, 'events': list(reversed(rows)), 'trimmed': trimmed, 'session': session}
 
 
-async def fetch(base, token):
+async def fetch(base, token, *, expected=None):
+    from .deepsleep import confirm_session_identity, session_headers
     parsed = urlsplit(base)
     if (parsed.scheme != 'http' or parsed.hostname != '127.0.0.1'
             or parsed.username or parsed.password or parsed.path not in ('', '/')
@@ -144,7 +145,7 @@ async def fetch(base, token):
     async with asyncio.timeout(3):
         async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=3) as client:
             async with client.stream('GET', base.rstrip('/') + '/api/conversation',
-                                     headers={'X-Dream-Token': token}) as response:
+                                     headers={'X-Dream-Token': token, **session_headers(expected)}) as response:
                 response.raise_for_status()
                 chunks, total = [], 0
                 async for chunk in response.aiter_bytes():
@@ -156,7 +157,8 @@ async def fetch(base, token):
     value = json.loads(raw)
     if not isinstance(value, dict) or value.get('available') is not True:
         raise ValueError('Activity is unavailable')
-    return project(value)
+    confirm_session_identity(value, expected)
+    return dict(project(value), identity=value.get('identity')) if expected else project(value)
 
 
 def unavailable(reason, generation=''):
@@ -176,7 +178,8 @@ class ActivityReader:
             return unavailable('Native CLI does not expose structured activity. Use its terminal.')
         if not node.address or node.state != 'ready' or not node.process or node.process.returncode is not None:
             return unavailable('Activity becomes available when this Workflow terminal is ready.')
-        binding = (node.launch_generation, node.address, node.process)
+        expected = {'workspace': node.workspace, 'session_id': node.session_id} if node.session_id else None
+        binding = (node.launch_generation, node.address, node.process, node.workspace, node.session_id)
         generation = str(node.launch_generation)
         entry = self.entries.get(node.id)
         if not entry or entry['binding'] != binding:
@@ -192,7 +195,10 @@ class ActivityReader:
             if entry['task'] is None or entry['task'].done():
                 async def read():
                     try:
-                        value = await self.read(*binding[1])
+                        value = await self.read(*binding[1], expected=expected) if self.read is fetch else await self.read(*binding[1])
+                        if expected:
+                            from .deepsleep import confirm_session_identity
+                            confirm_session_identity(value, expected)
                     except (OSError, ValueError, TypeError, RecursionError, httpx.HTTPError):
                         value = unavailable('Activity could not be read. The terminal remains available.')
                     entry.update(value=value, checked=time.monotonic())
@@ -202,7 +208,7 @@ class ActivityReader:
                 entry['task'].add_done_callback(self.tasks.discard)
             result = await asyncio.shield(entry['task'])
         if (board.nodes.get(node.id) is not node or
-                (node.launch_generation, node.address, node.process) != binding
+                (node.launch_generation, node.address, node.process, node.workspace, node.session_id) != binding
                 or node.state != 'ready' or node.process.returncode is not None):
             return unavailable('The terminal changed while activity was loading.')
         return dict(result, generation=generation)

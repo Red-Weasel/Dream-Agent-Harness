@@ -1,6 +1,9 @@
 """Pinned context reaches a fake provider without rewriting the user's log."""
-from test_task_guidance_integration import engine  # noqa: F401
+from test_task_guidance_integration import engine as _guidance_engine
+
 from dream.projects import ProjectWorkspace
+
+engine = _guidance_engine
 
 
 async def test_engine_injects_bounded_pins_and_observable_names(engine):
@@ -19,11 +22,12 @@ async def test_engine_injects_bounded_pins_and_observable_names(engine):
 
 
 async def test_engine_excludes_changed_file_and_reports_it(engine):
-    source = engine.workspace / 'facts.md'; source.write_text('old fact')
+    source = engine.workspace / 'facts.md'
+    source.write_text('old fact')
     ProjectWorkspace(engine.workspace).pin(kind='file', path='facts.md', expected_revision=0)
     source.write_text('changed fact')
     events = [event async for event in engine.ask('Hello there')]
-    assert engine.backend.prompts == ['Hello there']
+    assert engine.backend.prompts == ['Hello there\n\n' + engine._runtime_context_note()]
     assert any('Changed file excluded' in str(event.data) for event in events)
 
 
@@ -53,7 +57,8 @@ async def test_saved_project_instructions_and_selected_markdown_reach_engine(eng
     docs = ProjectDocuments(project['id'])
     docs.save({'title':'Render lesson','kind':'memory','content':'Probe actual render engines first.','include':True})
     docs.save({'title':'Unselected reference','kind':'reference','content':'UNSELECTED_REFERENCE','include':False})
-    other = engine.workspace / 'other'; other.mkdir()
+    other = engine.workspace / 'other'
+    other.mkdir()
     unrelated = ProjectLibrary().create('Other project', str(other), 'OTHER_PROJECT_SECRET')
     ProjectDocuments(unrelated['id']).save({'title':'Other note','content':'OTHER_NOTE_SECRET','include':True})
     events = [event async for event in engine.ask('Continue the project.')]

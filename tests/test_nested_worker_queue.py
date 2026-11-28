@@ -439,7 +439,8 @@ def test_session_info_carries_the_lanes(tmp_path):
     assert b.lanes_status() == {"served": 2, "busy": 0, "queued": 0}
     engine = SimpleNamespace(session_id="s", model="m", effort=None, vision_status=lambda: {"enabled": False},
                              backend=b, _steering_inbox=None)
-    app = SimpleNamespace(engine=engine, provider_label="MachX", workspace=tmp_path)
+    app = SimpleNamespace(engine=engine, provider_label="MachX", workspace=tmp_path,
+                          _automation_status=lambda: {})      # the session card also carries the timers' state
     info = App._studio_session_info(app)
     assert info["lanes"] == {"served": 2, "busy": 0, "queued": 0} and info["model"] == "m"
     assert _backend_for("machx").lanes_status() == {"served": 1, "busy": 0, "queued": 0}, "no lanes known: one at a time"

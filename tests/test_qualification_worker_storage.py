@@ -56,13 +56,14 @@ def test_worker_storage_executes_exact_fixed_tests_and_pins_inputs(qualifier, wo
         calls.append(argv)
         assert {arg for arg in argv if arg.startswith('tests/')} == set(FIXTURES)
         assert kwargs['cwd'] == worker_checkout and kwargs['timeout'] == 31
-        assert kwargs['check'] is False
+        assert kwargs['stdout'] == qualifier.subprocess.DEVNULL
+        assert kwargs['stderr'] == qualifier.subprocess.DEVNULL
         junit = Path(next(arg.split('=', 1)[1] for arg in argv if arg.startswith('--junitxml=')))
         junit.write_text('<testsuite tests="1" failures="0" errors="0" skipped="0">'
                          '<testcase classname="synthetic" name="worker_contract"/></testsuite>')
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(qualifier.subprocess, 'run', fake_child)
+    monkeypatch.setattr(qualifier, '_run_fixture_process', fake_child)
     output = tmp_path / 'report.json'
     assert qualifier.main(['--gate', 'worker_storage', '--gate', 'worker_storage',
                            '--timeout', '31', '--output', str(output)]) == 0

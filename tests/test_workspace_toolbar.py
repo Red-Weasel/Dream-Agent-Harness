@@ -1,6 +1,7 @@
 """Header bridge drives the actual shipped DeepSleep controls, not a second API."""
 from pathlib import Path
 
+import pytest
 from playwright.async_api import expect
 from test_deepsleep_ui import board_page
 from test_deepsleep_ui import BoardAPI
@@ -29,12 +30,13 @@ async def test_complete_shell_header_mobile_navigation_offset_and_pointer_contro
             nav = await page.locator('#dream-nav').bounding_box()
             top = await page.locator('body > header').bounding_box()
             assert top['y'] >= nav['y'] + nav['height'] - 1
-        toggle = header.locator('#ds-character-toggle')
+        # a header control that shows it was pressed: Message board (the Characters switch this used is retired)
+        toggle = header.get_by_role('button', name='Message Board: show connections and delivery activity', exact=True)
         await toggle.scroll_into_view_if_needed()
         box = await toggle.bounding_box()
-        before = await toggle.get_attribute('aria-pressed')
+        before = await toggle.get_attribute('aria-expanded')
         await page.mouse.click(box['x'] + box['width']/2, box['y'] + box['height']/2)
-        await expect(toggle).to_have_attribute('aria-pressed', 'false' if before == 'true' else 'true')
+        await expect(toggle).to_have_attribute('aria-expanded', 'false' if before == 'true' else 'true')
         assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     await page.locator('#dream-nav-chat').click()
     await expect(header).to_be_hidden()
@@ -51,34 +53,27 @@ async def install_bridge(page):
     await page.add_script_tag(path=str(STATIC / 'deepsleep-toolbar.js'))
 
 
-async def test_browser_header_moves_existing_controls_and_dispatches_actual_character_toggle(board_page):
+async def test_browser_header_moves_existing_controls_and_dispatches_the_real_buttons(board_page):
     page, api, errors = board_page
     await install_bridge(page)
     assert await page.evaluate("document.querySelector('#dream-deepsleep-header .ds-controls') === toolbarOriginal")
     await expect(page.locator('#dream-deepsleep > .ds-toolbar')).to_be_hidden()
     state = await page.evaluate('DreamDeepSleepToolbar.state()')
-    assert set(state['controls']) == {'provider','profile','model','layout','name','add','tile','group','connections','refresh','characters'}
-    accepted = await page.evaluate("DreamDeepSleepToolbar.dispatch({session_id:'toolbar-fixture',workspace:'/fixture',control:'characters'})")
-    assert accepted
-    await expect(page.locator('#ds-character-toggle')).to_have_attribute('aria-pressed', 'true')
-    assert [option['value'] for option in state['controls']['layout']['options']] == ['terminal', 'conversation', 'activity']
-    for layout in ('conversation', 'activity', 'terminal'):
-        assert await page.evaluate('''value => DreamDeepSleepToolbar.dispatch({
-            session_id:'toolbar-fixture',workspace:'/fixture',control:'layout',value})''', layout)
-        await expect(page.locator('#ds-text-layout')).to_have_value(layout)
-        await expect(page.locator('#ds-character-toggle')).to_have_attribute('aria-pressed', 'true')
-    assert not await page.evaluate("DreamDeepSleepToolbar.dispatch({session_id:'toolbar-fixture',workspace:'/fixture',control:'layout',value:'invalid'})")
-    assert api.calls == []
-    await page.evaluate("DreamDeepSleepToolbar.dispatch({session_id:'toolbar-fixture',workspace:'/fixture',control:'provider',value:'codex'})")
-    await expect(page.get_by_label('New terminal provider')).to_have_value('codex')
-    await page.evaluate("DreamDeepSleepToolbar.dispatch({session_id:'toolbar-fixture',workspace:'/fixture',control:'add'})")
-    await expect(page.locator('.ds-node')).to_have_count(1)
-    assert next(call for call in api.calls if call['action'] == 'create')['provider'] == 'codex'
-    for layout in ('conversation', 'activity', 'terminal'):
-        assert await page.evaluate('''value => DreamDeepSleepToolbar.dispatch({
-            session_id:'toolbar-fixture',workspace:'/fixture',control:'layout',value})''', layout)
-        await expect(page.locator('.ds-node')).to_have_attribute('data-text-layout', layout)
-        await expect(page.locator('#ds-character-toggle')).to_have_attribute('aria-pressed', 'true')
+    # The board's own buttons. A terminal's provider, model, name and display are chosen in the New terminal dialog and
+    # on each terminal now, so they are not header controls; neither is the retired Characters switch.
+    assert set(state['controls']) == {'add', 'node', 'templates', 'tile', 'group', 'connections', 'refresh', 'settings', 'menu'}
+    send = "(message) => DreamDeepSleepToolbar.dispatch({session_id:'toolbar-fixture',workspace:'/fixture',...message})"
+    for gone in ('characters', 'layout', 'provider', 'profile', 'model', 'name'):
+        assert not await page.evaluate(send, {'control': gone})
+    board = page.get_by_role('button', name='Message Board: show connections and delivery activity', exact=True)
+    assert await page.evaluate(send, {'control': 'connections'})
+    await expect(board).to_have_attribute('aria-expanded', 'true')            # the real button was pressed
+    assert not await page.evaluate(send, {'control': 'connections', 'value': 'x'})   # a button takes no value
+    assert await page.evaluate(send, {'control': 'connections'})
+    await expect(board).to_have_attribute('aria-expanded', 'false')
+    assert await page.evaluate(send, {'control': 'add'})
+    await expect(page.get_by_role('dialog', name='New terminal', exact=True)).to_be_visible()   # Add terminal asks first
+    assert api.calls == []                                                    # nothing was created or sent by the header
     assert not errors
 
 
@@ -105,7 +100,8 @@ async def test_native_header_source_survives_navigation_and_browser_small_width(
     await expect(page.locator('#dream-deepsleep-header')).to_be_hidden()
     assert await page.evaluate("document.querySelector('#dream-deepsleep .ds-controls') === toolbarOriginal")
     assert await page.evaluate("DreamDeepSleepToolbar.dispatch({session_id:'toolbar-fixture',workspace:'/fixture',control:'group'})")
-    await expect(page.locator('.ds-group')).to_be_visible()
+    await expect(page.get_by_role('dialog', name='Group task', exact=True)).to_be_visible()   # a dialog now (it was a panel)
+    await page.get_by_role('button', name='Close group task', exact=True).click()
     await page.evaluate("document.documentElement.classList.remove('dream-native')")
     await page.set_viewport_size({'width':390,'height':844})
     await expect(page.locator('#dream-deepsleep-header')).to_be_visible()
@@ -114,10 +110,12 @@ async def test_native_header_source_survives_navigation_and_browser_small_width(
     assert not errors
 
 
+@pytest.mark.skip(reason="a terminal's nickname is typed in the New terminal dialog, not a header control: the header "
+                         "bridge has no 'name' any more; naming before launch is in test_deepsleep_launch_follow_ui.py")
 async def test_terminal_name_roundtrip_bounds_and_create_payload(board_page):
     page, api, errors = board_page
     await install_bridge(page)
-    name = page.get_by_label('New terminal name', exact=True)
+    name = page.get_by_label('Nickname (optional)', exact=True)
     await name.fill('Claude · Research')
     state = await page.evaluate('DreamDeepSleepToolbar.state()')
     assert state['controls']['name']['value'] == 'Claude · Research'

@@ -8,7 +8,8 @@
 - The owner's file of today (`nested.max_workers: 3`, `overrides.max_parallel: 1`, `engine.parallel: 5`) loads without
   an error or a warning, and none of the three caps anything; the next save through the settings writer drops the
   retired nested and engine keys.
-- Settings shows one short Agents section and no lanes, workers or Parallel workers rows.
+- DREAM-340 keeps Max agents in the Lucid Dream control, without a duplicate Settings section.
+  The settings route returns its editable row in relocated; retired limits remain absent.
 No engine, no model, no GPU: the isolated settings file and a StudioServer on the test client.
 """
 from __future__ import annotations
@@ -62,6 +63,12 @@ def studio(tmp_path):
         headers = {"x-dream-token": server.token}
 
         def call(payload, status=200):
+            if payload.get("action") == "settings_save":
+                current = client.post("/api/control", headers=headers, json={"action": "settings_get"})
+                assert current.status_code == 200, current.text
+                identity = current.json()["result"]
+                payload = {"expected_workspace": identity["workspace"],
+                           "expected_session_id": identity["session_id"], **payload}
             reply = client.post("/api/control", headers=headers, json=payload)
             assert reply.status_code == status, reply.text
             return reply.json()["result"] if status == 200 else reply.json()["error"]
@@ -69,7 +76,8 @@ def studio(tmp_path):
 
 
 def _rows(view):
-    return {row["key"]: row for section in view["sections"] for row in section["rows"]}
+    return {**{row["key"]: row for section in view["sections"] for row in section["rows"]},
+            **view.get("relocated", {})}
 
 
 # --- the setting ------------------------------------------------------------------------------------------------
@@ -166,19 +174,18 @@ def test_the_retired_keys_are_not_settable():
 
 # --- the Settings tab and the route the Nested view uses -------------------------------------------------------------
 
-def test_the_tab_has_one_short_agents_section_and_no_lanes_workers_or_parallel_workers(studio):
+def test_max_agents_is_relocated_without_duplicate_settings_or_retired_limits(studio):
     _write(OWNERS_FILE)
     view = studio({"action": "settings_get"})
     ids = [section["id"] for section in view["sections"]]
-    assert "agents" in ids and "lanes" not in ids and "workers" not in ids
-    [agents] = [section for section in view["sections"] if section["id"] == "agents"]
-    assert [row["key"] for row in agents["rows"]] == [KEY]
-    row = agents["rows"][0]
+    # DREAM-340: Lucid Dream owns this control; General no longer duplicates it.
+    assert not {"agents", "lanes", "workers"} & set(ids)
+    assert KEY not in {row["key"] for section in view["sections"] for row in section["rows"]}
+    row = view["relocated"][KEY]
     assert row["label"] == "Max agents" and row["value"] is None and row["display"] == "No limit"
     assert row["edit"] == {"kind": "number", "min": 1, "max": settings.MAX_AGENTS, "value": None}
-    # Item 6(c): two short lines at most -- the section's line and the row's
-    for text in (agents["intro"], row["help"]):
-        assert text.count(".") <= 2 and len(text) <= 120, text
+    # The relocated control keeps its concise explanation.
+    assert row["help"].count(".") <= 2 and len(row["help"]) <= 120, row["help"]
     rows = _rows(view)
     assert not {"engine.parallel", "engine.slot_ctx", "nested.max_workers", "overrides.max_parallel"} & set(rows)
     assert view["warnings"] == []
@@ -221,7 +228,10 @@ async def test_the_running_session_takes_a_saved_limit_from_its_next_reply(tmp_p
     taken = []
     backend = SimpleNamespace(apply_worker_cap=lambda: taken.append(settings.max_agents()))
     app = App(provider="machx", workspace=tmp_path)
-    app.engine = SimpleNamespace(provider=get_provider("machx"), model="fixture-model", backend=backend)
-    await app._runtime_control({"action": "settings_save", "key": KEY, "value": 2})
-    await app._runtime_control({"action": "settings_save", "key": KEY, "value": ""})
+    app.engine = SimpleNamespace(provider=get_provider("machx"), model="fixture-model", backend=backend,
+                                 session_id="max-agents-fixture")
+    view = await app._runtime_control({"action": "settings_get"})
+    fence = {"expected_workspace": view["workspace"], "expected_session_id": view["session_id"]}
+    await app._runtime_control({"action": "settings_save", "key": KEY, "value": 2, **fence})
+    await app._runtime_control({"action": "settings_save", "key": KEY, "value": "", **fence})
     assert taken == [2, None]

@@ -40,9 +40,11 @@ async def test_invalid_rename_preserves_existing_node(board, title):
 
 
 async def test_save_failure_rolls_back_name_and_child_cannot_rename(board, monkeypatch):
-    monkeypatch.setattr(board, 'save', Mock(side_effect=OSError('storage unavailable')))
+    # a rename is written by the layout writer while the layout is reserved (fault fix B11); fail that step
+    monkeypatch.setattr(board, '_save_layout', Mock(side_effect=OSError('storage unavailable')))
     with pytest.raises(OSError):
         await board.action({'action': 'rename', 'node': 'one', 'title': 'Changed'})
+    assert board._save_layout.call_count == 1
     assert board.nodes['one'].title == 'Codex'
     with pytest.raises(ValueError):
         await board.bridge(board.nodes['one'].bridge_token, {'operation': 'rename', 'node': 'two', 'title': 'Changed'})
@@ -64,7 +66,8 @@ def test_board_routing_guidance_only_when_tools_available(monkeypatch, tmp_path,
     e._local_subs = {}
     e._session_style = 'concise'
     e.store, e.session_id = None, 'fixture'
-    e._session_tools = dict.fromkeys(('session_list', 'session_send', 'session_inbox')) if linked else {}
+    e._session_tools = ({name: SimpleNamespace(name=name) for name in ('session_list', 'session_send', 'session_inbox')}
+                        if linked else {})
     monkeypatch.setattr(module, 'guidance', lambda *a, **k: 'Provider identity')
     monkeypatch.setattr(module, 'concurrent_provider', lambda _: False)
     monkeypatch.setattr(e, '_subagent_lanes', lambda: 1)

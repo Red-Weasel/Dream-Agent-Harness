@@ -23,7 +23,7 @@ is the generic default: the framework's font stack, a gradient hero, three featu
 5. **Motion with a purpose.** Transitions for state changes only, 150-300 ms, respect
    `prefers-reduced-motion`. No decorative animation.
 6. **Build and look at it.** Write the page with `write_file`, open it with `show_html`, then
-   `screenshot_user_view` or `multi_screenshot` and `see` the result at phone and desktop widths. Judge
+   `screenshot_user_view` or `multi_screenshot` and `view_image` the result at phone and desktop widths. Judge
    it against the three sentences from step 1; fix what reads as a template. Check keyboard focus,
    alt text, and that the layout has no horizontal scroll at 360 px.
 7. **Hand over** the files and one paragraph on the concept and the type/color decisions, so the next

@@ -20,7 +20,7 @@ from chat_more import more
 
 
 # Loading the companion reads the mode once; it must not change execution policy.
-READ_ONLY_STARTUP_CALLS = [{"action": "permission_mode_status"}]
+READ_ONLY_STARTUP_CALLS = [{"action": "permission_mode_status"}, {"action": "settings_get"}]
 
 
 RUNTIME = {
@@ -162,7 +162,7 @@ async def controls(tmp_path, monkeypatch):
         await server.stop()
 
 
-async def open_controls(page, url, tab="Runtime"):
+async def open_controls(page, url, tab="Advanced"):
     await page.goto(url)
     await expect(page.locator("#stat")).to_have_text("Ready")
     await more(page, "dream-controls-open")          # Chat shows no bars (DREAM-240): Controls is under More
@@ -178,23 +178,36 @@ async def no_overflow(page):
 
 async def test_profile_numbers_and_next_session_do_not_change_canvas(controls, tmp_path):
     server, page, api, url, errors = controls
+    # This journey requires a successful Settings projection. The generic API
+    # stub returns {} for unknown controls, which now correctly disables saves.
+    async def settings_read(route):
+        if route.request.post_data_json.get("action") != "settings_get":
+            return await route.fallback()
+        from dream.gui import settings_panel
+        view = settings_panel.view(provider="openai", model="fixture-model")
+        view.update(workspace=server._session["workspace"], session_id="startup:controls-fixture",
+                    settings_session_kind="startup", profile_default=api.runtime["settings"])
+        await route.fulfill(json={"ok": True, "result": view})
+
+    await page.route("**/api/control", settings_read)
     server.retain_show(Event("studio", {"op": "show", "path": "work.html", "content": '<h1>Working canvas</h1><input id="draft" value="original">'}))
     await page.goto(url)
     await expect(page.frame_locator("#artbody iframe").locator("h1")).to_have_text("Working canvas")
     await page.frame_locator("#artbody iframe").locator("#draft").fill("Keep this edit")
     await more(page, "dream-controls-open")
-    await expect(page.locator("#dc-session")).to_contain_text("fixture-model")
+    await page.locator("#dc-tab-settings").click()
+    await page.locator("#dc-profile-section > summary").click()
     await expect(page.locator("#dc-profile")).to_have_value("auto")
     await page.screenshot(path=str(tmp_path / "studio-runtime-800.png"))
     await page.get_by_text("Override limits", exact=True).click()
     await page.locator("#dc-profile").select_option("lean")
-    await page.locator("#dc-context_limit").fill("16384")
+    await expect(page.locator("#dc-runtime #dc-context_limit")).to_have_count(0)
     await expect(page.locator("#dc-max_parallel")).to_have_count(0)      # Parallel workers is max agents now (Settings)
     await page.locator("#dc-idle_timeout_s").fill("90.5")
     await page.get_by_role("button", name="Save for next session").click()
     await expect(page.locator("#dc-feedback")).to_contain_text("This session remains balanced")
-    assert api.calls == READ_ONLY_STARTUP_CALLS + [{"action": "profile", "profile": "lean", "overrides": {"context_limit": 16384, "idle_timeout_s": 90.5},
-                                                    "replace": ["context_limit", "output_tokens", "idle_timeout_s", "vision"]}]
+    assert [call for call in api.calls if call["action"] != "settings_get"] == [{"action": "permission_mode_status"}] + [{"action": "profile", "profile": "lean", "overrides": {"idle_timeout_s": 90.5},
+                                                    "replace": ["output_tokens", "idle_timeout_s", "vision"]}]
     assert all(h.get("x-dream-token") == server.token for h in api.headers)
     await no_overflow(page)
     await page.set_viewport_size({"width": 480, "height": 800})
@@ -202,13 +215,16 @@ async def test_profile_numbers_and_next_session_do_not_change_canvas(controls, t
     await page.screenshot(path=str(tmp_path / "studio-profile-480.png"))
     await page.keyboard.press("Escape")
     await expect(page.locator("#dream-controls")).not_to_be_visible()
-    await expect(page.locator("#chat-menu > summary")).to_be_focused()        # the focus goes back to where it was opened from
+    await expect(page.locator("#dream-nav-settings")).to_be_focused()        # the focus goes back to where it was opened from
     await expect(page.frame_locator("#artbody iframe").locator("#draft")).to_have_value("Keep this edit")
     assert errors == []
 
 
 async def test_extension_toggle_failure_retry_catalog_provenance_and_hooks(controls, tmp_path):
     _, page, api, url, errors = controls
+    for row in api.rows:
+        if row["name"] in {"illuminati-handshake", "palette"}:
+            row.update(kind="tool", id="tool:" + row["name"])
     await open_controls(page, url, "Extensions")
     await expect(page.get_by_role("switch", name="illuminati-handshake enabled")).to_have_attribute("aria-checked", "true")
     await expect(page.get_by_role("switch", name="audit enabled")).to_be_disabled()
@@ -231,19 +247,19 @@ async def test_extension_toggle_failure_retry_catalog_provenance_and_hooks(contr
     await page.screenshot(path=str(tmp_path / "studio-extensions-480.png"))
     await page.locator("#dc-ext-search").fill("nothing-matches")
     await expect(page.get_by_text("No matching capabilities")).to_be_visible()
-    assert api.calls[-1] == {"action": "extension", "id": "skill:illuminati-handshake", "enabled": False}
+    assert api.calls[-1] == {"action": "extension", "id": "tool:illuminati-handshake", "enabled": False}
     assert errors == []
 
 
 async def test_explicit_capture_stop_extract_queue_review_install(controls, tmp_path):
     _, page, api, url, errors = controls
-    await open_controls(page, url, "Learn")
+    await open_controls(page, url, "Learning")
     await expect(page.get_by_text("No demonstrations yet")).to_be_visible()
     assert api.calls == READ_ONLY_STARTUP_CALLS
     for key, value in {"record-name": "Export a design", "x": "10", "y": "20", "width": "800", "height": "600", "seconds": "90"}.items():
         await page.locator("#dc-" + key).fill(value)
     await page.get_by_role("button", name="Start recording", exact=True).click()
-    await expect(page.locator("#cn-recording")).to_be_visible()                 # Chat shows no bars (DREAM-240): the indicator is a chip under the composer
+    await expect(page.locator("#dc-active")).to_be_visible()  # Settings keeps its own recording indicator visible.
     assert api.calls[-1] == {"action": "learn_start", "name": "Export a design", "region": [10, 20, 800, 600], "seconds": 90}
     await page.keyboard.press("Escape")
     await expect(page.locator("#cn-recording")).to_have_text("Recording")
@@ -282,7 +298,7 @@ async def test_unavailable_api_retry_and_unreviewable_draft_cannot_install(contr
     await expect(page.locator("#dc-session")).to_contain_text("Not reported")
     api.learning["demonstrations"] = [{"id": "demo-missing", "name": "Draft", "status": "draft", "frames": []}]
     api.fail["learning/demo-missing/draft"] = (404, "Not implemented")
-    await page.get_by_role("tab", name="Learn", exact=True).click()
+    await page.get_by_role("tab", name="Learning", exact=True).click()
     await page.get_by_role("button", name="Review skill draft").click()
     await expect(page.locator("#dc-draft")).to_contain_text("Installation requires a visible draft")
     await expect(page.get_by_role("button", name="Install disabled skill")).to_have_count(0)
@@ -292,7 +308,7 @@ async def test_unavailable_api_retry_and_unreviewable_draft_cannot_install(contr
 
 async def test_wayland_failure_import_and_recording_connection_loss(controls, tmp_path):
     _, page, api, url, errors = controls
-    await open_controls(page, url, "Learn")
+    await open_controls(page, url, "Learning")
     api.fail["learn_start"] = (400, "Direct recording requires an X11 session. On Wayland, import its video.")
     for key, value in {"record-name": "Workflow", "x": "0", "y": "0", "width": "640", "height": "480"}.items():
         await page.locator("#dc-" + key).fill(value)
@@ -330,19 +346,21 @@ async def test_scoped_red_team_expiry_and_keyboard_external_mode(controls, tmp_p
     assert api.calls[-1] == {"action": "red_team", "enabled": True, "target": "labs/owned-fixture", "minutes": 5}
     await page.get_by_role("button", name="End exercise now").click()
     await expect(page.locator("#dc-scope-status")).to_contain_text("No red-team exercise")
-    await page.get_by_role("tab", name="Runtime", exact=True).focus()
+    await page.get_by_role("tab", name="Accounts", exact=True).focus()
+    await page.keyboard.press("ArrowRight")
+    await expect(page.get_by_role("tab", name="Sandman", exact=True)).to_be_focused()      # DREAM-739: Sandman follows Accounts
     await page.keyboard.press("ArrowRight")
     await expect(page.get_by_role("tab", name="Extensions", exact=True)).to_be_focused()
     await page.keyboard.press("End")
-    await expect(page.get_by_role("tab", name="Settings", exact=True)).to_be_focused()
-    await page.keyboard.press("ArrowLeft")
-    await expect(page.get_by_role("tab", name="Learn", exact=True)).to_be_focused()
+    await expect(page.get_by_role("tab", name="Advanced", exact=True)).to_be_focused()
+    await page.keyboard.press("Home")
+    await expect(page.get_by_role("tab", name="General", exact=True)).to_be_focused()
     await page.keyboard.press("Escape")
     await page.set_viewport_size({"width": 1280, "height": 900})
     await page.goto(url.replace("?companion=1", ""))
     await expect(page.locator("#input")).to_be_visible()
     await page.locator("#dream-controls-open").click()
-    await expect(page.get_by_role("dialog", name="Studio controls")).to_be_visible()
+    await expect(page.get_by_role("region", name="Settings", exact=True)).to_be_visible()
     await no_overflow(page)
     await page.screenshot(path=str(tmp_path / "studio-controls-external-1280.png"))
     await page.keyboard.press("Escape")
@@ -352,7 +370,7 @@ async def test_scoped_red_team_expiry_and_keyboard_external_mode(controls, tmp_p
 
 async def test_stale_learning_poll_cannot_undo_confirmed_recording(controls):
     _, page, api, url, errors = controls
-    await open_controls(page, url, "Learn")
+    await open_controls(page, url, "Learning")
     await expect(page.get_by_text("No demonstrations yet")).to_be_visible()
     started, release = asyncio.Event(), asyncio.Event()
     reads = 0
@@ -392,7 +410,7 @@ async def test_stop_remains_visible_and_usable_during_slow_extraction(controls):
     release = asyncio.Event()
     api.pause["learn_extract"] = release
     try:
-        await open_controls(page, url, "Learn")
+        await open_controls(page, url, "Learning")
         await page.get_by_role("button", name="Extract frames", exact=True).click()
         await expect(page.locator("#dc-pending")).to_contain_text("Extracting frames")
         await page.get_by_role("tab", name="Extensions", exact=True).click()
@@ -411,10 +429,21 @@ async def test_stop_remains_visible_and_usable_during_slow_extraction(controls):
 async def test_vision_override_has_json_types_and_preserves_other_limits(controls, vision):
     """Since 2026-10-13 the form sends only its own fields and names them in `replace`; the server merges them into the
     file as it is then, so max_run_tools stays (test_settings_editable_numbers covers that merge)."""
-    _, page, api, url, errors = controls
+    server, page, api, url, errors = controls
     api.runtime["settings"]["overrides"] = {"max_run_tools": 75, "vision": True}
     api.runtime["settings"]["models"] = {"openai:fixture-model": {"vision": False}}
-    await open_controls(page, url)
+    async def settings_read(route):
+        if route.request.post_data_json.get("action") != "settings_get":
+            return await route.fallback()
+        from dream.gui import settings_panel
+        view = settings_panel.view(provider="openai", model="fixture-model")
+        view.update(workspace=server._session["workspace"], session_id="startup:controls-fixture",
+                    settings_session_kind="startup", profile_default=api.runtime["settings"])
+        await route.fulfill(json={"ok": True, "result": view})
+
+    await page.route("**/api/control", settings_read)
+    await open_controls(page, url, "General")
+    await page.locator("#dc-profile-section > summary").click()
     await expect(page.locator("#dc-vision")).to_have_value("true")
     await page.locator("#dc-vision").select_option(vision)
     await page.get_by_role("button", name="Save for next session").click()
@@ -423,7 +452,7 @@ async def test_vision_override_has_json_types_and_preserves_other_limits(control
     if vision != "auto":
         expected["vision"] = vision == "true"
     assert api.calls[-1] == {"action": "profile", "profile": "auto", "overrides": expected,
-                             "replace": ["context_limit", "output_tokens", "idle_timeout_s", "vision"]}
+                             "replace": ["output_tokens", "idle_timeout_s", "vision"]}
     assert errors == []
 
 

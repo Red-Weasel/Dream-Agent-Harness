@@ -16,7 +16,7 @@ from test_nested_view import _activity, open_nested, studio  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 BG, FG = 'e => getComputedStyle(e).backgroundColor', 'e => getComputedStyle(e).color'
-PEWTER, GREEN, ACCENT = (74, 70, 80), (88, 201, 138), (255, 138, 76)    # --nd-pewter, --nd-ok, --nd-accent: the v2 mockup's palette
+PEWTER, GREEN = (80, 80, 80), (88, 201, 138)  # approved neutral/pink palette; status green keeps its meaning
 
 
 def rgb(css):
@@ -49,9 +49,9 @@ async def test_pips_and_send_keep_their_colours_under_the_resets_and_on_hover(st
     async with studio() as s:
         page = await open_nested(s)
         lanes(s, 2, {'r-1': 'completed'})
-        done, working, send = page.locator('.nd-pips .nd-pip').nth(0), page.locator('.nd-pips .nd-pip').nth(1), page.locator('#nd-send')
+        done, working, send = page.locator('.nd-pips .nd-pip').nth(0), page.locator('.nd-pips .nd-pip').nth(1), page.locator('#send')
         await expect(done).to_have_attribute('aria-label', '1 writer: Done')
-        for el, want in ((done, PEWTER), (working, GREEN), (send, ACCENT)):
+        for el, want in ((done, PEWTER), (working, GREEN)):
             bg, fg = await colours(el, want)
             assert bg == want and contrast(fg, bg) >= 4.5, (bg, fg)
             await el.hover()
@@ -60,6 +60,21 @@ async def test_pips_and_send_keep_their_colours_under_the_resets_and_on_hover(st
             await el.focus()
             bg, fg = await colours(el, want)
             assert bg == want and contrast(fg, bg) >= 4.5, ('focus', bg, fg)
+        # Send's visible arrow and outline stay pink on a neutral fill, including hover and focus.
+        from test_nested_contrast import SCAN, failures
+        for state in ('rest', 'hover', 'focus'):
+            if state == 'rest':
+                await s.page.mouse.move(0, 0)
+            elif state == 'hover':
+                await send.hover()
+            else:
+                await send.focus()
+            rows = await send.evaluate(SCAN)
+            assert len(rows) == 1 and rows[0]['el'] == 'button#send::after', rows
+            assert rows[0]['fg'] == [240, 96, 158] and rows[0]['need'] == 3 and not failures(rows), (state, rows)
+            assert rows[0]['bg'] in ([5, 5, 5], [16, 16, 16]), (state, rows)
+            await expect(send).to_have_css('border-top-color', 'rgb(240, 96, 158)')
+            await expect(send).to_have_accessible_name('Send')
         assert s.errors == []
 
 
@@ -122,25 +137,25 @@ async def test_one_steering_id_per_draft_across_a_failed_post_and_the_target_die
         await s.page.route('**/api/prompt', handle)
         s.srv.bus.publish(Event('steering_ready', {'session_id': 'nested-test', 'turn': 3}))
         s.srv.bus.publish(Event('turn_start', {}))
-        await expect(page.locator('#nd-send')).to_have_text('Steer')
-        await page.locator('#nd-compose').fill('Prefer the smaller change.')
-        await page.locator('#nd-send').click()
+        await expect(page.locator('#send')).to_have_text('Steer')
+        await page.locator('#input').fill('Prefer the smaller change.')
+        await page.locator('#send').click()
         await expect(page.locator('#nd-status')).to_contain_text('Engine busy')
-        await expect(page.locator('#nd-compose')).to_have_value('Prefer the smaller change.')   # the draft stays
-        await page.locator('#nd-send').click()                                                    # the retry carries the same receipt id
-        await expect(page.locator('#nd-compose')).to_have_value('')
+        await expect(page.locator('#input')).to_have_value('Prefer the smaller change.')   # the draft stays
+        await page.locator('#send').click()                                                    # the retry carries the same receipt id
+        await expect(page.locator('#input')).to_have_value('')
         assert len(bodies) == 2 and bodies[0]['steering_id'] == bodies[1]['steering_id'], bodies
         assert re.fullmatch(r'[a-f0-9]{32}', bodies[0]['steering_id'])
         assert bodies[1]['steering_target'] == {'session_id': 'nested-test', 'turn': 3}
         assert [t for t, _, _ in s.steers] == ['Prefer the smaller change.'] and s.steers[0][2] == {'session_id': 'nested-test', 'turn': 3}
-        await page.locator('#nd-compose').fill('And test it.')                                    # a new draft: a new id
-        await page.locator('#nd-send').click()
-        await expect(page.locator('#nd-compose')).to_have_value('')
+        await page.locator('#input').fill('And test it.')                                    # a new draft: a new id
+        await page.locator('#send').click()
+        await expect(page.locator('#input')).to_have_value('')
         assert bodies[2]['steering_id'] != bodies[0]['steering_id']
         s.srv.bus.publish(Event('turn_end', {}))                                                  # the target dies with the turn
         s.srv.bus.publish(Event('turn_start', {}))
-        await page.locator('#nd-compose').fill('Third.')
-        await page.locator('#nd-send').click()
-        await expect(page.locator('#nd-compose')).to_have_value('')
+        await page.locator('#input').fill('Third.')
+        await page.locator('#send').click()
+        await expect(page.locator('#input')).to_have_value('')
         assert bodies[3]['delivery'] == 'steer' and bodies[3]['steering_target'] is None and s.steers[-1][2] is None
         assert s.errors == []

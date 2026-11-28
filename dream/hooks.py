@@ -49,13 +49,17 @@ def validate_spec(raw: Any) -> dict[str, Any]:
     if mode not in ("observe", "gate") or (mode == "gate" and set(events) != {"before_tool"}):
         raise ValueError("gate mode is only supported for before_tool")
     timeout = raw.get("timeout_s", 2.0)
-    if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= MAX_TIMEOUT_S:
+    if type(timeout) not in (int, float) or not 0 < timeout <= MAX_TIMEOUT_S or not math.isfinite(timeout):
         raise ValueError(f"timeout_s must be positive and at most {MAX_TIMEOUT_S}")
     cwd = raw.get("cwd")
     if not isinstance(cwd, str) or "\x00" in cwd or not Path(cwd).is_absolute():
         raise ValueError("cwd must be an explicit absolute directory")
+    try:
+        resolved_cwd = str(Path(cwd).resolve())
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("cwd must resolve to an accessible directory without symlink loops") from exc
     return {"name": name.casefold(), "command": list(command), "events": sorted(set(events)),
-            "mode": mode, "timeout_s": float(timeout), "cwd": str(Path(cwd).resolve())}
+            "mode": mode, "timeout_s": float(timeout), "cwd": resolved_cwd}
 
 
 def fingerprint(spec: dict[str, Any]) -> str:
@@ -178,7 +182,7 @@ async def _execute(spec: dict[str, Any], event: str, payload: bytes, timeout: fl
                 outcome.allowed = reply["decision"] == "continue"
                 outcome.status = "completed" if outcome.allowed else "denied"
                 outcome.reason = reply.get("reason", "")[:4096]
-            except (ValueError, UnicodeError):
+            except (ValueError, UnicodeError, RecursionError):
                 outcome.status = "error"
                 outcome.reason = "gate returned invalid JSON; expected decision continue or deny"
     except asyncio.TimeoutError:
@@ -233,7 +237,7 @@ async def run_hooks(event: str, payload: dict[str, Any] | None = None, *, budget
     """
     if event not in EVENTS:
         raise ValueError("unsupported hook event")
-    if type(budget_s) not in (float, int) or not math.isfinite(budget_s) or not 0 < budget_s <= MAX_EVENT_BUDGET_S:
+    if type(budget_s) not in (float, int) or not 0 < budget_s <= MAX_EVENT_BUDGET_S or not math.isfinite(budget_s):
         raise ValueError("invalid hook event budget")
     report = HookReport()
     try:

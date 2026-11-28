@@ -25,6 +25,7 @@
 }
 /* The Agents panel is the workers area nested.js renders; hidden while Workflows is shown. */
 #dream-nested-page .nd-main[hidden]{display:none}
+#dream-nested-page[data-nd-subview=workflows] .nd-top :is(.nd-maxw,.nd-pips,.nd-attn,.nd-lanes,.nd-grp){display:none}
 
 /* The Workflows panel: the workers area's grid cell, on whichever side the orchestrator is not (nested.css places
    .nd-main the same way); an empty state that says what, why and next. */

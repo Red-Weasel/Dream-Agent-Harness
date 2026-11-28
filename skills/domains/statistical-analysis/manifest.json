@@ -6,7 +6,7 @@
   "capabilities": [
     "run_bash",
     "chart_display_v0",
-    "see",
+    "view_image",
     "write_file"
   ]
 }

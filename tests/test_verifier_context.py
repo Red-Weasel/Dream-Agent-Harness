@@ -90,13 +90,19 @@ def test_optional_removal_preserves_note_provenance_and_prior_history():
 async def test_refusal_preserves_explicit_error_policy_and_current_request(report, prompt, policy):
     b = ready(window=2048, policy=policy, report=report)
     events = [e async for e in b.ask(prompt)]
-    assert b._client.payloads == []
-    # `error` is stop's old name (DREAM-175): it now ends the turn at the trigger, before the refusal would.
-    assert next(e.data for e in events if e.kind == 'result')['subtype'] == (
-        'context_stop' if policy == 'error' else 'context_overflow')
-    assert b.messages[-1]['content'] == prompt + '\n\n[id:m0001]'
+    result = next(e.data for e in events if e.kind == 'result')
     if policy == 'error':
-        assert b.messages[-2]['content'] == report
+        # `error` (stop's old name, DREAM-175) now reads as `compact`: an old saved launch must not disable
+        # recovery. The optional report is elided and the owner's request is sent whole, exactly once.
+        assert b._context_overflow == 'compact' and not result['is_error']
+        sent, = b._client.payloads
+        assert sent['messages'][-1] == {'role': 'user', 'content': prompt + '\n\n[id:m0001]'}
+        assert not any(m.get('name') == 'dream_verifier_report' for m in sent['messages'])
+        assert any('compacted context' in str(e.data) for e in events if e.kind == 'system')
+    else:
+        assert b._client.payloads == []
+        assert result['subtype'] == 'context_overflow'
+        assert b.messages[-1]['content'] == prompt + '\n\n[id:m0001]'
     assert b._pending_findings is None
 
 
@@ -144,13 +150,15 @@ async def test_salvage_cannot_elide_required_prior_user(size):
         assert answer == '' and b._client.posted == []
 
 
-async def test_council_projection_does_not_compact_existing_error_policy_verifier():
+async def test_council_projection_under_the_retired_error_word_elides_the_report_and_sends_the_request():
     from dream.core.council_context import Record, Transfer
     b = ready(window=2048, policy='error', report=FINDINGS + 'X' * 12000)
     record = Record('source', 3, 'council', '{"question":"q","advisors":[{"advisor":"codex","answer":"advice"}]}', 80)
     b.prepare_council_context(Transfer(consultations=(record,)))
     events = [e async for e in b.ask(REQUEST)]
-    assert b._client.payloads == []
-    assert b.messages[-2]['content'] == FINDINGS + 'X' * 12000
-    assert b.messages[-1]['content'] == REQUEST + '\n\n[id:m0001]'
+    # `error` reads as `compact` now: the oversized optional report is elided, not a reason to refuse.
+    sent, = b._client.payloads
+    assert sent['messages'][-1] == {'role': 'user', 'content': REQUEST + '\n\n[id:m0001]'}
+    assert not any(m.get('name') == 'dream_verifier_report' for m in sent['messages'])
+    assert not next(e.data for e in events if e.kind == 'result')['is_error']
     assert any('codex' in str(e.data) and 'omitted' in str(e.data) for e in events if e.kind == 'system')

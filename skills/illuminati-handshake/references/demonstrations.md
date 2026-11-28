@@ -6,7 +6,7 @@ capture, and reading or drafting never authorizes replay of the demonstrated wor
 
 Call `demonstration_list()` to locate existing recordings, then
 `demonstration_read(id, offset, limit)` to page metadata and sampled frame paths.
-Inspect selected frames with `see` before describing their contents. Frame paths
+Inspect selected frames with `view_image` before describing their contents. Frame paths
 are references, not observations by themselves. Sampling does not log keystrokes
 or prove which click caused a later screen; do not invent hidden actions.
 

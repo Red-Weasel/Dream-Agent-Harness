@@ -80,7 +80,8 @@ async def test_stop_and_permission_are_available_in_chat(chat):
     srv.bus.publish(Event('turn_start', {}))
     await expect(page.get_by_role('button', name='Stop', exact=True)).to_be_visible()
     await page.get_by_role('button', name='Stop', exact=True).click()
-    assert controls == [{'action': 'permission_mode_status'}, {'action': 'interrupt'}]
+    # (the Ctx Rewrite control under the composer reads its status too; that read is not Stop's doing)
+    assert [c for c in controls if c['action'] != 'context_management'] == [{'action': 'permission_mode_status'}, {'action': 'interrupt'}]
     pending = asyncio.create_task(srv.request_permission('run_bash', {'command': 'pwd'}, 'Run a command', {'y': 'Allow once', 'n': 'Deny'}))
     try:
         await expect(page.get_by_role('button', name='Allow once', exact=True)).to_be_visible()
@@ -189,7 +190,7 @@ async def test_skills_page_adds_to_draft_without_sending(chat):
     await page.get_by_role('button', name='Go to Skills', exact=True).click()
     await page.locator('#dream-skills-page .library-list [data-key=verifying]').click()   # DREAM-171: a row also has its preset toggle
     await expect(page.get_by_label('Skill Markdown', exact=True)).to_have_value('Full verification instructions.')
-    await page.get_by_role('button', name='Use in chat', exact=True).click()
+    await page.get_by_role('button', name='Draft a task', exact=True).click()
     await expect(page.locator('#input')).to_have_value('Use the verifying skill.')
     assert prompts == []
 

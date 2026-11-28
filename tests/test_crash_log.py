@@ -15,14 +15,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from dream.desktop import crash_log
 
 try:
-    from dream.desktop.window import DreamWindow, LOG_DIR
+    from dream.desktop.window import DreamWindow
 except (ImportError, ValueError):
     DreamWindow = None
 
@@ -117,9 +117,14 @@ MAIN_CHILD = r'''
 import sys, time
 sys.path.insert(0, sys.argv[2])
 from dream.desktop import window
+from dream.desktop import workspace_window   # before the stub below: it subclasses the real DreamWindow
 from gi.repository import GLib, Gtk
 Gtk.init_check = lambda argv: (True, argv)
 window.DreamWindow = lambda *a, **k: None
+workspace_window.WorkspaceWindow = lambda *a, **k: None   # the window main() builds by default
+# DREAM-693: main() exempts the window's own process group from the memory-pressure killer. This child runs in
+# the SUITE's process group, which is not a window's: that one step is off here (it has its own tests).
+window.crash_log_exempt_oomd = lambda: None
 if sys.argv[1] == 'hang':
     def stuck_in_c():
         print('ready', flush=True)
@@ -256,12 +261,42 @@ class WindowReportsTheCrash(unittest.TestCase):
         window.destroy.assert_called_once_with()
 
     def test_each_session_is_started_with_its_own_crash_file(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
         window = Mock(running=False, stopped=False, launch_request=Path('/tmp/request.json'), cwd='/tmp',
-                      python='python3', child_env=lambda: {})
+                      python='python3', child_env=lambda: {}, discovery=Path(scratch.name) / 'session.json')
         DreamWindow.start_terminal(window)
         env = window.terminal.spawn_async.call_args.args[3]
         self.assertIn(f'{crash_log.ENV}={window.crash_log}', env)
-        self.assertEqual(window.crash_log.parent, LOG_DIR)
+        from dream import config
+        self.assertEqual(window.crash_log.parent, config.LOG_DIR)     # the folder as it is now (DREAM-688)
+
+    def test_two_launches_in_the_same_second_get_a_crash_file_each(self):
+        """DREAM-693: the name was the time to the second, so a second launch truncated the first one's file."""
+        from dream.desktop import window as window_module
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        paths = []
+        with patch.object(window_module.time, 'strftime', return_value='20261120-070000'):
+            for _ in range(3):
+                window = Mock(running=False, stopped=False, launch_request=Path('/tmp/request.json'), cwd='/tmp',
+                              python='python3', child_env=lambda: {}, discovery=Path(scratch.name) / 'session.json')
+                DreamWindow.start_terminal(window)
+                paths.append(window.crash_log)
+        self.assertEqual(len(set(paths)), 3)
+        self.assertTrue(all(path.name.startswith('session-crash-20261120-070000-') for path in paths))
+
+    def test_the_crash_file_goes_to_the_log_folder_as_it_is_now(self):
+        """DREAM-688: the window read the folder once at import, so a redirect made later did not reach it."""
+        from dream import config
+        with tempfile.TemporaryDirectory() as scratch, patch.object(config, 'LOG_DIR', Path(scratch) / 'logs'):
+            window = Mock(running=False, stopped=False, launch_request=Path('/tmp/request.json'), cwd='/tmp',
+                          python='python3', child_env=lambda: {}, discovery=Path(scratch) / 'session.json')
+            (Path(scratch) / 'close-intent.json').write_text('{"save": true}')    # an earlier session's answer
+            DreamWindow.start_terminal(window)
+            self.assertFalse((Path(scratch) / 'close-intent.json').exists())      # DREAM-687: cleared at each start
+            self.assertEqual(window.crash_log.parent, Path(scratch) / 'logs')
+            self.assertTrue((Path(scratch) / 'logs').is_dir())
 
 
 if __name__ == '__main__':

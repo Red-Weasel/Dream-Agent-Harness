@@ -19,6 +19,8 @@ from test_nested_view import open_nested, studio  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 KEY = 'nested.max_agents'
+IDENTITY = {'workspace': None, 'session_id': 'nested-test', 'settings_session_kind': 'running'}
+FENCE = {'expected_workspace': None, 'expected_session_id': 'nested-test'}
 BAD = 'nested.max_agents must be a whole number of 1 or more, or empty for no limit.'
 HINT = 'How many sub-agents may run at the same time. Extra agents wait in line and start when one finishes. Empty means no limit.'
 HELP = 'Max agents: how many sub-agents run at once; the rest wait in line. Empty: no limit.'
@@ -31,7 +33,7 @@ def view(value, help_text=None, edit=True, locked=None):
            'edit': {'kind': 'number', 'min': 1, 'value': value} if edit else None, 'locked': locked}
     if help_text:
         row['help'] = help_text
-    return {'sections': [{'id': 'lanes', 'title': 'Engine lanes', 'intro': '', 'rows': [{'key': 'engine.parallel', 'value': 4}]},
+    return {**IDENTITY, 'sections': [{'id': 'lanes', 'title': 'Engine lanes', 'intro': '', 'rows': [{'key': 'engine.parallel', 'value': 4}]},
                          {'id': 'workers', 'title': 'Workers', 'intro': '', 'rows': [row]}]}
 
 
@@ -51,6 +53,7 @@ async def scripted(s, bodies, state, hold=None):
             await route.fulfill(status=200, json={'ok': True, 'result': view(state['value'], state.get('help'))})
             return
         if body['action'] == 'settings_save':
+            assert {key: body[key] for key in FENCE} == FENCE
             if hold is not None:
                 await hold.wait()
             if state.get('refuse'):
@@ -84,7 +87,7 @@ async def test_the_field_reads_the_setting_and_saves_only_what_the_server_answer
         await field.press('Enter')
         await expect(field).to_have_attribute('aria-busy', 'true')
         await expect(field).to_have_value('10')                                             # what was typed, while it is on its way
-        assert bodies[-1] == {'action': 'settings_save', 'key': KEY, 'value': 10, 'scope': 'global'}
+        assert bodies[-1] == {'action': 'settings_save', 'key': KEY, 'value': 10, 'scope': 'global', **FENCE}
         hold.set()
         await expect(field).not_to_have_attribute('aria-busy', 'true')
         await expect(field).to_have_value('10')
@@ -199,7 +202,7 @@ async def test_without_the_setting_there_is_no_field_and_a_failed_read_is_said(s
         async def handle(route, request):
             body = request.post_data_json
             if body['action'] == 'settings_get':
-                await route.fulfill(status=200, json={'ok': True, 'result': {'sections': [{'id': 'lanes', 'rows': []}]}})
+                await route.fulfill(status=200, json={'ok': True, 'result': {**IDENTITY, 'sections': [{'id': 'lanes', 'rows': []}]}})
                 return
             await route.fulfill(status=200, json={'ok': True, 'result': {}})
         await s.page.route('**/api/control', handle)
@@ -265,7 +268,7 @@ async def test_the_field_shows_what_dream_answered_not_what_it_asked(studio):  #
         await field.fill('16')
         await field.press('Enter')
         await expect(field).to_have_value('11')
-        assert bodies[-1] == {'action': 'settings_save', 'key': KEY, 'value': 16, 'scope': 'global'} and s.errors == []
+        assert bodies[-1] == {'action': 'settings_save', 'key': KEY, 'value': 16, 'scope': 'global', **FENCE} and s.errors == []
 
 
 async def test_a_good_read_clears_an_old_failed_read(studio):  # noqa: F811
@@ -397,7 +400,7 @@ async def test_a_long_reason_wraps_on_its_own_line_and_keeps_the_field_whole(stu
         async def handle(route, request):
             body = request.post_data_json
             if body['action'] == 'settings_get':
-                await route.fulfill(status=200, json={'ok': True, 'result': {'ok': False, 'error': reason, 'sections': []}})
+                await route.fulfill(status=200, json={'ok': True, 'result': {**IDENTITY, 'ok': False, 'error': reason, 'sections': []}})
                 return
             await route.fulfill(status=200, json={'ok': True, 'result': {}})
         await s.page.route('**/api/control', handle)
@@ -432,7 +435,7 @@ async def real_route(tmp_path, monkeypatch):
     monkeypatch.delenv('DREAM_DESKTOP_SESSION_FILE', raising=False)
     app = App(provider='machx', workspace=tmp_path)
     srv = StudioServer(EventBus(), on_prompt=lambda *_: None, on_control=app._runtime_control,
-                       session={'provider': 'MachX', 'model': 'fixture', 'session_id': 'cap-real', 'lanes': None})
+                       session={'provider': 'MachX', 'model': 'fixture', 'workspace': str(tmp_path), 'session_id': None, 'lanes': None})
     url = await srv.start()
     try:
         async with async_playwright() as p:
@@ -462,13 +465,11 @@ async def type_and_await_save(page, field, text):
 
 
 async def max_agents_row(app):
-    """The real view's nested.max_agents row, or a skip: the setting is the settings branch's (merged by the lead)."""
+    """DREAM-340 exposes the Lucid Dream control through the relocated settings row."""
     answer = await app._runtime_control({'action': 'settings_get'})
-    for section in answer.get('sections') or []:
-        for row in section.get('rows') or []:
-            if row.get('key') == KEY:
-                return row
-    pytest.skip("nested.max_agents is not in this tree's settings view yet (the settings branch adds it)")
+    assert KEY in answer['relocated'], answer
+    assert KEY not in {row['key'] for section in answer['sections'] for row in section['rows']}
+    return answer['relocated'][KEY]
 
 
 @pytest.mark.parametrize('case', list(UNUSABLE))
@@ -530,9 +531,12 @@ async def test_a_save_in_the_settings_dialog_reaches_the_field(tmp_path, monkeyp
         await s.page.locator('#dream-nav-nested').click()
         field = s.page.get_by_label('Max agents', exact=True)
         await expect(field).to_have_value('')
-        await s.page.locator('#nd-menu summary').click()          # Controls is in the column's More menu here (DREAM-239)
-        await s.page.locator('#nd-menu [data-proxy="dream-controls-open"]').click()
-        await s.app._runtime_control({'action': 'settings_save', 'key': KEY, 'value': 2, 'scope': 'global'})
+        # DREAM-340 uses one Settings destination; Escape returns to Lucid Dream.
+        await s.page.locator('#dream-nav-settings').click()
+        identity = await s.app._runtime_control({'action': 'settings_get'})
+        await s.app._runtime_control({'action': 'settings_save', 'key': KEY, 'value': 2, 'scope': 'global',
+                                      'expected_workspace': identity['workspace'],
+                                      'expected_session_id': identity['session_id']})
         await s.page.keyboard.press('Escape')
         await expect(s.page.locator('#dream-controls')).to_be_hidden()
         await expect(field).to_have_value('2')

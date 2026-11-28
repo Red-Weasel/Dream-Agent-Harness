@@ -10,14 +10,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
+from claude_agent_sdk import SdkMcpTool
 
 from .. import __version__, config, extensions, presets
 from ..core import policy
+from ..core.sdk_mcp_server import create_sdk_mcp_server
+from ..core.tool_validation import copy_external_marker
 from . import (
+    agent_tools,
     artifact_tools,
+    automation_tools,
     checkpoint_tools,
     computer_tools,
+    craft_tools,
+    design_tools,
     installed_skill_tools,
     library_tools,
     memory_file_tools,
@@ -28,8 +34,10 @@ from . import (
     export_tools,
     github_tools,
     project,
+    program_tools,
     questions,
     ram_tools,
+    sandman_tools,
     skill_tools,
     starters,
     studio,
@@ -39,13 +47,26 @@ from . import (
     widgets,
 )
 
+PERSISTENT_MEMORY_TOOLS = frozenset(t.name for t in (
+    memory_tools.remember, memory_tools.recall, memory_tools.forget,
+    memory_tools.recall_sessions, memory_tools.read_session, project.project_note,
+    *memory_file_tools.MEMORY_FILE_TOOLS, *skill_tools.SKILL_TOOLS, *task_tools.TASK_TOOLS,
+))
+
+
 # The tools that ship with Dream.
 _BASE_TOOLS: list[SdkMcpTool] = [
+    *program_tools.PROGRAM_TOOLS,
+    *agent_tools.AGENT_TOOLS,
+    *sandman_tools.SANDMAN_TOOLS,       # DREAM-739
     *artifact_tools.ARTIFACT_TOOLS,
+    *design_tools.DESIGN_TOOLS,
+    *automation_tools.AUTOMATION_TOOLS,
     web.web_search,
     web.browse,
     *computer_tools.COMPUTER_TOOLS,
-    vision.see,
+    *craft_tools.CRAFT_TOOLS,
+    vision.view_image,
     memory_tools.remember,
     memory_tools.recall,
     memory_tools.forget,
@@ -185,14 +206,18 @@ def build(
     annotate: Callable[[str, Path], str | None] | None = None,
     extra_tools: list[SdkMcpTool] | None = None,
     wrap_tool: Callable[[SdkMcpTool], SdkMcpTool] | None = None,
+    exclude: frozenset[str] = frozenset(),
+    ask_readers: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Build the MCP server. ``annotate(name, file)`` may return a provenance note to
     append to a custom tool's description — the staleness signal lives exactly where
     the model decides whether to reach for the tool. ``extra_tools`` are session-scoped
-    tools (e.g. the MoE council tools) added on top of the base + custom set.
+    tools (the native, capability and MCP tools) added on top of the base + custom set.
     ``wrap_tool`` binds engine/session middleware to each extension-guarded tool
-    before it reaches either the SDK MCP server or a non-SDK backend. Returns
-    dict with server config, tool ids, and warnings."""
+    before it reaches either the SDK MCP server or a non-SDK backend. ``exclude``
+    leaves tools out by name and ``ask_readers`` keeps read-only tools out of the
+    pre-approved list so they reach the permission callback (a bot session,
+    DREAM-300). Returns dict with server config, tool ids, and warnings."""
     from .session_tools import SESSION_TOOLS, enabled as linked_session_enabled
     base_tools = _BASE_TOOLS + (SESSION_TOOLS if linked_session_enabled() else [])
     _SOURCE.clear()
@@ -243,7 +268,8 @@ def build(
     # its instructions send it to both, and a preset that dropped the board left "@everyone, post to the board" stuck.
     linked_names = ({t.name for t in SESSION_TOOLS} | {t.name for t in ram_tools.RAM_TOOLS}
                     if linked_session_enabled() else set())
-    tools = [extensions.guard_tool(t) for t in catalog if t.name in linked_names or presets.keeps_tool(t, preset)]
+    tools = [extensions.guard_tool(t) for t in catalog
+             if (t.name in linked_names or presets.keeps_tool(t, preset)) and t.name not in exclude]
     # The intent boundary is inside Engine permission and hook middleware:
     # rejected attempts must never be reported as actual handler execution.
     from ..core.task_checkpoints import wrap_tool as checkpoint_tool
@@ -259,6 +285,7 @@ def build(
             for attr in ("_dream_extension_id", "_dream_plugin_id", "_dream_mcp_server", "_dream_source_path", "_dream_module_sha256", "_dream_extension_guard"):
                 if hasattr(tool, attr):
                     setattr(wrapped, attr, getattr(tool, attr))
+            copy_external_marker(tool, wrapped)
             wrapped_tools.append(wrapped)
         tools = wrapped_tools
     server = create_sdk_mcp_server(config.MCP_SERVER_NAME, config.__dict__.get("VERSION", __version__), tools)
@@ -272,7 +299,7 @@ def build(
     exempt_tool_ids = [
         config.tool_id(t.name)
         for t in tools
-        if policy.capability(t.name) in policy.AUTO_CAPS
+        if policy.capability(t.name) in policy.AUTO_CAPS and t.name not in ask_readers
     ]
     return {
         "server": server,

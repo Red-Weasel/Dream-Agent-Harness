@@ -603,10 +603,17 @@ ONE_LANE = ("One subagent runs at a time on this engine; send as many task calls
             "turn and start as others finish.")
 AT_ONCE = ("Up to {n} subagents run at once on this engine; send as many task calls as the job needs: the rest wait "
            "their turn and start as others finish.")
+# The sentence that sends an agent the owner names, or another provider he asks for, to agent_start (DREAM-785; it
+# was "an explicitly requested different provider" only, and the model started task's built-in researcher when the
+# owner asked for his Researcher).
+ROUTING = ("It stays on the current provider/account. "
+           'When the owner names one of their saved agents ("have the Verifier check this") or asks for another '
+           "provider (Claude, Grok, Gemini, Codex), that is agent_start, not task: agent_catalog lists them and "
+           "agent_wait gets the result. ")
 TODAYS_TASK = ("Delegate a scoped, self-contained subtask to a specialist subagent that runs in its OWN isolated "
-               "context on this engine and returns a summary. " + ONE_LANE + " Use this "
-               "to keep your own context clean on repetitive or research-heavy work — the subagent does the messy "
-               "gathering and hands back only the result.\nAvailable subagents:\n- researcher: research")
+               "context on this engine and returns a summary. " + ROUTING + ONE_LANE + " Use it "
+               "to keep your own context clean on repetitive or research-heavy work: the subagent gathers and "
+               "hands back only the result.\nAvailable subagents:\n- researcher: research")
 TODAYS_DELEGATING = "Subagents run one at a time on this engine, not in parallel."
 
 
@@ -1025,7 +1032,11 @@ def test_v41_keeps_images_on_lanes_when_its_server_says_they_are_ready():
     assert off["enabled"] is False and off["source"].endswith("not ready: vision is disabled (IE_DS41_VISION=0)")
     forced = session_vision(MACHX, SimpleNamespace(vision=True, vision_helper=None), MODEL, capabilities=V41_SEES,
                             props={"vision": READY, "total_slots": 2})
-    assert forced == {"state": "on", "enabled": True, "source": "Profile setting"}
+    # A profile On no longer overrides a MachX server: where the server reports readiness, its word is the source.
+    assert forced == {"state": "on", "enabled": True, "source": "The model server reports image input is ready"}
+    vetoed = session_vision(MACHX, SimpleNamespace(vision=True, vision_helper=None), MODEL, capabilities=V41_SEES,
+                            props={"vision": {"ready": False, "reason": "tower not loaded"}, "total_slots": 2})
+    assert vetoed["enabled"] is False and vetoed["source"].endswith("not ready: tower not loaded")
 
 
 @pytest.mark.parametrize("answer, says", [(READY, "MachX takes images at parallel 1 only"),
@@ -1051,8 +1062,8 @@ def test_a_model_dream_cannot_name_sends_no_images_on_lanes(capabilities):
     assert decision["enabled"] is False and "parallel 1 only" in decision["source"]
 
 
-@pytest.mark.parametrize("architecture", ["mimo_v2", "qwen4exp", "deepseek4", None])
-def test_every_model_but_v41_sends_no_images_on_sixteen_lanes(architecture):
+@pytest.mark.parametrize("architecture", ["mimo_v2", "deepseek4", None])
+def test_every_model_but_v41_and_flash_next_sends_no_images_on_sixteen_lanes(architecture):
     """DREAM-201: the engine serves images at --parallel 1 only on MiMo-V2.6, Qwen3.8-Flash and DeepSeek-V4-Flash
     (engine README, "Images at --parallel > 1"); DeepSeek-V4.1 serves them on its lanes. The lanes rule is one
     exception (LANE_IMAGE_ARCHITECTURES) against every other architecture, at 16 lanes as at 2: the header's decision
@@ -1068,6 +1079,10 @@ def test_every_model_but_v41_sends_no_images_on_sixteen_lanes(architecture):
     assert forced["enabled"] is False
     assert lanes_refuse_images(props, V41_SEES) is None
     assert session_vision(MACHX, None, MODEL, capabilities=V41_SEES, props=props)["enabled"] is True
+    # DREAM-438: Qwen3.8-Flash-Next takes images on its lanes (engine v0.2.33+), like V4.1.
+    flash_next = {**SEES, "architecture": "qwen4exp"}
+    assert lanes_refuse_images(props, flash_next) is None
+    assert session_vision(MACHX, None, MODEL, capabilities=flash_next, props=props)["enabled"] is True
 
 
 async def test_a_connected_v41_backend_with_lanes_keeps_images(lanes_engine, leases):

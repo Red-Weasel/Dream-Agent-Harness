@@ -1,0 +1,60 @@
+/* DREAM-697: the coding quiz card in Lucid Dream's Evaluations. Its own block: nothing here sizes or moves anything
+   outside the card. DREAM-717: the DeepSWE benchmark's card (#ds-card) and chip share every rule. */
+:is(#qz-card,#ds-card){display:grid;gap:12px;margin:14px 0 22px;padding:16px 18px;border:1px solid rgba(255,255,255,.12);border-radius:14px;background:rgba(255,255,255,.03);max-width:980px;min-width:0}
+:is(#qz-card,#ds-card) .qz-head{display:flex;align-items:center;gap:14px;min-width:0}
+:is(#qz-card,#ds-card) .qz-what{display:grid;gap:2px;flex:1 1 auto;min-width:0}
+:is(#qz-card,#ds-card) .qz-what strong{font-size:16px}
+:is(#qz-card,#ds-card) .qz-line{opacity:.75;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+:is(#qz-card,#ds-card) .qz-run,:is(#qz-card,#ds-card) .qz-stop{appearance:none;display:inline-flex;align-items:center;justify-content:center;flex:none;min-width:96px;height:38px;padding:0 20px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(120,90,255,.28);color:inherit;font:inherit;font-weight:600;cursor:pointer}
+:is(#qz-card,#ds-card) .qz-run:disabled{opacity:.45;cursor:default}
+:is(#qz-card,#ds-card) .qz-stop{background:transparent}
+:is(#qz-card,#ds-card) .qz-options summary,:is(#qz-card,#ds-card) .qz-problems>summary{cursor:pointer;opacity:.8;font-size:13px}
+:is(#qz-card,#ds-card) .qz-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px 16px;margin-top:10px}
+:is(#qz-card,#ds-card) .qz-field{display:grid;gap:4px;font-size:12px;opacity:.9}
+:is(#qz-card,#ds-card) .qz-field input:not([type=checkbox]){height:30px;padding:0 8px;border-radius:8px;border:1px solid rgba(255,255,255,.18);background:rgba(0,0,0,.25);color:inherit;font:inherit;min-width:0}
+:is(#qz-card,#ds-card) .qz-field input[type=checkbox]{appearance:auto;justify-self:start;width:16px;height:16px;min-width:0;margin:0;padding:0}
+:is(#qz-card,#ds-card) .qz-note{margin:0;font-size:13px;color:#f5c56a}
+:is(#qz-card,#ds-card) .qz-progress{display:grid;gap:6px;font-size:13px}
+:is(#qz-card,#ds-card) .qz-progress progress{width:100%;height:8px}
+:is(#qz-card,#ds-card) .qz-score{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 16px}
+:is(#qz-card,#ds-card) .qz-score strong{font-size:28px;line-height:1.1}
+:is(#qz-card,#ds-card) .qz-up{color:#79dca6}
+:is(#qz-card,#ds-card) .qz-down{color:#f16c7f}
+:is(#qz-card,#ds-card) .qz-same{opacity:.75}
+:is(#qz-card,#ds-card) .qz-meta{opacity:.65;font-size:12px}
+:is(#qz-card,#ds-card) .qz-areas{display:grid;gap:6px;margin:12px 0 10px;max-width:560px}
+:is(#qz-card,#ds-card) .qz-area{display:grid;grid-template-columns:150px 1fr 64px;align-items:center;gap:10px;font-size:13px}
+:is(#qz-card,#ds-card) .qz-area meter{width:100%;height:10px}
+:is(#qz-card,#ds-card) .qz-area span:last-child{text-align:right;opacity:.8}
+:is(#qz-card,#ds-card) .qz-problem{margin:6px 0 0 4px;font-size:13px}
+:is(#qz-card,#ds-card) .qz-problem summary{cursor:pointer}
+:is(#qz-card,#ds-card) .qz-pass summary{color:#79dca6}
+:is(#qz-card,#ds-card) .qz-fail summary{color:#f16c7f}
+:is(#qz-card,#ds-card) .qz-detail{margin:4px 0 0 18px;opacity:.85;white-space:pre-wrap;overflow-wrap:anywhere}
+:is(#qz-card,#ds-card) .qz-link{margin:6px 0 0 18px;padding:0;border:0;background:none;color:inherit;font:inherit;text-decoration:underline;opacity:.75;cursor:pointer}
+:is(#qz-card,#ds-card) .qz-transcript{margin:6px 0 0 18px;max-height:320px;overflow:auto;font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere;background:rgba(0,0,0,.3);padding:8px;border-radius:8px}
+:is(#qz-card,#ds-card) .qz-past,:is(#qz-card,#ds-card) .qz-versus{display:grid;gap:4px;font-size:13px}
+:is(#qz-card,#ds-card) .qz-run-row{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;cursor:pointer;margin:0;padding:0}
+:is(#qz-card,#ds-card) .qz-run-row input{appearance:auto;flex:none;width:16px;height:16px;min-width:0;margin:0;padding:0}
+:is(#qz-card,#ds-card) .qz-run-row span{flex:1 1 auto;text-align:left}
+:is(#qz-card,#ds-card) .qz-versus{padding-top:8px;border-top:1px solid rgba(255,255,255,.1)}
+:is(#qz-card,#ds-card) .qz-versus p{margin:0}
+/* DREAM-699: what is working, and for how long; the way to the cards; the quiz's place in the workers' bar. */
+:is(#qz-card,#ds-card) .qz-hint{margin:0;font-size:13px;opacity:.8}
+:is(#qz-card,#ds-card) .qz-progress-top{display:flex;align-items:center;gap:12px;min-width:0}
+:is(#qz-card,#ds-card) .qz-progress-top span{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+:is(#qz-card,#ds-card) .qz-watch{appearance:none;flex:none;height:28px;padding:0 14px;border-radius:999px;border:1px solid rgba(255,255,255,.22);background:transparent;color:inherit;font:inherit;font-size:12px;cursor:pointer}
+:is(#qz-card,#ds-card) .qz-live{display:grid;gap:3px;max-height:180px;overflow:auto;font-size:12px;font-variant-numeric:tabular-nums}
+:is(#qz-card,#ds-card) .qz-live-row{opacity:.7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+:is(#qz-card,#ds-card) .qz-live-row.qz-going{opacity:1;color:#79dca6}
+:is(#qz-card,#ds-card) .qz-skip summary{opacity:.6}
+:is(#qz-chip,#ds-chip){white-space:nowrap;font-variant-numeric:tabular-nums}
+:is(#qz-chip,#ds-chip)[hidden]{display:none}
+/* DREAM-702: a finished problem's line says how it went. */
+:is(#qz-card,#ds-card) .qz-live-row.qz-row-pass{opacity:1;color:#8ff0b8}
+:is(#qz-card,#ds-card) .qz-live-row.qz-row-fail{opacity:1;color:#ffb3bb}
+/* DREAM-710: where the quiz runs, the model and its effort: always in view */
+:is(#qz-card,#ds-card) .qz-pick{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px 16px}
+:is(#qz-card,#ds-card) .qz-field[hidden]{display:none}
+:is(#qz-card,#ds-card) .qz-field select{appearance:auto;height:32px;padding:0 8px;border-radius:8px;border:1px solid rgba(255,255,255,.18);background:rgba(0,0,0,.25);color:inherit;font:inherit;min-width:0;width:100%}
+:is(#qz-card,#ds-card) .qz-field select:disabled{opacity:.55}

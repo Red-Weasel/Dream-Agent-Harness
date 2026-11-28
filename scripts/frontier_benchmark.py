@@ -191,10 +191,9 @@ def _tools_for(config_id) -> None:
     from dream.tools import registry
     from dream.tools.capability_tools import CAPABILITY_TOOLS
     from dream.tools.demonstration_tools import DEMONSTRATION_TOOLS
-    from dream.tools.moe_tools import moe_tools
     from dream.tools.native import NATIVE_TOOLS
     wanted = {tool.name: tool.name in FILE_READERS
-              for tool in [*registry._BASE_TOOLS, *NATIVE_TOOLS, *DEMONSTRATION_TOOLS, *CAPABILITY_TOOLS, *moe_tools()]}
+              for tool in [*registry._BASE_TOOLS, *NATIVE_TOOLS, *DEMONSTRATION_TOOLS, *CAPABILITY_TOOLS]}
     wanted["delegate_local"] = config_id == "b"
     for name, on in wanted.items():
         if extensions.is_enabled(f"tool:{name}") != on:

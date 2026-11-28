@@ -6,6 +6,7 @@ from playwright.async_api import expect
 
 from test_deepsleep_channel_ui import channel_setup
 from test_deepsleep_ui import board_page  # noqa: F401  (the fixture)
+from deepsleep_display import close_message_label, display, message_label, set_display, sync_workspace  # noqa: F401
 
 
 async def test_board_posts_tasks_and_direct_messages_look_distinct_and_read_in_time_order(board_page):
@@ -20,7 +21,7 @@ async def test_board_posts_tasks_and_direct_messages_look_distinct_and_read_in_t
          'receipts': [], 'trimmed': False, 'at': now - 60, 'direct': False},
         {'id': 'direct-1', 'source': 'node-1', 'targets': ['node-2'], 'text': 'Work with me on the cache key.',
          'state': 'completed', 'receipts': [], 'trimmed': False, 'at': now - 10, 'direct': True}]
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync_workspace(page)
     history = page.locator('.ds-channel-history')
     await expect(history.locator('.ds-channel-board')).to_contain_text('Board · Claude')
     await expect(history.locator('.ds-channel-board')).to_contain_text('Tests are red on main')
@@ -39,6 +40,6 @@ async def test_a_message_with_no_mention_posts_to_the_board_and_sends_no_task(bo
     await expect(draft).to_have_value('')
     assert api.calls[-1] == {'action': 'board_post', 'text': 'Heads up: the deploy is frozen until noon.'}
     await expect(page.locator('.ds-channel-board')).to_contain_text('Board · You')
-    await expect(page.locator('.ds-channel-status')).to_contain_text('Posted to the board')
+    await expect(page.locator('.ds-channel-status')).to_contain_text('Posted to this repository’s board')   # and says who does not get it
     assert not [c for c in api.calls if c['action'] in ('channel_send', 'send')]
     assert not errors

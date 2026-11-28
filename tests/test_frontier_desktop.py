@@ -18,20 +18,34 @@ class NativeFrontiers(unittest.TestCase):
         window.frontier_logins=window.frontier_buttons.copy()
         window.frontier_users={key:Mock() for key in window.frontier_buttons}
         window._trusted_studio_document.return_value=trusted
+        # The real Accounts opener on the stand-in: an account button opens the shared Accounts page.
+        window.open_accounts=lambda: DreamWindow.open_accounts(window)
+        window._open_startup_settings.return_value=True
         return window
 
     def test_invalid_target_and_untrusted_document_execute_nothing(self):
-        for action,key,trusted in [('login','gemini',True),('shell','codex',True),('toggle','codex',True),('login','codex',False)]:
-            window=self.window(trusted)
+        for action,key in [('login','gemini'),('shell','codex'),('toggle','codex')]:
+            window=self.window(True)
             self.assertFalse(DreamWindow._frontier_action(window,action,key,True))
             window.studio.run_javascript.assert_not_called()
+            window._open_startup_settings.assert_not_called()
+        # A real button on an untrusted document: the native settings screen opens; nothing runs in the page.
+        window=self.window(False)
+        self.assertTrue(DreamWindow._frontier_action(window,'login','codex',True))
+        window.studio.run_javascript.assert_not_called()
+        window._open_startup_settings.assert_called_once_with()
+        self.assertTrue(window._accounts_requested)
 
     def test_gemini_login_dispatches_only_antigravity_without_commands_or_credentials(self):
         window=self.window()
+        self.assertFalse(DreamWindow._frontier_action(window,'login','gemini'))      # only Dream's own key is a button
+        window.studio.run_javascript.assert_not_called()
         self.assertTrue(DreamWindow._frontier_action(window,'login','antigravity'))
+        window.studio.run_javascript.assert_called_once()
         script=window.studio.run_javascript.call_args.args[0]
-        self.assertIn('dream:frontier-login',script)
-        self.assertIn('"provider": "antigravity"',script)
+        # The shared Accounts page opens: one fixed script, with no provider, command or credential in it.
+        self.assertEqual(script,'window.DreamAccounts?.open();')
+        self.assertNotIn('antigravity',script)
         self.assertNotIn('gemini',script)
         self.assertNotIn('auth',script)
         self.assertNotIn('token',script)
@@ -84,7 +98,7 @@ class NativeFrontiers(unittest.TestCase):
             pill,username=row.get_children()
             names.append(pill.get_accessible().get_name())
             self.assertFalse(isinstance(pill,Gtk.ToggleButton))
-            self.assertFalse(pill.get_sensitive())
+            self.assertTrue(pill.get_sensitive())       # usable at once: opening Accounts needs no sign-in state
             self.assertGreaterEqual(row.get_margin_top()+row.get_margin_bottom(),10)
             self.assertTrue(pill.get_style_context().has_class('frontier-pill'))
             self.assertTrue(window.frontier_knobs[key].get_style_context().has_class('account-unknown'))

@@ -116,7 +116,7 @@ async def test_learn_authors_reopens_and_reuses_real_evidence(controls, recordin
     _, page, api, url, errors = controls
     api.learning['demonstrations'] = [{'id':'demo-evidence', 'name':'Synthetic editor', 'status':'ready',
                                       'frames':[{'file':'frames/00001.jpg','seconds':0}]}]
-    await open_controls(page, url, 'Learn')
+    await open_controls(page, url, 'Learning')
     await page.get_by_role('button', name='Annotate evidence').click()
     await page.wait_for_function("document.querySelector('#dc-evidence-image')?.naturalWidth === 32")
     await page.locator('#dc-evidence-app').fill('Example editor')
@@ -168,7 +168,7 @@ async def test_late_draft_review_cannot_replace_new_evidence_editor(controls, re
         await release.wait()
         await route.fulfill(json={'body':'An earlier skill draft'})
     await page.route('**/api/learning/demo-evidence/draft', delayed)
-    await open_controls(page, url, 'Learn')
+    await open_controls(page, url, 'Learning')
     try:
         await page.get_by_role('button', name='Review skill draft', exact=True).click()
         await asyncio.wait_for(entered.wait(), 2)
@@ -199,7 +199,7 @@ async def test_pending_evidence_save_locks_event_navigation_and_preserves_fields
         await release.wait()
         await route.continue_()
     await page.route('**/api/learning/demo-evidence/evidence', delayed)
-    await open_controls(page, url, 'Learn')
+    await open_controls(page, url, 'Learning')
     await page.get_by_role('button', name='Annotate evidence').click()
     await page.locator('#dc-evidence-action').fill('First action')
     try:

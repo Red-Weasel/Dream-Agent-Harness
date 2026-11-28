@@ -18,7 +18,7 @@ from test_cache_friendly_head import FakeEngine, backend, tool, turn
 
 VERIFIER = SimpleNamespace(name="verifier", description="Page verifier. Checks the delivered page.",
                            prompt="VERIFIER PROMPT",
-                           tool_names=("show_html", "get_webview_logs", "save_screenshot", "see", "eval_js"))
+                           tool_names=("show_html", "get_webview_logs", "save_screenshot", "view_image", "eval_js"))
 DONE = {"calls": [("done", {"path": "page.html"})]}
 SHIPPED = {"text": "Shipped the page."}
 FINDING = "The header overlaps the canvas at 1280px."
@@ -26,7 +26,9 @@ CHECKS = [{"calls": [("get_webview_logs", {})]}, {"text": FINDING}]
 
 
 def props(slots=None, n_ctx=200_000):
-    out = {"default_generation_settings": {"n_ctx": n_ctx}, "total_slots": 1}
+    # An engine that sees: its own word decides whether view_image is offered (DREAM-096), and the page
+    # verifier is not sent without it.
+    out = {"default_generation_settings": {"n_ctx": n_ctx}, "total_slots": 1, "vision": {"ready": True}}
     if slots is not None:
         out["prompt_cache_slots"] = slots
     return out
@@ -34,7 +36,7 @@ def props(slots=None, n_ctx=200_000):
 
 async def page_backend(engine, *, model="m"):
     tools = [tool("done", "clean"), tool("show_html", "shown"), tool("get_webview_logs", "no console errors"),
-             tool("save_screenshot", "saved shot.png"), tool("see", "one image", images=1), tool("eval_js", "42")]
+             tool("save_screenshot", "saved shot.png"), tool("view_image", "one image", images=1), tool("eval_js", "42")]
     b = backend(engine, tools=tools, subagents={"verifier": VERIFIER}, model=model, multimodal=True)
     b.n_ctx = await b._probe_n_ctx()          # what connect() does: /props into the backend
     return b
@@ -108,7 +110,7 @@ async def test_the_default_table_is_for_machx_only():
     unknown; its verifier runs as a separate conversation, as every verifier did before."""
     engine = FakeEngine(lead=[DONE, SHIPPED], side=list(CHECKS), props=props())
     tools = [tool("done", "clean"), tool("show_html", "shown"), tool("get_webview_logs", "no console errors"),
-             tool("save_screenshot", "saved shot.png"), tool("see", "one image", images=1), tool("eval_js", "42")]
+             tool("save_screenshot", "saved shot.png"), tool("view_image", "one image", images=1), tool("eval_js", "42")]
     b = backend(engine, tools=tools, subagents={"verifier": VERIFIER}, model="MiMo-V2.6-Flash-RL-UNCENSORED",
                 key="openai", base_url="http://127.0.0.1:8080/v1", multimodal=True)
     b._coordination_override = _NoLease()

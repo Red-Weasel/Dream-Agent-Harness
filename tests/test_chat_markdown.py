@@ -125,7 +125,10 @@ async def test_code_block_has_language_and_copy(chat):
     await expect(blocks.nth(1).locator('.codehead .codelang')).to_have_text('text')                  # "text" when none is given
     for i in range(3):
         await expect(blocks.nth(i).get_by_role('button', name='Copy', exact=True)).to_be_visible()
-        head, pre = await blocks.nth(i).locator('.codehead').bounding_box(), await blocks.nth(i).locator('pre').bounding_box()
+        # both boxes at one moment: a new message eases into place, so two separate readings differ by its movement
+        head, pre = await blocks.nth(i).evaluate("""b => ['.codehead', 'pre'].map(s => { const r = b.querySelector(s).getBoundingClientRect();
+            return {y: r.y, height: r.height}; })""")
+        assert head['height'] >= 30 and pre['height'] >= 30, (head, pre)
         assert head['y'] + head['height'] <= pre['y'] + 0.5, (head, pre)                              # the header sits above the code
     assert await blocks.nth(0).locator('pre code').evaluate('e => e.textContent') == CODE
     assert await blocks.nth(2).locator('pre').evaluate('e => e.scrollWidth > e.clientWidth + 50')    # a long line scrolls inside the block

@@ -1,0 +1,154 @@
+/* DREAM-780: the Agents page. The saved agents on the left, one agent's settings on the right, one field per row.
+   Black field, quiet grey rules, pink for what is chosen and for the one main action. Each column scrolls by itself;
+   the page never scrolls sideways. It reuses .dream-library's place in the window and nothing else of it: every
+   rule here starts at the page's own id so the library's button and field looks do not reach in. */
+#dream-agents-page.ag{display:grid;grid-template-columns:320px minmax(0,1fr);padding:0;overflow:hidden;color:var(--fg,#f5f5f5);font:14px/1.5 var(--sans,system-ui,sans-serif);color-scheme:dark}
+#dream-agents-page.ag[hidden],#dream-agents-page [hidden]{display:none!important}
+html[data-dream-view=agents] footer,html[data-dream-view=agents] .studio-foot{display:none!important}
+#dream-agents-page p{margin:0}
+#dream-agents-page label{margin:0}
+#dream-agents-page button{min-height:0;margin:0;padding:0;border:1px solid transparent;border-radius:6px;background:transparent;color:inherit;font:inherit;cursor:pointer;box-shadow:none}
+#dream-agents-page button:disabled{opacity:.45;cursor:default}
+#dream-agents-page :is(input,select,textarea){display:block;width:100%;min-width:0;max-width:100%;height:36px;margin:0;padding:0 12px;border:1px solid #2a2a2a;border-radius:6px;background-color:#0a0a0a;color:var(--fg,#f5f5f5);font:13.5px/1.4 var(--sans,system-ui,sans-serif)}
+#dream-agents-page :is(input,select,textarea):hover{border-color:#3a3a3a}
+#dream-agents-page :is(input,select,textarea):disabled{opacity:.55}
+#dream-agents-page textarea{flex:none;height:auto;max-height:none;padding:10px 12px;line-height:1.6;resize:vertical}
+#dream-agents-page :is(input,textarea)::placeholder{color:#7d7d7d;opacity:1}
+#dream-agents-page select{appearance:none;-webkit-appearance:none;padding-right:34px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23bdbdbd' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;background-size:12px}
+#dream-agents-page button:focus-visible{outline:2px solid var(--palette-pink,#f0609e);outline-offset:2px}
+#dream-agents-page :is(input,select,textarea,.ag-notes):focus-visible{outline:2px solid var(--palette-pink,#f0609e);outline-offset:-1px}
+#dream-agents-page .ag-quiet{color:var(--dim,#c5c5c5);font-size:12px;line-height:1.5}
+
+/* the list */
+#dream-agents-page .ag-side{display:flex;flex-direction:column;min-width:0;min-height:0;border-right:1px solid #1f1f1f;background:#050505}
+#dream-agents-page .ag-side-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:24px 20px 16px;flex:none}
+#dream-agents-page h1{margin:0;font:600 20px/1.2 var(--sans,system-ui,sans-serif);letter-spacing:.01em}
+#dream-agents-page .ag-new{flex:none;height:32px;padding:0 12px;border-color:#2a2a2a;color:#e6e6e6;font:500 12.5px/1 var(--sans,system-ui,sans-serif)}
+#dream-agents-page .ag-new:hover{background:#111;border-color:#3a3a3a;color:#fff}
+#dream-agents-page .ag-list{flex:1;min-height:0;margin:0;padding:6px 12px 16px;list-style:none;display:flex;flex-direction:column;gap:2px;overflow:auto;scrollbar-color:#2a2a2a transparent}
+#dream-agents-page .ag-item{display:flex;flex-direction:column;justify-content:center;gap:2px;width:100%;min-height:56px;padding:8px 12px;text-align:left;color:var(--fg,#f5f5f5)}
+#dream-agents-page .ag-item:hover{background:#111}
+#dream-agents-page .ag-item[aria-current=true]{background:#161616;border-color:var(--palette-pink,#f0609e)}
+#dream-agents-page .ag-item-top{display:flex;align-items:center;gap:8px;min-width:0}
+#dream-agents-page .ag-item-top strong{flex:1;min-width:0;font:600 13.5px/1.4 var(--sans,system-ui,sans-serif);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#dream-agents-page .ag-tag{flex:none;padding:0 7px;border:1px solid #2a2a2a;border-radius:999px;color:var(--dim,#c5c5c5);font:11px/18px var(--sans,system-ui,sans-serif);white-space:nowrap}
+#dream-agents-page .ag-tag-edit{border-color:#f0609e80;color:#ff8cbb}
+#dream-agents-page .ag-item-about{display:block;color:var(--dim,#c5c5c5);font:12px/1.4 var(--sans,system-ui,sans-serif);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* the editor */
+#dream-agents-page .ag-main{min-width:0;min-height:0;overflow:auto;scrollbar-color:#2a2a2a transparent}
+#dream-agents-page .ag-wait{display:flex;flex-direction:column;align-items:flex-start;gap:12px;max-width:1080px;min-height:100%;padding:32px 40px;border-right:1px solid #1f1f1f;background:#000;color:var(--dim,#c5c5c5)}
+#dream-agents-page .ag-load-problem{color:#ff8b96}
+#dream-agents-page .ag-editor{display:flex;flex-direction:column;max-width:1080px;min-height:100%;padding:28px 40px 0;border-right:1px solid #1f1f1f;background:#000}
+#dream-agents-page .ag-problem{margin:0 0 20px;padding:10px 14px;border:1px solid #3a2f12;border-left:3px solid var(--palette-yellow,#f2c14e);border-radius:6px;background:#0d0b05;color:#f2c14e;font-size:13px;overflow-wrap:anywhere}
+#dream-agents-page .ag-group{display:flex;flex-direction:column;gap:20px;padding:24px 0;border-top:1px solid #1f1f1f}
+#dream-agents-page .ag-group:first-of-type{padding-top:0;border-top:0}
+#dream-agents-page .ag-group:last-of-type{padding-bottom:40px}
+#dream-agents-page .ag-row{display:grid;grid-template-columns:168px minmax(0,1fr);column-gap:24px;align-items:start}
+#dream-agents-page .ag-label{display:block;color:var(--fg,#f5f5f5);font:500 13px/36px var(--sans,system-ui,sans-serif)}
+#dream-agents-page .ag-control{display:flex;flex-direction:column;gap:8px;min-width:0}
+#dream-agents-page #ag-name{max-width:440px}
+#dream-agents-page #ag-access{max-width:360px}
+#dream-agents-page #ag-instructions{min-height:160px}
+#dream-agents-page #ag-try-task{min-height:84px}
+#dream-agents-page .ag-counter{align-self:flex-end;font-variant-numeric:tabular-nums}
+
+#dream-agents-page .ag-seg{display:flex;flex-wrap:wrap;gap:6px}
+#dream-agents-page .ag-seg-item{position:relative;display:block}
+#dream-agents-page .ag-seg-item input{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;opacity:0;cursor:pointer}
+#dream-agents-page .ag-seg-item span{display:flex;align-items:center;height:36px;padding:0 14px;border:1px solid #2a2a2a;border-radius:6px;color:#bdbdbd;font:500 13px/1 var(--sans,system-ui,sans-serif);white-space:nowrap}
+#dream-agents-page .ag-seg-item:hover span{background:#111;color:#fff}
+#dream-agents-page .ag-seg-item input:checked+span{background:#161616;border-color:var(--palette-pink,#f0609e);color:#ff8cbb}
+#dream-agents-page .ag-seg-item input:focus-visible+span{outline:2px solid var(--palette-pink,#f0609e);outline-offset:2px}
+#dream-agents-page .ag-chooser{display:flex;flex-direction:column;gap:12px;margin-top:4px;padding:16px;border:1px solid #1f1f1f;border-radius:8px;background:#050505}
+#dream-agents-page .ag-providers{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+#dream-agents-page .ag-provider-pill{display:flex;align-items:center;justify-content:center;gap:8px;min-width:0;height:32px;padding:0 10px;border-color:#2a2a2a;color:#bdbdbd;font:500 12px/1 var(--sans,system-ui,sans-serif)}
+#dream-agents-page .ag-provider-pill img{flex:none;width:16px;height:16px}
+#dream-agents-page .ag-provider-pill span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#dream-agents-page .ag-provider-pill:hover:not(:disabled){background:#111;color:#fff}
+#dream-agents-page .ag-provider-pill[aria-pressed=true]{background:#161616;border-color:var(--palette-pink,#f0609e);color:#ff8cbb}
+#dream-agents-page .ag-pair{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:12px}
+#dream-agents-page .ag-sublabel{display:flex;flex-direction:column;gap:6px;min-width:0;color:var(--dim,#c5c5c5);font:12px/1.4 var(--sans,system-ui,sans-serif)}
+#dream-agents-page .model-catalog-details{display:flex;align-items:flex-start;gap:12px}
+#dream-agents-page .model-catalog-status{flex:1;min-width:0;color:var(--dim,#c5c5c5);font-size:12px;line-height:1.5}
+#dream-agents-page .model-catalog-details button{flex:none;height:28px;padding:0 10px;border-color:#2a2a2a;color:#e6e6e6;font:500 12px/1 var(--sans,system-ui,sans-serif)}
+#dream-agents-page .model-catalog-details button:hover:not(:disabled){background:#111;border-color:#3a3a3a}
+
+#dream-agents-page .ag-tools{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:4px 24px;margin-top:-4px}
+#dream-agents-page .ag-switch{display:flex;align-items:center;gap:12px;width:calc(100% + 8px);min-height:44px;margin-left:-8px;padding:4px 8px;text-align:left}
+#dream-agents-page .ag-switch:hover{background:#0d0d0d}
+#dream-agents-page .ag-track{flex:none;position:relative;width:34px;height:20px;border-radius:999px;background:#2a2a2a;transition:background-color .12s}
+#dream-agents-page .ag-knob{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#9a9a9a;transition:transform .12s,background-color .12s}
+#dream-agents-page .ag-switch[aria-checked=true] .ag-track{background:var(--palette-pink,#f0609e)}
+#dream-agents-page .ag-switch[aria-checked=true] .ag-knob{transform:translateX(14px);background:#0a0a0a}
+#dream-agents-page .ag-switch-text{display:flex;flex-direction:column;min-width:0}
+#dream-agents-page .ag-switch-text strong{font:500 13px/1.4 var(--sans,system-ui,sans-serif);color:var(--fg,#f5f5f5)}
+#dream-agents-page .ag-switch-text small{font:12px/1.4 var(--sans,system-ui,sans-serif);color:var(--dim,#c5c5c5)}
+#dream-agents-page .ag-switch[aria-checked=false] .ag-switch-text strong{color:#bdbdbd}
+
+#dream-agents-page .ag-chips{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0;padding:4px 0;list-style:none;min-height:36px}
+#dream-agents-page .ag-chip{display:inline-flex;align-items:center;gap:2px;max-width:100%;height:28px;padding:0 4px 0 10px;border:1px solid #2a2a2a;border-radius:6px;background:#0d0d0d;font:12.5px/1 var(--sans,system-ui,sans-serif)}
+#dream-agents-page .ag-chip span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#dream-agents-page .ag-chip-x{flex:none;width:20px;height:20px;border-radius:4px;color:var(--dim,#c5c5c5);font:15px/1 var(--sans,system-ui,sans-serif)}
+#dream-agents-page .ag-chip-x:hover{background:#1f1f1f;color:#fff}
+#dream-agents-page #ag-skills-empty{line-height:36px}
+#dream-agents-page .ag-picker{position:relative;max-width:440px}
+#dream-agents-page .ag-skill-menu{position:absolute;z-index:6;top:calc(100% + 4px);left:0;right:0;max-height:264px;margin:0;padding:4px;list-style:none;overflow:auto;border:1px solid #2a2a2a;border-radius:8px;background:#0a0a0a;box-shadow:0 12px 32px #000c}
+#dream-agents-page .ag-skill-option{display:flex;flex-direction:column;padding:7px 10px;border-radius:4px;cursor:pointer}
+#dream-agents-page .ag-skill-option strong{font:500 13px/1.4 var(--sans,system-ui,sans-serif)}
+#dream-agents-page .ag-skill-option small{color:var(--dim,#c5c5c5);font:12px/1.4 var(--sans,system-ui,sans-serif);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#dream-agents-page .ag-skill-option:hover{background:#111}
+#dream-agents-page .ag-skill-option[aria-selected=true]{background:#161616}
+#dream-agents-page .ag-skill-none{padding:8px 10px;color:var(--dim,#c5c5c5);font-size:12.5px}
+
+/* the actions stay in reach at the bottom of the editor while it scrolls */
+#dream-agents-page .ag-actions{position:sticky;bottom:0;z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;min-height:69px;padding:16px 0 56px 192px;border-top:1px solid #1f1f1f;background:#000}
+#dream-agents-page .ag-buttons{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:0 1 auto;min-width:0}
+#dream-agents-page .ag-confirm{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:1 1 100%;min-width:0;max-width:100%}
+#dream-agents-page .ag-retry{height:36px;padding:0 14px;border-color:#2a2a2a;color:#e6e6e6;font:500 13px/1 var(--sans,system-ui,sans-serif)}
+#dream-agents-page .ag-retry:hover{background:#111;border-color:#3a3a3a;color:#fff}
+#dream-agents-page .ag-primary:disabled{opacity:1;border-color:#2a2a2a;background:#1a1a1a;color:#8a8a8a}
+#dream-agents-page .ag-primary{height:36px;min-width:96px;padding:0 20px;border-color:var(--palette-pink,#f0609e);background:var(--palette-pink,#f0609e);color:#0a0a0a;font:600 13px/1 var(--sans,system-ui,sans-serif)}
+#dream-agents-page .ag-primary:hover:not(:disabled){background:#ff82b7;border-color:#ff82b7}
+#dream-agents-page .ag-ghost{height:36px;padding:0 14px;border-color:#2a2a2a;color:#e6e6e6;font:500 13px/1 var(--sans,system-ui,sans-serif);white-space:nowrap}
+#dream-agents-page .ag-ghost:hover:not(:disabled){background:#111;border-color:#3a3a3a;color:#fff}
+#dream-agents-page .ag-danger{height:36px;padding:0 14px;border-color:#ff5566;color:#ff8b96;font:500 13px/1 var(--sans,system-ui,sans-serif);white-space:nowrap}
+#dream-agents-page .ag-danger:hover:not(:disabled){background:#1a0b0d;color:#ffb2b9}
+#dream-agents-page .ag-link{height:36px;padding:0 6px;color:var(--dim,#c5c5c5);font:13px/1 var(--sans,system-ui,sans-serif);text-decoration:underline;text-underline-offset:3px;white-space:nowrap}
+#dream-agents-page .ag-link:hover:not(:disabled){color:#fff}
+#dream-agents-page .ag-confirm-text{flex:1 1 240px;min-width:0;font-size:13px;margin-right:4px;overflow-wrap:anywhere}
+/* Messages have a fixed two-line place of their own under the buttons, there whether or not anything is said
+   (the bar's bottom padding is that place): a message can neither move a control nor lie over one. A longer
+   message scrolls inside it. */
+#dream-agents-page .ag-notes{position:absolute;left:0;right:0;bottom:10px;height:38px;padding:0 16px 0 0;padding-left:inherit;overflow-y:auto;scrollbar-width:thin;scrollbar-color:#2a2a2a transparent;font-size:13px;line-height:1.4;overflow-wrap:anywhere}
+#dream-agents-page .ag-saved{color:var(--ok,#58c98a)}
+#dream-agents-page .ag-error{color:#ff8b96}
+#dream-agents-page .ag-try-foot{display:flex;align-items:center;gap:12px;min-height:36px}
+#dream-agents-page .ag-start{flex:none}
+#dream-agents-page .ag-try-note{color:var(--dim,#c5c5c5);font-size:13px;line-height:1.4}
+#dream-agents-page .ag-try-foot .ag-error{font-size:13px;line-height:1.4;overflow-wrap:anywhere}
+@media(prefers-reduced-motion:reduce){#dream-agents-page .ag-track,#dream-agents-page .ag-knob{transition:none}}
+
+@media(max-width:1400px){
+ #dream-agents-page.ag{grid-template-columns:280px minmax(0,1fr)}
+ #dream-agents-page .ag-editor{padding:24px 28px 0}
+ #dream-agents-page .ag-wait{padding:28px}
+ #dream-agents-page :is(.ag-editor,.ag-wait){border-right:0}
+ #dream-agents-page .ag-row{grid-template-columns:128px minmax(0,1fr);column-gap:20px}
+ #dream-agents-page .ag-actions{padding-left:148px}
+}
+@media(max-width:860px){
+ #dream-agents-page.ag{display:block;overflow:auto}
+ #dream-agents-page .ag-side{border-right:0;border-bottom:1px solid #1f1f1f}
+ #dream-agents-page .ag-side-head{padding:16px 16px 12px}
+ #dream-agents-page .ag-list{max-height:220px;padding:6px 8px 12px}
+ #dream-agents-page .ag-main{overflow:visible}
+ #dream-agents-page .ag-editor{padding:20px 16px 0}
+ #dream-agents-page .ag-row{grid-template-columns:minmax(0,1fr);row-gap:4px}
+ #dream-agents-page .ag-providers{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #dream-agents-page .ag-label{line-height:1.5}
+ #dream-agents-page .ag-actions{padding-left:0;flex-wrap:wrap}
+ #dream-agents-page .ag-buttons,#dream-agents-page .ag-confirm{flex-wrap:wrap}
+ #dream-agents-page .ag-try-foot{flex-wrap:wrap}
+ #dream-agents-page :is(.ag-primary,.ag-ghost,.ag-danger,.ag-new,.ag-provider-pill){min-height:44px}
+}

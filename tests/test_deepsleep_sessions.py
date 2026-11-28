@@ -1,5 +1,6 @@
 """Real PTYs/owned supervisor plus isolated graph authority and receipt checks."""
 import asyncio
+import asyncio
 import json
 import os
 import sys
@@ -62,6 +63,34 @@ async def test_ordinary_terminal_completion_forwards_once_and_failure_does_not(b
     assert len([r for r in board.receipts.values() if r['target'] == 'b']) == 1
     await board._settle(a, dict(owner, id='spoof', root_id='spoof', target='b'))
     assert 'spoof' not in board.receipts
+
+
+async def test_factory_receipt_save_failure_blocks_automatic_forwarding(board, monkeypatch):
+    async def inline_thread(function, *args, **kwargs):
+        await asyncio.sleep(0)
+        return function(*args, **kwargs)
+    monkeypatch.setattr('asyncio.to_thread', inline_thread)
+    a, b = await ready_node(board, 'a'), await ready_node(board, 'b')
+    board._link('a', 'b', True)
+    await board.action({'action':'factory_create', 'id':'factory-step', 'title':'Build',
+                        'kind':'task', 'prompt':'Implement the accepted plan.'})
+    board.factory.runs['owner1'] = dict(id='owner1', node='factory-step', target='a',
+        revision=board.factory.revision, state='sending', result='', error='')
+    board.factory.nodes['factory-step']['last_run'] = 'owner1'
+
+    def fail_save():
+        raise OSError('fixture disk full')
+
+    monkeypatch.setattr(board.factory, '_save', fail_save)
+    owner = dict(id='owner1', source='owner', target='a', root_id='owner1', visited=[], hops=0,
+                 state='completed', result='Source-backed answer', error='')
+    await board._settle(a, owner)
+
+    forwarded = [receipt for receipt in board.receipts.values() if receipt['target'] == 'b']
+    assert forwarded == []
+    assert 'blocked' in board.receipts['owner1']['routing_error']
+    assert board.factory.runs['owner1']['state'] == 'uncertain'
+    assert board.factory.storage_error
 
 
 async def test_research_join_waits_for_all_and_submits_once(board):
@@ -271,9 +300,11 @@ node=os.environ['DREAM_DEEPSLEEP_NODE_ID'];token=secrets.token_hex(20);records={
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*a): pass
  def answer(self,data):
-  raw=json.dumps({'ok':True,'result':data}).encode();self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+  raw=json.dumps({'ok':True,'result':data,'identity':{'workspace':os.getcwd(),'session_id':node}}).encode();self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
  def do_GET(self):
   if self.headers.get('X-Dream-Token')!=token:self.send_error(401);return
+  if self.path=='/api/session':
+   raw=json.dumps({'workspace':os.getcwd(),'session_id':node}).encode();self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
   self.answer({'receipts':list(records.values()),'agents':[{'id':'worker','name':'researcher','state':'working'}]})
  def do_POST(self):
   if self.headers.get('X-Dream-Token')!=token:self.send_error(401);return

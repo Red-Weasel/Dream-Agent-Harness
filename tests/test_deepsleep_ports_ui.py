@@ -4,6 +4,7 @@ lightning in reds, oranges and yellows, only while it travels."""
 from playwright.async_api import expect
 
 from test_deepsleep_ui import add, board_page  # noqa: F401  (board_page is the fixture)
+from deepsleep_display import close_message_label, display, message_label, set_display, sync_workspace  # noqa: F401
 
 BOX = """(el) => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
   return {x: r.x, y: r.y, w: r.width, h: r.height, cx: r.x + r.width / 2, cy: r.y + r.height / 2, radius: parseFloat(s.borderTopLeftRadius)}; }"""
@@ -62,10 +63,10 @@ async def test_lightning_runs_along_the_cord_only_while_a_message_travels(board_
     await first.get_by_role('button', name='Link from Claude', exact=True).click()
     await second.get_by_role('button', name='Link to Codex', exact=True).click()
     await expect(page.locator('.ds-wire')).to_have_count(1)
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync_workspace(page)
     await expect(page.locator('.ds-flow-pulse')).to_have_count(0)           # nothing travels: no lightning
     api.state['receipts'] = [{'id': 'direct-1', 'source': 'node-1', 'target': 'node-2', 'state': 'queued', 'result': '', 'error': ''}]
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync_workspace(page)
     pulse = page.locator('.ds-flow-pulse')
     await expect(pulse).to_have_count(1)
     strokes = await pulse.locator('path').evaluate_all('(ps) => ps.map(p => getComputedStyle(p).stroke)')
@@ -73,7 +74,7 @@ async def test_lightning_runs_along_the_cord_only_while_a_message_travels(board_
     bolt = await pulse.locator('.ds-flow-packet').get_attribute('d')
     assert bolt == await page.locator('.ds-wire').get_attribute('d')        # along the cord itself
     await expect(pulse).to_have_count(0, timeout=4000)                      # gone once the message has passed
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync_workspace(page)
     await expect(pulse).to_have_count(0)                                    # and never replayed
     assert not errors
 
@@ -84,9 +85,9 @@ async def test_reduced_motion_shows_a_still_cord_glow_instead_of_moving_lightnin
     first, second = await two_tiles(page, api)
     await first.get_by_role('button', name='Link from Claude', exact=True).click()
     await second.get_by_role('button', name='Link to Codex', exact=True).click()
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync_workspace(page)
     api.state['receipts'] = [{'id': 'direct-2', 'source': 'node-1', 'target': 'node-2', 'state': 'queued', 'result': '', 'error': ''}]
-    await page.get_by_role('button', name='Refresh workspace').click()
+    await sync_workspace(page)
     await expect(page.locator('.ds-flow-pulse')).to_have_count(1)            # the message still shows, standing still
     names = await page.locator('.ds-flow-pulse path').evaluate_all('(ps) => ps.map(p => getComputedStyle(p).animationName)')
     assert names and all(n == 'none' for n in names), names

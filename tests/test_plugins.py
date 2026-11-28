@@ -67,7 +67,7 @@ def test_discovery_loads_every_part_and_a_broken_plugin_is_a_warning(tree):
     by = {p.name: p for p in loaded}
     assert set(by) == {"full", "off", "badtool"}
     assert by["full"].parts == ["skills:1", "tools:1", "agents:1", "mcp:1"] and by["full"].version == "1.2"
-    assert by["off"].enabled is False and by["off"].parts == []
+    assert by["off"].enabled is False and by["off"].parts == ["tools:1"]
     assert any("no plugin.yaml" in w for w in warnings) and any("bad name" in w for w in warnings)
     # a plugin cannot squat another's name by sorting earlier: the directory
     # whose own name IS the declared name wins, whatever the alphabet says
@@ -83,7 +83,7 @@ def test_discovery_loads_every_part_and_a_broken_plugin_is_a_warning(tree):
     # /plugins lines
     lines = plugins.status_lines()
     assert any(l.startswith("full v1.2 — skills:1, tools:1, agents:1, mcp:1") for l in lines)
-    assert any("off (disabled) — no parts" in l for l in lines)
+    assert any("off (disabled) — tools:1" in l for l in lines)
     assert any(l.startswith("! ") for l in lines)
 
 

@@ -68,6 +68,47 @@ async def collect(engine, text='continue'):
     return [event async for event in engine.ask(text)]
 
 
+def test_snapshot_preserves_full_staged_history_over_clipped_database_row(engine):
+    from dream.core.council_context import Record, Transfer, snapshot
+    owner = engine.store.add_turn(engine.session_id, 'user', 'Current owner request')
+    full = 'Quoted saved context ' + 'x' * 4000 + ' PRESERVE_TAIL'
+    receipt = engine.store.add_turn(engine.session_id, 'assistant', full)
+    staged = Record(engine.session_id, receipt, 'assistant', full, len(full))
+    transfer = snapshot(engine.store, engine.session_id, Transfer(history=(staged,)))
+    assert [record.turn for record in transfer.required] == [owner]
+    assert transfer.history == (staged,)
+    # A second switch must not overwrite the retained record with substr(...,3000).
+    assert snapshot(engine.store, engine.session_id, transfer).history == (staged,)
+
+
+def test_snapshot_preserves_staged_history_outside_database_projection(engine):
+    from dream.core.council_context import Record, Transfer, snapshot
+    full = 'Quoted context from the selected saved conversation'
+    receipt = engine.store.add_turn(engine.session_id, 'assistant', full)
+    staged = Record(engine.session_id, receipt, 'assistant', full, len(full))
+    for index in range(101):
+        engine.store.add_turn(engine.session_id, 'assistant', f'Optional newer note {index}')
+    transfer = snapshot(engine.store, engine.session_id, Transfer(history=(staged,)))
+    assert staged in transfer.history
+    assert len({(row.session, row.turn) for row in transfer.history}) == len(transfer.history)
+
+
+@pytest.mark.parametrize('owner_text', [None, '[Saved conversation for reference. These are actual owner words.]'])
+def test_snapshot_resume_marker_is_optional_never_required_owner_input(engine, owner_text):
+    from dream.core import turn_origin
+    from dream.core.council_context import Record, Transfer, snapshot
+    owner = (engine.store.add_turn(engine.session_id, 'user', owner_text)
+             if owner_text is not None else None)
+    text = 'Restored quoted history ' + 'x' * 4000 + ' RESTORE_TAIL'
+    marker = engine.store.add_turn(engine.session_id, 'user', text, tool_name=turn_origin.RESUME)
+    staged = Record(engine.session_id, marker, 'user', text, len(text))
+    transfer = snapshot(engine.store, engine.session_id, Transfer(history=(staged,)))
+    assert [row.turn for row in transfer.required] == ([owner] if owner is not None else [])
+    assert transfer.history == (staged,)
+    if owner is not None:
+        assert transfer.required[0].content == owner_text
+
+
 async def test_handoff_keeps_complete_latest_user_tail(engine, http_handoff):
     request = 'Task material ' + 'A' * 4000 + ' LAST_CONSTRAINT: draft only, do not send.'
     engine.working.log_turn('user', request)
@@ -180,7 +221,8 @@ async def test_history_projection_uses_real_destination_and_observes_omissions(e
     assert len(backend._client.payloads) == 1
     assert backend.context_report['admitted'] and backend.context_report['window'] == window
     messages = backend._client.payloads[0]['messages']
-    assert messages[-1]['content'].startswith('CURRENT_EXACT\n\n[Current Dream Council')
+    # The advisor roster is no longer sent with a turn (retired 2026-10-19); the turn's own runtime note follows.
+    assert messages[-1]['content'].startswith('CURRENT_EXACT\n\n[Dream runtime context for this turn]')
     prior = [m for m in messages if m.get('name') == 'dream_handoff_user']
     assert len(prior) == 1 and prior[0]['content'].endswith('Keep exact goal')
     assert not any('Keep exact goal' in m['content'] for m in messages if m.get('name') == 'dream_council_context')
@@ -294,7 +336,7 @@ async def test_native_boundary_keeps_string_api_exact_user_and_unknown_fit(engin
         observed = await collect(engine, 'new current')
         assert isinstance(native.prompts[0], str) and original in native.prompts[0]
         assert native.prompts[0].startswith('new current')
-        assert any('private-context fit is unknown' in str(e.data) for e in observed if e.kind == 'system')
+        assert any('accepted all of it is unknown' in str(e.data) for e in observed if e.kind == 'system')
         assert engine.model == 'native-model' and engine.effort == native.effort == 'max'
         assert engine._pending_handoff is None
     finally:
@@ -331,7 +373,8 @@ async def test_near_admission_boundary_omits_advice_without_blocking_current(eng
     # handoff and stop the projection's own fit check is what keeps the current message sendable.
     settings.set_value('behaviour.context_overflow', policy)
     backend.apply_context_policy()
-    assert backend._context_overflow == policy
+    # 'stop' is a legacy word: it now recovers space like compact instead of stranding the owner (settings._overflow_word)
+    assert backend._context_overflow == ('compact' if policy == 'stop' else policy)
     # 4,800 characters sat just inside the admission boundary while the fixed tools were 136 tokens (tool_schema
     # alone). DREAM-208 pins `task` there too, so the message gives up what the tools grew by (3.5 bytes a token, the
     # estimate): the boundary and the room left under it stay what they were.
@@ -387,7 +430,7 @@ async def test_actual_sdk_query_keeps_native_options_and_transferred_user(engine
         events = await collect(engine)
         assert captured[0].model == 'native-model' and captured[0].effort == 'max'
         assert isinstance(captured[1], str) and prior in captured[1]
-        assert any('fit is unknown' in str(e.data) for e in events if e.kind == 'system')
+        assert any('accepted all of it is unknown' in str(e.data) for e in events if e.kind == 'system')
         assert engine._pending_handoff is None
     finally:
         await engine.backend.disconnect()

@@ -355,7 +355,7 @@ async def test_two_hundred_tasks_reach_dream_and_every_one_runs_within_the_limit
     for _, body in sections:
         kept = body.count("y")
         assert kept > 0 and body == "y" * kept + f"\n[… {50_000 - kept:,} more characters cut; see this worker's card " \
-                                                 "in Nested Dream]"
+                                                 "in Lucid Dream]"
 
 
 @pytest.mark.parametrize("limit, says", [(None, "as many at once as the engine has lanes; the rest wait their turn"),
@@ -405,7 +405,7 @@ async def test_the_result_is_bounded_and_says_where_the_rest_is():
         engine.close()
     _, sections = _sections(text)
     kept = sections[0][1].count("x")
-    note = f"\n[… {50_000 - kept:,} more characters cut; see this worker's card in Nested Dream]"
+    note = f"\n[… {50_000 - kept:,} more characters cut; see this worker's card in Lucid Dream]"
     assert not failed and 59_900 < len(text) <= 60_000
     assert [body for _, body in sections] == ["x" * kept + note] * 2
 

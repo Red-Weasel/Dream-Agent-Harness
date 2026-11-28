@@ -137,9 +137,19 @@ def quick_structure(body, files) -> dict:
             'evidence': evidence}
 
 
-def _parse(raw, request, evidence):
-    if not isinstance(raw, str) or len(raw) > _MAX_OUTPUT:
-        raise ValueError('Optimizer response exceeds the 48000-character limit.')
+def decode_draft_json(raw: str, *, max_chars: int = _MAX_OUTPUT):
+    """Decode one bounded JSON document, optionally in one complete Markdown fence.
+
+    Never salvage brace substrings, partial fences or prose surrounding an object.
+    Callers still validate their own proposal schema before showing or applying it.
+    """
+    if not isinstance(raw, str) or len(raw) > max_chars:
+        raise ValueError('Draft response exceeds the output limit.')
+    text = raw.strip()
+    fenced = re.fullmatch(r'```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*', text,
+                          flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1)
     def unique(pairs):
         obj = {}
         for key, value in pairs:
@@ -147,8 +157,16 @@ def _parse(raw, request, evidence):
                 raise ValueError('Duplicate JSON key')
             obj[key] = value
         return obj
+    def invalid_constant(value):
+        raise ValueError('Invalid JSON number')
+    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid_constant)
+
+
+def _parse(raw, request, evidence):
+    if not isinstance(raw, str) or len(raw) > _MAX_OUTPUT:
+        raise ValueError('Optimizer response exceeds the 48000-character limit.')
     try:
-        data = json.loads(raw, object_pairs_hook=unique)
+        data = decode_draft_json(raw)
     except (ValueError, RecursionError):
         raise ValueError('Optimizer returned invalid JSON. Edit the draft or retry explicitly.') from None
     if not isinstance(data, dict) or set(data) != {'prompt', 'questions', 'notes'}:
@@ -174,7 +192,7 @@ def _parse(raw, request, evidence):
 
 
 async def _collect(backend, prompt, *, require_terminal, effort=None):
-    parts, count, terminal = [], 0, False
+    final, count, terminal = "", 0, False
     try:
         await backend.connect()
         if effort and hasattr(backend, 'set_effort'):
@@ -190,7 +208,10 @@ async def _collect(backend, prompt, *, require_terminal, effort=None):
                     if terminal or not isinstance(event.data, dict) or event.data.get('is_error') is not False or event.data.get('subtype') != 'success':
                         raise RuntimeError('Optimizer returned an unsuccessful or invalid terminal result.')
                     terminal = True
-                if event.kind == 'assistant_done' and event.data:
+                if event.kind in ('tool_use', 'tool_result'):
+                    # A proposal before a tool round is commentary, not the final answer.
+                    final = ''
+                if event.kind == 'assistant_done':
                     if terminal:
                         raise RuntimeError('Optimizer returned text after its terminal result.')
                     if not isinstance(event.data, str):
@@ -198,10 +219,10 @@ async def _collect(backend, prompt, *, require_terminal, effort=None):
                     count += len(event.data)
                     if count > _MAX_OUTPUT:
                         raise ValueError('Optimizer response exceeds the output limit.')
-                    parts.append(event.data)
+                    final = event.data
         if require_terminal and not terminal:
             raise RuntimeError('Optimizer ended without a successful terminal result.')
-        return '\n'.join(parts)
+        return final
     finally:
         await finish_owned(asyncio.wait_for(backend.disconnect(), timeout=5))
 
@@ -221,7 +242,9 @@ async def optimize(body, files, workspace, settings: ReviewSettings) -> dict:
         raise
     except Exception:
         raise RuntimeError('Prompt optimization could not finish with the selected provider. Check its connection and retry explicitly.') from None
-    return _parse(raw, request, evidence)
+    result = _parse(raw, request, evidence)
+    result['drafting_model'] = {'provider': settings.provider.key, 'model': settings.model}
+    return result
 
 
 async def _complete(system, prompt, workspace, settings: ReviewSettings, effort=None) -> str:

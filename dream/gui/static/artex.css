@@ -1,0 +1,18 @@
+/* DREAM-776: the ARTEX page: one line (name, state, Start/Stop) and ARTEX's own page under it, the full width. It
+   reuses .dream-library's surface; the page itself does not scroll, ARTEX's page inside does. */
+#dream-artex-page.ax{display:flex;flex-direction:column;gap:10px;overflow:hidden;box-sizing:border-box}
+#dream-artex-page.ax[hidden]{display:none!important}
+.ax .ax-bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;min-width:0;flex:none}
+.dream-library.ax .ax-name{font:600 20px/1.2 inherit;margin:0;letter-spacing:.04em}
+.ax .ax-state{flex:1 1 220px;min-width:0;color:var(--dim);line-height:1.4;overflow-wrap:anywhere}
+.ax .ax-go,.ax .ax-save{min-height:34px;padding:6px 18px;border:1px solid #f0609e;border-radius:10px;background:var(--palette-field,#131313);color:var(--fg,#fff);font:inherit;font-weight:600;cursor:pointer}
+.ax .ax-go:disabled{opacity:.6;cursor:default}
+.ax .ax-problem{margin:0;color:#ffb2a8;line-height:1.4;flex:none}
+.ax :is(.ax-problem,.ax-setup,.ax-page,.ax-go,.ax-first)[hidden]{display:none}
+.ax .ax-first{margin:0;flex:none;display:flex;align-items:center;gap:10px;flex-wrap:wrap;line-height:1.4}
+.ax .ax-token{padding:3px 8px;border-radius:6px;background:var(--raised,#1d1d1d);font:13px/1.4 ui-monospace,monospace;overflow-wrap:anywhere;user-select:all}
+.ax .ax-copy{min-height:28px;padding:3px 12px;border:1px solid var(--line,#505050);border-radius:8px;background:transparent;color:inherit;font:inherit;cursor:pointer}
+.ax .ax-setup{display:flex;gap:8px;flex-wrap:wrap;flex:none}
+.ax .ax-folder{flex:1 1 260px;min-width:0;min-height:34px;padding:6px 10px;border-radius:10px;border:1px solid var(--line,#505050);background:transparent;color:inherit;font:inherit}
+.ax .ax-page{display:block;flex:1 1 auto;width:100%;min-height:320px;border:1px solid var(--line,#505050);border-radius:12px;background:#fff}
+html[data-dream-view=artex] footer,html[data-dream-view=artex] .studio-foot{display:none!important}

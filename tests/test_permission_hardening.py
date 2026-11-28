@@ -42,7 +42,7 @@ def test_capability_classification():
 def test_readonly_and_memory_tools_free_in_every_mode():
     free = [
         "mcp__dream__recall", "mcp__dream__web_search", "mcp__dream__browse",
-        "mcp__dream__read_notes", "recall_sessions", "see", "read_file", "list_dir",
+        "mcp__dream__read_notes", "recall_sessions", "view_image", "read_file", "list_dir",
         "mcp__dream__remember", "mcp__dream__forget", "mcp__dream__note",
     ]
     for name in free:
@@ -183,6 +183,7 @@ async def test_new_rebuilds_engine_on_same_provider_and_workspace(tmp_path, monk
     class RecEngine:
         def __init__(self, **kw):
             calls.append(kw)
+            self.session_id = f"permission-fixture-{len(calls)}"
             self.provider = types.SimpleNamespace(key=kw.get("provider", "anthropic"))
             self.provider_label = f"label:{kw.get('provider')}"
             self.model = kw.get("model")

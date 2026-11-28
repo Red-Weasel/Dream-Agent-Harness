@@ -74,7 +74,7 @@ async def test_owned_tree_cleanup_including_double_fork_does_not_kill_sibling(tm
         async with asyncio.timeout(5):
             if stop == 'close_iterator':
                 gen = backend.ask('fixture request')
-                assert (await gen.__anext__()).kind == 'assistant_done'
+                assert (await gen.__anext__()).kind == 'text_delta'   # DREAM-478: the answer also streams
                 await gen.aclose()
             else:
                 with backend.pause_idle_timeout() if stop == 'idle' else nullcontext():
@@ -92,7 +92,7 @@ async def test_owned_tree_cleanup_including_double_fork_does_not_kill_sibling(tm
                     if stop == 'idle':
                         assert events[-1].kind == 'error' and 'idle timeout' in events[-1].data
                     else:
-                        assert [event.kind for event in events] == ['assistant_done', 'result']
+                        assert [event.kind for event in events] == ['text_delta', 'assistant_done', 'result']
             assert all(not Path(f'/proc/{pid}').exists() for pid in json.loads(pids.read_text()))
             assert sibling.returncode is None and Path(f'/proc/{sibling.pid}').exists()
             assert backend._proc is None
@@ -154,7 +154,7 @@ else:
 print(json.dumps({{'type':'turn.completed'}}), flush=True)
 '''
     events = await asyncio.wait_for(collect(backend_for(tmp_path, code, timeout=.15)), 3)
-    assert [event.kind for event in events] == ['assistant_done', 'result']
+    assert [event.kind for event in events] == ['text_delta', 'assistant_done', 'result']
 
 
 @pytest.mark.parametrize('use_getter', [False, True])

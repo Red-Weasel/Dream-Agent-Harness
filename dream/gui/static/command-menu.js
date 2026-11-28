@@ -65,10 +65,12 @@
     close();
     const action = command.action;
     if (action === 'settings' || action === 'config') {
-      window.dispatchEvent(new CustomEvent('dream:settings-open', {detail: {source: target.id}}));
-    } else if (action === 'council') {
-      window.dispatchEvent(new CustomEvent('dream:council-open', {detail: {source: target.id}}));
-    } else if (action === 'navigate' && ['deepsleep', 'skills', 'settings'].includes(command.view)) {
+      const detail = {source: target.id};
+      if (command.section === 'extensions') detail.section = 'extensions';
+      window.dispatchEvent(new CustomEvent('dream:settings-open', {detail}));
+    } else if (action === 'agents') {
+      window.DreamToolsDock?.open('agents');
+    } else if (action === 'navigate' && ['deepsleep', 'skills', 'settings', 'agents'].includes(command.view)) {
       window.dispatchEvent(new CustomEvent('dream:navigate', {detail: {view: command.view, session_id: window.DREAM_SESSION?.session_id}}));
     } else if (action === 'deepsleep') {
       window.dispatchEvent(new CustomEvent('dream:navigate', {detail: {view: 'deepsleep', session_id: window.DREAM_SESSION?.session_id}}));
@@ -89,7 +91,10 @@
     input.setAttribute('aria-expanded', 'true');
     input.setAttribute('aria-controls', list.id);
     input.setAttribute('aria-autocomplete', 'list');
-    matches = (commands || []).filter(c => `${c.name} ${c.kind} ${c.description}`.toLocaleLowerCase().includes(q)).slice(0, 80);
+    matches = (commands || []).filter(c => `${c.name} ${c.kind} ${c.description}`.toLocaleLowerCase().includes(q));
+    // Preserve the catalogue order except for exact names, so Enter selects the requested command.
+    matches.sort((a, b) => Number(b.name.toLocaleLowerCase() === q) - Number(a.name.toLocaleLowerCase() === q));
+    matches = matches.slice(0, 80);
     selected = Math.min(selected, Math.max(0, matches.length - 1));
     list.replaceChildren();
     status.textContent = failure || (!commands ? 'Loading commands…' : matches.length ? `${matches.length} commands · Choose one, then add your request.` : 'No matching commands. Try a skill name, plugin, login, or settings.');

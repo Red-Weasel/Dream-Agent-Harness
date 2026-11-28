@@ -141,11 +141,12 @@ def _activity(run_id, agent, kind, **fields):
 
 # --- (a) navigation ------------------------------------------------------------------------------------------------
 
-async def test_nav_shows_the_nested_page_and_hides_the_chat_footer(studio):
+async def test_nav_moves_the_shared_footer_into_lucid_and_back(studio):
     async with studio() as s:
         page = await open_nested(s)
-        await expect(page).to_have_attribute('aria-label', 'Nested Dream')
-        await expect(s.page.locator('footer')).to_be_hidden()
+        await expect(page).to_have_attribute('aria-label', 'Lucid Dream')
+        await expect(page.locator('.nd-composer>footer')).to_be_visible()
+        await expect(s.page.locator('body>footer')).to_have_count(0)
         assert await s.page.evaluate('document.documentElement.dataset.dreamView') == 'nested'
         await expect(s.page.locator('#dream-nav [aria-current="page"]')).to_have_count(1)
         await expect(s.page.locator('#dream-nav-nested')).to_have_attribute('aria-current', 'page')
@@ -226,21 +227,21 @@ async def test_lead_text_and_thinking_stream_to_the_orchestrator_and_the_compose
         await expect(stream).to_have_text('Planning the work.')
         await expect(page.locator('.nd-msg.nd-dream .nd-think summary')).to_contain_text('Weighing the options.')
         # while the turn runs the composer steers: delivery steer, a receipt id, never the after-turn queue
-        await expect(page.locator('#nd-send')).to_have_text('Steer')
-        await page.locator('#nd-compose').fill('Prefer the smaller change.')
-        await page.locator('#nd-send').click()
+        await expect(page.locator('#send')).to_have_text('Steer')
+        await page.locator('#input').fill('Prefer the smaller change.')
+        await page.locator('#send').click()
         await expect(page.locator('.nd-msg.nd-you').last).to_contain_text('Prefer the smaller change.')
         assert [t for t, _, _ in s.steers] == ['Prefer the smaller change.']
         assert re.fullmatch(r'[a-f0-9]{32}', s.steers[0][1])
         assert s.prompts == ['Plan the release.']
-        await expect(page.locator('#nd-compose')).to_have_value('')
+        await expect(page.locator('#input')).to_have_value('')
         await expect(page.locator('#nd-status')).to_contain_text('next model request')
         # between turns it sends: the ordinary queue
         s.srv.bus.publish(Event('result', {}))
         s.srv.bus.publish(Event('turn_end', {}))
-        await expect(page.locator('#nd-send')).to_have_text('Send')
-        await page.locator('#nd-compose').fill('Now the docs.')
-        await page.locator('#nd-compose').press('Enter')
+        await expect(page.locator('#send')).to_have_text('Send')
+        await page.locator('#input').fill('Now the docs.')
+        await page.locator('#input').press('Enter')
         await expect(page.locator('.nd-goal')).to_have_text('Now the docs.')
         assert s.prompts == ['Plan the release.', 'Now the docs.'] and len(s.steers) == 1
         assert s.errors == []

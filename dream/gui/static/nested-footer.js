@@ -92,8 +92,10 @@
   // --- the tabs --------------------------------------------------------------------------------------------------------
   const tabs=document.createElement('div'); tabs.className='nd-tabs'; tabs.setAttribute('role','tablist'); tabs.setAttribute('aria-label','Views');
   tabs.innerHTML='<button type="button" role="tab" id="nd-tab-agents" aria-selected="true" aria-controls="nd-agents" tabindex="0">Agents</button>'
-    +'<button type="button" role="tab" id="nd-tab-workflows" aria-selected="false" aria-controls="nd-workflows" tabindex="-1">Workflows</button>';
-  const VIEWS=['agents','workflows']; let view='agents';
+    +'<button type="button" role="tab" id="nd-tab-workflows" aria-selected="false" aria-controls="nd-workflows" tabindex="-1">Missions</button>'
+    +'<button type="button" role="tab" id="nd-tab-evaluations" aria-selected="false" aria-controls="nd-evaluations" tabindex="-1">Evaluations</button>'
+    +'<button type="button" role="tab" id="nd-tab-train" aria-selected="false" aria-controls="nd-train" tabindex="-1">Train</button>';   // DREAM-747
+  const VIEWS=['agents','workflows','evaluations','train']; let view='agents';
   function mountTabs(){
     if(tabs.isConnected) return true;
     const head=page.querySelector('.nd-orch .nd-head'); if(!head) return false;
@@ -104,10 +106,14 @@
   function panels(){
     const main=page.querySelector('.nd-main');
     if(main){ if(!main.id) main.id='nd-agents'; main.setAttribute('role','tabpanel'); main.setAttribute('aria-labelledby','nd-tab-agents'); }
-    return {main,wf:$('nd-workflows')};
+    return {main,wf:$('nd-workflows'),ev:$('nd-evaluations'),tr:$('nd-train')};
   }
   function select(v,focus){
-    view=v; const {main,wf}=panels();
+    view=v; const {main,wf,ev,tr}=panels();
+    page.dataset.ndSubview=v;
+    const title=page.querySelector('.nd-top .nd-title');
+    if(title) title.textContent=v==='evaluations'?'Evaluations':v==='train'?'Train':v==='workflows'?'Missions':'Workers';
+    page.querySelector('.nd-top')?.setAttribute('aria-label',v==='evaluations'?'Evaluation views':v==='train'?'Training':v==='workflows'?'Mission views':'Workers at a glance');
     for(const b of tabs.querySelectorAll('[role=tab]')){
       const on=b.id==='nd-tab-'+v;
       b.setAttribute('aria-selected',String(on)); b.tabIndex=on?0:-1;
@@ -115,6 +121,9 @@
     }
     if(main) main.hidden=v!=='agents';
     if(wf) wf.hidden=v!=='workflows';
+    if(ev) ev.hidden=v!=='evaluations';
+    if(tr) tr.hidden=v!=='train';
+    if(focus) page.dispatchEvent(new CustomEvent('nd:subview',{detail:{view:v}}));
     if(v!=='agents') window.DreamNestedDrawer?.close();   // the drawer lists the workers; it goes with them
   }
   tabs.addEventListener('click',e=>{ const b=e.target.closest('[role=tab]'); if(b) select(b.id.slice('nd-tab-'.length),false); });

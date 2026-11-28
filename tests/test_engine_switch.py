@@ -114,6 +114,7 @@ def pid_file(monkeypatch, tmp_path, pid):
     if pid is not None:
         path.write_text(str(pid))
     monkeypatch.setattr(machx, '_pid_file', lambda: path)
+    monkeypatch.setattr(machx, '_cmdline', lambda _pid: ['./build/src/ie', 'serve', 'fixture.gguf'])      # DREAM-751
     return path
 
 
@@ -162,7 +163,8 @@ async def test_load_starts_an_engine_that_outlives_the_loader_and_frees_the_lock
     assert engine_controls.load_status(status) == (
         'ready', 'Fixture-Model-Q8 is loaded. Open terminals switch to it at their next message.')
     marker = json.loads((status.parent / startup.LOADED_MARKER).read_text())
-    assert marker == {'pid': 4242, 'model': 'Fixture-Model-Q8'}
+    # DREAM-427: with the settings the engine was given, for the conversation Load model and start attaches.
+    assert marker == {'pid': 4242, 'model': 'Fixture-Model-Q8', 'options': calls[0]['options']}
     with startup.local_load_lock():
         pass                               # the loader's own copy of the launch lock is gone
 
@@ -264,6 +266,12 @@ def session(monkeypatch, served, *, current='Qwen3.8-35B', fail=None):
     backend._served_models = AsyncMock(return_value={served} if served else set())
     backend._probe_n_ctx = probe
     backend._refresh_task_schema = Mock()
+    async def refresh(**kwargs):
+        if served != current and current not in await backend._served_models():
+            backend.n_ctx = await probe()
+        backend._refresh_task_schema()
+        return True
+    backend.refresh_local_context = refresh
     said = []
 
     class Engine:
@@ -277,6 +285,8 @@ def session(monkeypatch, served, *, current='Qwen3.8-35B', fail=None):
     engine.backend = backend
     app = object.__new__(App)
     app.engine, app.model = engine, current
+    app.bus = SimpleNamespace(publish=Mock())
+    app._studio_session_info = lambda: {'model': engine.model, 'context_window': backend.n_ctx}
     app.renderer = SimpleNamespace(system=lambda text: said.append(('system', text)),
                                    error=lambda text: said.append(('error', text)))
     monkeypatch.setattr(machx, 'served_model_id', lambda: served)
@@ -294,10 +304,11 @@ async def test_an_open_terminal_switches_to_the_newly_loaded_model(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_same_model_changes_nothing(monkeypatch):
+async def test_the_same_model_keeps_history_selection_and_refreshes_facts(monkeypatch):
     app, backend, said = session(monkeypatch, 'Qwen3.8-35B')
     assert await app._follow_local_model() is True
     assert said == [] and backend.n_ctx == 262144
+    backend._refresh_task_schema.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -311,7 +322,7 @@ async def test_with_no_model_loaded_the_turn_is_not_sent_and_says_why(monkeypatc
 async def test_a_session_that_cannot_switch_says_so(monkeypatch):
     app, _, said = session(monkeypatch, 'Other', fail='Model settings require Council handoff')
     assert await app._follow_local_model() is False
-    assert said[0][0] == 'error' and 'could not switch' in said[0][1] and app.model == 'Qwen3.8-35B'
+    assert said[0][0] == 'error' and 'could not refresh' in said[0][1] and app.model == 'Qwen3.8-35B'
 
 
 @pytest.mark.asyncio
@@ -330,7 +341,7 @@ async def test_explicit_model_stays_selected_while_still_served(monkeypatch):
     assert await app._follow_local_model() is True
     assert app.engine.model == app.model == 'Model-B'
     assert backend.n_ctx == 262144 and said == []
-    backend._refresh_task_schema.assert_not_called()
+    backend._refresh_task_schema.assert_called_once()
 
 
 @pytest.mark.asyncio

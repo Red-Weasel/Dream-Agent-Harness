@@ -115,7 +115,7 @@ async def test_image_configuration_and_reported_support_are_distinct_in_controls
     api.runtime['capabilities'] = b.capability_status()
     await open_controls(page, url)
     box = page.locator('#dc-active-settings')
-    for label in ('Tool images enabled', 'See tool registered'):
+    for label in ('Tool images enabled', 'Image viewer registered'):
         await expect(box.locator(f'dt:has-text("{label}") + dd')).to_contain_text('On' if enabled else 'Off')
     await expect(box).to_contain_text('Adapter configuration; not reported support')
     await expect(box).to_contain_text('not execution permission')

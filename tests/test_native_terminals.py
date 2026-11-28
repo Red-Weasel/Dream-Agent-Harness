@@ -127,8 +127,9 @@ async def test_node_file_routes_require_owner_and_pinned_workspace(tmp_path):
         assert (tmp_path / upload.json()['path']).read_bytes() == b'fixture'
         current = tmp_path / 'different'
         current.mkdir()
-        switched = await client.post('/api/deepsleep/upload?node=n&name=wrong.txt', headers=headers, content=b'never written')
-        assert switched.status_code == 400 and not list(current.iterdir())
+        switched = await client.post('/api/deepsleep/upload?node=n&name=pinned.txt', headers=headers, content=b'original repository')
+        assert switched.status_code == 200 and not list(current.iterdir())
+        assert (tmp_path / switched.json()['path']).read_bytes() == b'original repository'
 
 
 async def test_actual_native_pty_owns_input_resize_and_soft_close(tmp_path, monkeypatch):
@@ -285,7 +286,7 @@ async def test_terminal_authorization_precedes_replayed_device_query(tmp_path, m
             self.frames.append(packet)
             if packet.get('data') == '\x1b[6n':
                 # A native renderer can answer only after receiving authority.
-                if self.frames[0] == {'type': 'state', 'state': 'ready'}:
+                if self.frames[0].get('type') == 'state' and self.frames[0].get('state') == 'ready':
                     self.incoming.put_nowait({'type': 'input', 'data': '\x1b[1;1R'})
         async def close(self):
             pass

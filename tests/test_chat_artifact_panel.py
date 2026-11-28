@@ -139,7 +139,7 @@ GEOMETRY = """() => {
 
 WATCH_SLIDE = """() => { window.__slide = []; const p = document.getElementById('artpanel');
   for(const kind of ['transitionstart', 'transitionend']) p.addEventListener(kind, e => {
-    if(e.target === p && e.propertyName === 'transform') __slide.push([kind, getComputedStyle(p).transform]); });
+    if(e.target === p && e.propertyName === 'opacity') __slide.push([kind, getComputedStyle(p).opacity]); });
   return true; }"""
 
 
@@ -152,7 +152,7 @@ def card(page, title="Coffee Shop"):
     return page.locator("#stream .artcard", has_text=title)
 
 
-async def test_a_scripted_build_slides_the_page_in_beside_the_chat_and_the_view_stays_chat(build):
+async def test_a_scripted_build_fades_the_page_in_beside_the_chat_and_the_view_stays_chat(build):
     scripted, page, prompts, _ = build
     await page.evaluate(WATCH_SLIDE)
     before = await page.evaluate(GEOMETRY)
@@ -174,14 +174,14 @@ async def test_a_scripted_build_slides_the_page_in_beside_the_chat_and_the_view_
     await expect(page.locator("#artname")).to_have_text("Coffee Shop")                                   # the page's <title>
     await expect(page.locator("#artvn")).to_have_text("v1")
     assert await frame.locator("#h").get_attribute("data-ran") == "1", "the page's script ran"
-    # (2) the entry came from the right: the transition started off-screen and ended in place
-    # (the frame's text can resolve before the 200 ms slide has begun: wait for its first event)
+    # The preview fades into its reserved column without moving its layout.
+    # Its content can resolve before the first opacity transition event.
     await page.wait_for_function("window.__slide.length > 0")
     slide = await page.evaluate("window.__slide")
-    assert slide and slide[0][0] == "transitionstart" and slide[0][1] != "none" and slide[0][1] != "matrix(1, 0, 0, 1, 0, 0)", slide
+    assert slide and slide[0][0] == "transitionstart" and float(slide[0][1]) < 1, slide
     await page.wait_for_function("__slide.some(s => s[0] === 'transitionend')")
     assert (await page.evaluate(GEOMETRY))["transform"] in ("none", "matrix(1, 0, 0, 1, 0, 0)")
-    assert g["transition"] == "0.2s", g
+    assert g["transition"] == "0.18s", g
     # never steals: nothing in the page took the focus (the composer keeps it as before the build)
     assert await page.evaluate("document.activeElement && document.activeElement.id") in ("input", ""), "no focus() call"
     await shot(page, "chat-panel-open-1100x800.png")
@@ -438,7 +438,7 @@ async def test_the_header_pill_decides_whether_the_frame_may_reach_the_internet(
     https (never http, never a file); the pill turns it off (red, remembered) and rebuilds the open page under the
     no-network policy; on again restores it."""
     scripted, page, _, _ = build
-    # Chat shows no bars (DREAM-240): the header's pill is clicked through its chip under the composer.
+    # The shared composer exposes the preview network control directly.
     pill, chip = page.locator("#netpill"), page.locator("#cn-net")
     await expect(chip).to_be_visible()
     assert not await pill.evaluate("b => b.classList.contains('off')")
@@ -452,6 +452,7 @@ async def test_the_header_pill_decides_whether_the_frame_may_reach_the_internet(
     assert " http:" not in csp and "file:" not in csp and "'self'" not in csp, csp
     assert await f.get_attribute("sandbox") == "allow-scripts"                  # the sandbox itself is unchanged
     await expect(page.locator("#artnote")).to_contain_text("internet on (https only)")
+    await expect(chip).to_be_visible()
     await chip.click()
     assert await pill.evaluate("b => b.classList.contains('off')")
     assert await page.evaluate("localStorage.getItem('dream.previewNet')") == "0"
@@ -459,7 +460,35 @@ async def test_the_header_pill_decides_whether_the_frame_may_reach_the_internet(
     csp = frame_csp(await page.locator("#artbody iframe").get_attribute("srcdoc"))
     assert "https:" not in csp and "connect-src" not in csp, csp               # the pre-DREAM-234 policy
     await expect(page.frame_locator("#artbody iframe").locator("#h")).to_have_text("Beans & Steam")   # rebuilt, same page
+    await expect(chip).to_be_visible()
     await chip.click()
     assert not await pill.evaluate("b => b.classList.contains('off')")
     assert await page.evaluate("localStorage.getItem('dream.previewNet')") == "1"
     assert "connect-src https:" in frame_csp(await page.locator("#artbody iframe").get_attribute("srcdoc"))
+
+
+REPORT = ("<!doctype html><html><head><meta charset='utf-8'><title>Status Report</title></head><body>"
+          "<h1 id='h'>Status Report</h1><p><a id='toc' href='#results'>Results</a> <a id='rel' href='details.html'>Details</a></p>"
+          "<div style='height:2000px'></div><h2 id='results'>Results</h2>"
+          "<a id='more' href='#' onclick='this.dataset.n = (+this.dataset.n || 0) + 1; return false'>More</a></body></html>")
+
+
+async def test_a_reports_own_links_keep_it_open(build):
+    """DREAM-297: a srcdoc page's links resolve against Studio's own address, so a table of contents ("#results") or
+    a relative link loaded Studio's server into the frame, which then closed. An in-page link now moves within the
+    page and a relative one goes nowhere; the report stays open. A link the page handles itself stays its own."""
+    scripted, page, _, _ = build
+    await scripted.turn("write the status report", [("write_file", {"path": "status/index.html", "content": REPORT})])
+    frame = page.frame_locator("#artbody iframe")
+    await expect(frame.locator("#h")).to_have_text("Status Report")
+    await frame.locator("#toc").click()
+    await page.wait_for_timeout(300)
+    assert await frame.locator("body").evaluate("() => [location.href, scrollY > 0]") == ["about:srcdoc#results", True]
+    await frame.locator("#more").click()       # href="#" with "return false": the page's button, not a jump to the top
+    assert await frame.locator("#more").evaluate("a => [a.dataset.n, location.href, scrollY > 0]") == \
+        ["1", "about:srcdoc#results", True]
+    await frame.locator("#rel").click()
+    await page.wait_for_timeout(4000)          # past the 3 s a document that left is given before its frame closes
+    await expect(frame.locator("#h")).to_have_text("Status Report")
+    assert await frame.locator("body").evaluate("() => location.href") == "about:srcdoc#results"
+    await expect(page.locator("#artnote")).not_to_contain_text("closed")

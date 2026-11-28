@@ -84,7 +84,7 @@ async def test_chat_is_primary_and_preview_and_external_mode_are_preserved(studi
     await ready(page, url)
     # The welcome copy is the Dream branding's (workspace.js, DREAM-078); companion.js's older
     # "What would you like to work on?" is only the fallback it overwrites at load.
-    await expect(page.get_by_role("heading", name="Your ideas. A higher state.")).to_be_visible()
+    await expect(page.get_by_role("heading", name="Whats the Dream")).to_be_visible()
     await expect(page.locator("#input")).to_be_visible()
     await expect(page.locator("#rail")).to_be_hidden()
     await page.screenshot(path=str(tmp_path / "companion-empty.png"))
@@ -250,14 +250,15 @@ async def test_design_checkpoints_keyboard_and_retry_states(studio, tmp_path):
     await page.route("**/api/assets", lambda route: route.fulfill(json={"assets": []}))
     await more(page, "studio-design")                # the Artifacts tab shows no bars (DREAM-240): Design is under More
     await expect(page.get_by_role("heading", name="Build a shared design language")).to_be_visible()
-    await expect(page.get_by_role("tab", name="Design system")).to_be_focused()
+    # Design and Checkpoints are tabs of the Tools panel in Chat now (they were a drawer over the Artifacts tab).
+    dock = page.locator("#chat-tools-dock")
+    design = dock.get_by_role("tab", name="Design", exact=True)
+    await expect(design).to_have_attribute("aria-selected", "true")
+    await design.focus()
     await page.keyboard.press("Home")
-    await expect(page.get_by_role("tab", name="Metrics")).to_be_focused()
+    await expect(dock.get_by_role("tab").first).to_be_focused()
     await page.keyboard.press("ArrowRight")
-    await expect(page.get_by_role("tab", name="Checkpoints")).to_be_focused()
-    await page.keyboard.press("Escape")
-    await expect(page.locator("#rail")).to_be_hidden()
-    await expect(page.locator("#chat-menu > summary")).to_be_focused()    # the drawer gives the focus back to the menu
+    await expect(dock.get_by_role("tab").nth(1)).to_be_focused()
     await page.unroute("**/api/assets")
     await page.route("**/api/assets", lambda route: route.fulfill(status=503, json={"error": "unavailable"}))
     await more(page, "studio-design")
@@ -292,6 +293,8 @@ async def test_reconnect_and_send_failure_preserve_preview_and_draft(studio, tmp
     await show(srv, page)
     await page.frame_locator("#artbody iframe").locator("#draft").fill("Keep this live edit")
     await page.route("**/api/prompt", lambda route: route.fulfill(status=503, json={"error": "offline"}))
+    # In this narrow window the preview opened in the Artifacts view, which has no message box: the owner writes in Chat.
+    await page.locator("#dream-nav-chat").click()
     await expect(page.locator("#input")).to_be_visible()
     await page.locator("#input").fill("Keep my feedback")
     await page.locator("#send").click()
@@ -301,7 +304,7 @@ async def test_reconnect_and_send_failure_preserve_preview_and_draft(studio, tmp
     # Back off a disconnected socket deterministically, then use the real Retry.
     await page.evaluate("retry = 5; socket.close()")
     await expect(page.locator("#studio-connection")).to_be_visible()
-    await expect(page.locator("#artbody iframe")).to_be_visible()
+    await expect(page.locator("#artbody iframe")).to_have_count(1)        # kept (it is out of sight while Chat is in front)
     await expect(page.locator("#studio-connection")).to_contain_text("Your preview is kept here")
     await page.screenshot(path=str(tmp_path / "companion-reconnect.png"))
     await page.locator("#studio-retry").click()

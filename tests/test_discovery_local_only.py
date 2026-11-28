@@ -1,6 +1,5 @@
-"""Description discovery by default is for a local model only (owner, 2026-10-13: [feedback]): a Claude, CLI or
-remote session keeps the full tool list, system prompt and task skill selection. A DREAM_DISCOVERY_MODE set
-explicitly applies to every provider."""
+"""Shared description-first defaults supersede the historical local-only policy."""
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -18,9 +17,12 @@ DESCRIPTION_HEAD = DESCRIPTION_BASE[:60]
 
 @pytest.mark.parametrize("provider,descriptions", [
     (get_provider("machx"), True), (LOCAL_HTTP, True),
-    (get_provider("anthropic"), False), (get_provider("codex"), False), (REMOTE_HTTP, False),
+    (replace(get_provider("anthropic"), kind="openai"), True),
+    (replace(get_provider("codex"), kind="openai"), True), (REMOTE_HTTP, True),
+    (replace(get_provider("gemini"), kind="openai"), True), (get_provider("xai"), True),
+    (get_provider("anthropic"), False), (get_provider("codex"), False),
 ])
-def test_unset_is_descriptions_for_a_local_model_only(monkeypatch, provider, descriptions):
+def test_unset_is_descriptions_for_local_and_frontier(monkeypatch, provider, descriptions):
     _started_with(monkeypatch, None)
     assert discovery.for_provider(provider).descriptions is descriptions
 
@@ -32,11 +34,11 @@ def test_an_explicit_mode_applies_to_every_provider(monkeypatch, value, descript
         assert discovery.for_provider(provider).descriptions is descriptions
 
 
-def _engine(tmp_path, monkeypatch, provider):
+def _engine(tmp_path, monkeypatch, provider, shared=True):
     from dream.core import engine as engine_module
     from dream.memory.store import MemoryStore
     monkeypatch.setattr(engine_module.config, "SESSIONS_DIR", tmp_path / "sessions")
-    e = engine_module.Engine(provider=provider, model="fixture", workspace=tmp_path)
+    e = engine_module.Engine(provider=provider, model="fixture", workspace=tmp_path, shared_signin=shared)
     e._mcp = SimpleNamespace(servers=[])
     e._session_tools = {}
     e._built_tools = {"tools": [], "server": {}, "exempt_tool_ids": []}
@@ -46,7 +48,7 @@ def _engine(tmp_path, monkeypatch, provider):
     return e
 
 
-@pytest.mark.parametrize("provider,descriptions", [("machx", True), ("anthropic", False), ("codex", False)])
+@pytest.mark.parametrize("provider,descriptions", [("machx", True), ("anthropic", True), ("codex", True), ("gemini", True), ("xai", True)])
 def test_the_engine_system_prompt_follows_the_provider(tmp_path, monkeypatch, provider, descriptions):
     _started_with(monkeypatch, None)
     e = _engine(tmp_path, monkeypatch, provider)
@@ -56,10 +58,44 @@ def test_the_engine_system_prompt_follows_the_provider(tmp_path, monkeypatch, pr
         e.store.close()
 
 
-def test_a_remote_http_backend_keeps_the_full_tool_list(monkeypatch):
+def test_remote_and_local_http_backends_share_description_default(monkeypatch):
     _started_with(monkeypatch, None)
     remote = OpenAICompatBackend(provider=REMOTE_HTTP, model="m", system_prompt="S", tools=[], permission_cb=None)
     local = OpenAICompatBackend(provider=LOCAL_HTTP, model="m", system_prompt="S", tools=[], permission_cb=None)
-    assert not remote._discovery.descriptions and local._discovery.descriptions
+    assert remote._discovery.descriptions and local._discovery.descriptions
     assert not any("was built in discovery mode" in note for note in remote._discovery_notes)
 
+
+
+@pytest.mark.parametrize('provider', ['machx', 'anthropic', 'codex', 'grok', 'gemini', 'xai', 'openai'])
+async def test_default_http_wire_defers_full_schema_until_lookup(monkeypatch, provider):
+    import json
+    from test_description_discovery_http import _call_round, _run, _text_round, _toolset
+    _started_with(monkeypatch, None)
+    calls = []
+    backend = OpenAICompatBackend(provider=get_provider(provider), model='m', system_prompt='SYSTEM',
+                                  tools=_toolset(calls, 24), permission_cb=None)
+    backend.n_ctx = 1_000_000
+    events = await _run(backend, [
+        _call_round('tool_schema', {'name': 'ext__moon_phase'}, 'schema'),
+        _call_round('tool_call', {'name': 'ext__moon_phase', 'arguments': {'date': '2026-10-24'}}, 'invoke'),
+        _text_round('Finished.'),
+    ])
+    payloads = backend._client.payloads
+    surface = payloads[0]['tools']
+    assert {tool['function']['name'] for tool in surface} == {'tool_schema', 'tool_call'}
+    assert 'ext__moon_phase' in json.dumps(surface)
+    assert 'perigee' not in json.dumps(surface)
+    assert all(payload['tools'] == surface for payload in payloads)
+    assert calls == [('ext__moon_phase', {'date': '2026-10-24'})]
+    assert any(event.kind == 'tool_result' and 'perigee' in str(event.data) for event in events)
+
+
+@pytest.mark.parametrize('provider', ['anthropic', 'codex', 'grok', 'gemini'])
+def test_native_session_prompt_keeps_its_own_tool_protocol(tmp_path, monkeypatch, provider):
+    _started_with(monkeypatch, None)
+    engine = _engine(tmp_path, monkeypatch, provider, shared=False)
+    try:
+        assert DESCRIPTION_HEAD not in str(engine._system_prompt())
+    finally:
+        engine.store.close()

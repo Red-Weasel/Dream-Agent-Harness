@@ -263,7 +263,7 @@ def test_qualification_child_uses_private_config_without_changing_parent(qualifi
         report = Path(next(arg.split('=', 1)[1] for arg in argv if arg.startswith('--junitxml=')))
         report.write_text('<testsuite><testcase name="fixture"/></testsuite>')
         return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(qualification_script.subprocess, 'run', run)
+    monkeypatch.setattr(qualification_script, '_run_fixture_process', run)
     result = qualification_script.run_gate('http', timeout=1)
     assert result['status'] == 'verified'
     assert captured['CODEX_HOME'] != original.get('CODEX_HOME')

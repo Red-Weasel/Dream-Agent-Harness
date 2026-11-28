@@ -77,6 +77,13 @@ class IdleWorkQueue:
             return
         await self._stop_worker()
 
+    def hold(self) -> None:
+        """DREAM-612: start nothing more until foreground_finished(), without touching what runs now. For a
+        caller that has already ended the running job (the owner's Stop: what is still queued waits for the next
+        turn to finish, as after a stopped turn), or that lets it finish beside the foreground turn (a provider
+        that serves requests side by side)."""
+        self._foreground = True
+
     def foreground_finished(self) -> None:
         """Resume unstarted work after the idle grace, unless closed."""
         self._foreground = False

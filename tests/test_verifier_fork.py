@@ -41,6 +41,7 @@ def _with_verifier(monkeypatch, report="PASS", *, failed=False):
         runs.append((sub, prompt))
         return report, failed
 
+    monkeypatch.setattr(b, "_verifier_unavailable", lambda: "")
     monkeypatch.setattr(b, "_run_subagent", fake_run)
     return b, runs
 

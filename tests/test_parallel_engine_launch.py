@@ -170,11 +170,11 @@ def test_a_one_request_model_refuses_a_second_request_in_its_own_words(monkeypat
     assert local_settings.parse_value(control, "1") == 1
 
 
-def test_the_lanes_table_names_the_five_models_and_only_v41_takes_images_on_lanes():
+def test_the_lanes_table_names_the_five_models_and_v41_and_qwen_flash_take_images_on_lanes():
     from dream.local.models import DIRECTORY_ARCHITECTURES, LANE_ARCHITECTURES, LANE_IMAGE_ARCHITECTURES
-    assert LANE_ARCHITECTURES == ("mimo_v2", "deepseek_v41", "qwen4exp", "qwen35moe", "qwen35")    # DREAM-207
+    assert LANE_ARCHITECTURES == ("mimo_v2", "deepseek_v41", "qwen4exp", "qwen35moe", "qwen35", "inkling2_loop")  # DREAM-207, DREAM-778
     assert set(DIRECTORY_ARCHITECTURES) <= set(LANE_ARCHITECTURES)
-    assert LANE_IMAGE_ARCHITECTURES == ("deepseek_v41",)
+    assert LANE_IMAGE_ARCHITECTURES == ("deepseek_v41", "qwen4exp", "inkling2_loop")   # DREAM-438, DREAM-771
 
 
 # --- engine_lanes: what one launch takes from the model's own settings -------------------------------------------

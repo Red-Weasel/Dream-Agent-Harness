@@ -9,6 +9,14 @@ import pytest
 from test_load_screen_card import _gtk, _box, _labels, settings_for
 
 
+def provider_limits_fixture():
+    return dict(model='fixture-model', profile='auto', resolved_profile='frontier', profile_source='default',
+                fields={key: dict(value=value, source='Fixture default') for key, value in
+                        dict(context_limit=500000, output_tokens=16384, max_run_tools=400, idle_timeout_s=300).items()},
+                recommended=dict(context_limit=500000, output_tokens=16384, max_run_tools=400, idle_timeout_s=300),
+                note='Synthetic model metadata. No account or model is contacted.')
+
+
 def drain(Gtk):
     for _ in range(32):
         while Gtk.events_pending():
@@ -43,7 +51,7 @@ def screen(tmp_path, width):
                      label=f'Qwen 3.8 {i}B', display_name=f'Qwen 3.8 {i}B', quantization='Q4_K_M',
                      format='GGUF', size_gb=16.9, shard_count=1, vision=True, location='Expansion',
                      metadata_source='GGUF header', note='Local files stay on this computer.') for i in range(1, 65)]
-    panel.query = lambda action, callback, *args: callback(settings)
+    panel.query = lambda action, callback, *args: callback(provider_limits_fixture() if action == 'limits' else settings)
     panel.catalog_loaded(dict(choices=choices, council_choices=[], saved_council=None,
                               discovery=dict(scope='Configured model folders and mounted drives.', roots=['/library'],
                                              refresh='Refresh reads metadata only.', privacy='No uploads.')))
@@ -99,10 +107,10 @@ def test_native_library_selection_responsive_keyboard_and_live_facts(tmp_path, w
         shot(win, 'selected-file-details')
     panel.file_details.set_expanded(False)
     assert not calls
-    texts = [l.get_text() for l in _labels(panel.facts_box)]
+    texts = [label.get_text() for label in _labels(panel.facts_box)]
     assert '256K tokens' in texts and 'Supported · On' in texts
     panel.fields['ctx'][0].set_text('65536')
-    assert '64K tokens' in [l.get_text() for l in _labels(panel.facts_box)]
+    assert '64K tokens' in [label.get_text() for label in _labels(panel.facts_box)]
     assert '65,536' in panel.summary.get_text()
     assert panel.get_allocation().width <= width
     assert _box(panel.start, panel)[1] < 850
@@ -182,10 +190,12 @@ def test_actual_dream_shell_load_screen(tmp_path, width, height, state):
     from dream.desktop.window import DreamWindow
     win = DreamWindow(sys.executable, str(tmp_path), [], autostart=False)
     try:
+        win.onboarding.load_catalog = lambda: None
+        win.open_setup()
         settings = settings_for(tmp_path, 'qwen27')
         settings['facts'] = dict(context_limit=262144, context_source='GGUF metadata', configured_context=32768,
                                  vision=True, speculative=dict(supported=True, enabled=True, draft='Native MTP', count=3))
-        win.onboarding.query = lambda action, callback, *args: callback(settings)
+        win.onboarding.query = lambda action, callback, *args: callback(provider_limits_fixture() if action == 'limits' else settings)
         if state == 'local':
             win.onboarding.catalog_loaded(dict(choices=[dict(id='local', kind='local', provider='machx', ready=True,
                 path='/library/Qwen3.8-27B/Q4_K_M.gguf', label='Qwen 3.8 27B', display_name='Qwen 3.8 27B',
@@ -214,19 +224,9 @@ def test_actual_dream_shell_load_screen(tmp_path, width, height, state):
         viewport = _box(win.welcome.get_parent(), win)
         assert panel[1] + panel[3] >= viewport[1] + viewport[3] - 30, (panel, viewport)
         assert not win.welcome_title.get_visible() and not win.welcome_description.get_visible()
-        assert win.welcome.get_overlay_pass_through(win.welcome_art)
+        assert not hasattr(win, 'welcome_art'), 'Circle artwork belongs only to Home'
         assert not hasattr(win.onboarding, 'artwork')
         shot(win, f'dream-shell-{state}-{width}x{height}')
-        if width >= 1920:
-            from gi.repository import Gdk
-            assert win._welcome_art_available
-            x = panel[0] + panel[2] + 24
-            pix = Gdk.pixbuf_get_from_window(win.get_window(), x, viewport[1], width - x - 25, viewport[3])
-            pixels, stride, channels = pix.get_pixels(), pix.get_rowstride(), pix.get_n_channels()
-            glowing = sum(pixels[y * stride + x * channels] > 180 and pixels[y * stride + x * channels + 1] > 90
-                          and pixels[y * stride + x * channels + 2] > 35
-                          for y in range(0, pix.get_height(), 3) for x in range(0, pix.get_width(), 3))
-            assert glowing > 1000, 'Eclipse glow must be painted on the spare canvas'
         if state == 'provider' and width == 2559:
             win.onboarding.engines.clicked()
             drain(Gtk)
@@ -267,7 +267,8 @@ def test_switching_to_provider_clears_pending_local_inspection(tmp_path, monkeyp
     release = threading.Event()
     def delayed(*args, **kwargs):
         release.wait(3)
-        return SimpleNamespace(returncode=0, stdout=json.dumps(settings), stderr='')
+        payload = provider_limits_fixture() if args[0][3] == 'limits' else settings
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr='')
     monkeypatch.setattr(onboarding.subprocess, 'run', delayed)
     panel.query = Onboarding.query.__get__(panel)
     try:
@@ -278,11 +279,17 @@ def test_switching_to_provider_clears_pending_local_inspection(tmp_path, monkeyp
         shot(win, 'loading-settings')
         panel.engines.set_active(0)
         assert not panel.spinner.get_property('active')
-        assert panel.start.get_sensitive() and panel.settings is None
+        assert not panel.start.get_sensitive() and panel.settings is None
         release.set()
-        drain(Gtk)
+        for _ in range(5):
+            drain(Gtk)
+            if panel.start.get_sensitive():
+                break
+        assert panel.start.get_sensitive() and panel.limit_snapshot is not None
         assert panel.engines.get_active() == 0 and panel.settings is None
-        assert panel.main_model.get_visible() and not panel.card.get_visible()
+        # DREAM-439: a cloud model is chosen from the provider list; no typed model field is shown.
+        assert panel.provider_model_row.get_visible() and not panel.main_model.get_visible()
+        assert not panel.card.get_visible()
         assert panel.message.get_text() == '' and not calls
     finally:
         release.set()
@@ -354,7 +361,10 @@ def test_welcome_form_remains_usable_without_optional_cairo_bridge(tmp_path, mon
     win = DreamWindow(sys.executable, str(tmp_path), [], autostart=False)
     try:
         drain(Gtk)
-        assert not win._welcome_art_available
+        win.onboarding.load_catalog = lambda: None
+        win.open_setup()
+        drain(Gtk)
+        assert not hasattr(win, 'welcome_art')
         assert win.onboarding.engines.get_mapped()
         assert win.child_pid is None and not win.running
     finally:
@@ -407,13 +417,16 @@ def test_welcome_real_pointer_routes_through_artwork(tmp_path, width, height, ca
     import sys
     from concurrent.futures import ThreadPoolExecutor
     from playwright.sync_api import sync_playwright
+    from dream.desktop import engine_controls
+    from dream.desktop.onboarding import Onboarding
     from dream.desktop.window import DreamWindow
+    monkeypatch.setattr(engine_controls, 'served_model', lambda: None)
     worker = ThreadPoolExecutor(max_workers=1)
     browser_state = {}
 
     def browser_start():
         driver = sync_playwright().start()
-        browser = driver.chromium.launch(headless=True)
+        browser = driver.chromium.launch(headless=True, args=['--disable-gpu'])
         page = browser.new_page(viewport={'width': width + 60, 'height': height + 60})
         page.goto(url)
         browser_state.update(driver=driver, browser=browser, page=page)
@@ -436,13 +449,15 @@ def test_welcome_real_pointer_routes_through_artwork(tmp_path, width, height, ca
                 raise ImportError('cairo bridge is not installed')
             monkeypatch.setattr(gi, 'require_foreign', unavailable)
         win = DreamWindow(sys.executable, str(tmp_path), [], autostart=False)
-        assert not win.welcome_art.get_has_window()
-        assert win._welcome_art_available == cairo_available
+        win.onboarding.load_catalog = lambda: None
+        win.open_setup()
+        assert not hasattr(win, 'welcome_art')
         panel = win.onboarding
         catalog = dict(choices=[dict(id='provider', kind='provider', provider='codex', ready=True,
                                      label='Codex', note='Installed client fixture.')], council_choices=[])
         query_calls, browse_calls, launches = [], [], []
-        panel.query = lambda action, callback, *args: (query_calls.append(action), callback(catalog))
+        panel.query = lambda action, callback, *args: (query_calls.append(action), callback(provider_limits_fixture() if action == 'limits' else catalog))
+        panel.load_catalog = Onboarding.load_catalog.__get__(panel)
         monkeypatch.setattr(win, 'launch_selection', launches.append)
         monkeypatch.setattr(panel, 'browse_model', lambda folder=False: browse_calls.append(folder))
         panel.catalog_loaded(catalog)
@@ -450,12 +465,34 @@ def test_welcome_real_pointer_routes_through_artwork(tmp_path, width, height, ca
         drain(Gtk)
 
         def click(widget):
+            assert widget.get_mapped() and widget.get_sensitive(), 'Pointer targets must be visible and enabled'
+            parent = widget.get_parent()
+            while parent is not None:
+                if isinstance(parent, Gtk.ScrolledWindow):
+                    _, local_y = widget.translate_coordinates(parent, 0, 0)
+                    adjustment = parent.get_vadjustment()
+                    top = adjustment.get_value() + local_y
+                    adjustment.clamp_page(top, top + widget.get_allocated_height())
+                    drain(Gtk)
+                parent = parent.get_parent()
             x, y, w, h = _box(widget, win)
+            assert 0 <= y + h / 2 < win.get_allocated_height(), 'Scroll pointer targets into the native viewport'
             def pointer():
                 page = browser_state['page']
                 # Broadway exposes each native toplevel as a canvas. Use its
                 # actual browser position, with GTK widget coordinates inside it.
                 canvas = page.locator('canvas').first.bounding_box()
+                viewport = page.viewport_size
+                # Broadway offsets floating toplevels and includes GTK shadows
+                # outside the requested client size. Keep the whole native frame
+                # on its private browser display before delivering pointer input.
+                page.set_viewport_size({
+                    'width': max(viewport['width'], int(canvas['x'] + canvas['width']) + 32),
+                    'height': max(viewport['height'], int(canvas['y'] + canvas['height']) + 32),
+                })
+                canvas = page.locator('canvas').first.bounding_box()
+                viewport = page.viewport_size
+                assert canvas['y'] + y + h / 2 < viewport['height'], (canvas, viewport, (x, y, w, h))
                 page.mouse.click(canvas['x'] + x + w / 2, canvas['y'] + y + h / 2)
             run_browser(pointer)
 
@@ -463,6 +500,10 @@ def test_welcome_real_pointer_routes_through_artwork(tmp_path, width, height, ca
         assert win.native_view == 'home', 'Control pointer must reach the sidebar'
         click(win.nav_buttons['chat'])
         assert win.native_view == 'chat'
+        assert not panel.get_mapped()
+        win.open_setup()
+        drain(Gtk)
+        assert panel.get_mapped(), 'Reopen the chooser after leaving it for Chat'
         click(panel.engines)
         shot(win, f'pointer-chooser-{width}x{height}-cairo-{cairo_available}')
         assert panel.engines.popover.get_mapped(), 'Physical pointer must open the model chooser'
@@ -472,12 +513,18 @@ def test_welcome_real_pointer_routes_through_artwork(tmp_path, width, height, ca
         assert not panel.engines.popover.get_mapped()
         click(panel.engines)
         run_browser(lambda: browser_state['page'].keyboard.press('Escape'))
-        click(panel.main_model)
-        run_browser(lambda: browser_state['page'].keyboard.type('pointer-model'))
-        assert panel.main_model.get_text() == 'pointer-model'
+        # DREAM-439: a cloud model is chosen from the list; there is no typed model field to reach.
+        assert panel.provider_model_select.get_mapped() and not panel.main_model.get_mapped()
+        assert not panel.library_actions.get_mapped(), 'Cloud agents do not expose local file controls'
+        win._show_engine_state()
+        click(win.load_button)
+        assert panel.load_only and panel.library_actions.get_mapped(), (
+            win.get_size(), _box(win.load_button, win), win.workspace.get_visible_child_name(),
+            win.native_view, win.engine_busy, win.engine_model)
         click(panel.browse_file)
         click(panel.browse_folder)
         assert browse_calls == [False, True]
+        query_calls.clear()
         click(panel.refresh)
         assert query_calls == ['catalog']
         # The sidebar is the owner's working control; the form must work too.
@@ -485,6 +532,9 @@ def test_welcome_real_pointer_routes_through_artwork(tmp_path, width, height, ca
         assert win.native_view == 'home'
         click(win.nav_buttons['chat'])
         assert win.native_view == 'chat'
+        win.open_setup()
+        drain(Gtk)
+        assert panel.get_mapped()
         click(panel.engines)
         assert panel.engines.popover.get_mapped()
         run_browser(lambda: browser_state['page'].keyboard.press('Escape'))
@@ -498,10 +548,7 @@ def test_welcome_real_pointer_routes_through_artwork(tmp_path, width, height, ca
                 click(panel.engines)
                 assert panel.engines.popover.get_mapped()
                 run_browser(lambda: browser_state['page'].keyboard.press('Escape'))
-                click(panel.main_model)
-                run_browser(lambda: browser_state['page'].keyboard.press('Control+a'))
-                run_browser(lambda: browser_state['page'].keyboard.type(str(resized_width)))
-                assert panel.main_model.get_text() == str(resized_width)
+                assert panel.provider_model_select.get_mapped() and not panel.main_model.get_mapped()
         if width == 1920 and cairo_available:
             import copy
             import json

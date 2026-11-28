@@ -14,6 +14,9 @@ HOST = os.environ.get('DREAM_MACHX_HOST', '127.0.0.1')
 PORT = int(os.environ.get('DREAM_MACHX_PORT', '11435'))
 LOAD_REQUEST = 'engine-load-request.json'
 LOAD_STATUS = 'engine-load-status.json'
+# What the window's own load loaded, written beside LOAD_STATUS: {"pid", "model", "options"} (startup.LOADED_MARKER).
+# Load model and start (DREAM-427) attaches its new conversation to that model with those options.
+LOADED_MARKER = 'loaded-engine.json'
 
 
 def served_model(timeout: float = 2.0, *, base: str | None = None) -> str | None:
@@ -77,3 +80,14 @@ def load_status(path) -> tuple[str, str] | None:
         return str(data['state']), str(data['message'])
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def loaded_engine(folder) -> dict:
+    """What the window's own load recorded in `folder` (LOADED_MARKER), or {} before it writes one or when the file
+    is not a JSON object."""
+    try:
+        with open(os.path.join(folder, LOADED_MARKER), encoding='utf-8') as stream:
+            data = json.load(stream)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}

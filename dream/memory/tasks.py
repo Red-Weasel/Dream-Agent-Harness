@@ -10,6 +10,7 @@ writer, the same conventions (ISO timestamps, a lock around every statement).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -46,6 +47,26 @@ def wake_lines_if_present(store: Any, limit: int = 8, scope: Any = _ALL) -> list
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@contextmanager
+def _task_write(conn):
+    """Serialize admission and updates across distinct MemoryStore connections.
+
+    MissionService already owns a transaction. Standalone task tools must also
+    reserve the writer before inspecting dependencies or managed ownership.
+    """
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        if own and conn.in_transaction:
+            conn.commit()
+    except BaseException:
+        if own:
+            conn.rollback()
+        raise
 
 
 class TaskStore:
@@ -114,7 +135,7 @@ class TaskStore:
         """``project`` moves the task to that project (DREAM-108)."""
         # Read/validate/write under the same lock: a managed link cannot race a
         # legacy update into marking the protected row complete or moving it.
-        with self._lock:
+        with self._lock, _task_write(self._conn):
             cur = self.get(task_id)
             if cur is None:
                 return None
@@ -124,6 +145,15 @@ class TaskStore:
                 raise ValueError("managed task scope and contract are immutable; request a new reviewed run")
             if status is not None and status not in STATUSES:
                 raise ValueError(f"status must be one of {', '.join(STATUSES)}")
+            if status == "active" and cur["status"] != "active":
+                # Lucid and model tools share this admission check. Mission
+                # assignments are planning records, but their dependencies must
+                # not be bypassed by task_update outside the board.
+                from ..missions import dependency_blockers
+                blockers = dependency_blockers(self._conn, task_id)
+                if blockers:
+                    raise ValueError("Finish prerequisite tasks before starting this task: "
+                                     + ", ".join(f"#{item}" for item in blockers))
             new_title = " ".join(str(title).split())[:200] if title is not None else cur["title"]
             if not new_title:
                 raise ValueError("a task needs a title")

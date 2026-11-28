@@ -6,14 +6,14 @@
    order; every control that sets its own colours is written as `.nd .x` (0,2,0) so it outranks both, and hover and
    focus states carry the page id (1,x,x) so companion.css's `button:hover` (0,3,1) never repaints them. */
 #dream-nested-page{
-  --nd-bg:#0b0a0e;--nd-card:#151318;--nd-raised:#1c1a21;--nd-hover:#221f28;--nd-select:#2a1f33;
-  --nd-line:#26232c;--nd-line-strong:#48434f;
-  --nd-fg1:#fafafa;--nd-fg2:#b3aeba;--nd-fg3:#918b98;   /* fg3: placeholders and decoration; 4.5:1 on every surface it sits on */
-  --nd-accent:#ff8a4c;--nd-on-accent:#1a0e08;--nd-rose:#ff7aa8;   /* the corona; the thinking rose */
-  --nd-accent-wash:rgba(255,138,76,.10);--nd-accent-line:rgba(255,138,76,.45);
-  --nd-seg-on:#8e7bb4;--nd-on-seg:#0b0a0e;   /* a checked segment: 3:1 and more against the page and a panel */
+  --nd-bg:#000000;--nd-card:#000000;--nd-raised:#050505;--nd-hover:#101010;--nd-select:#131313;
+  --nd-line:#303030;--nd-line-strong:#505050;
+  --nd-fg1:#f2f2f2;--nd-fg2:#b8b8b8;--nd-fg3:#a6a6a6;   /* fg3: placeholders and decoration; 4.5:1 on every surface it sits on */
+  --nd-accent:#f0609e;--nd-on-accent:#070707;--nd-rose:#f0609e;   /* the corona; the thinking rose */
+  --nd-accent-wash:rgba(240,96,158,.10);--nd-accent-line:rgba(240,96,158,.45);
+  --nd-seg-on:#f0609e;--nd-on-seg:#070707;   /* a checked segment: 3:1 and more against the page and a panel */
   /* the owner's pip colours: green working, yellow verifying, orange needs you, red failed or stopped, pewter the rest */
-  --nd-ok:#58c98a;--nd-verify:#f2c14e;--nd-needs:#ff8a4c;--nd-fail:#ff5566;--nd-pewter:#4a4650;--nd-on-pewter:#e7e3eb;--nd-on-status:#0b0a0e;
+  --nd-ok:#58c98a;--nd-verify:#f2c14e;--nd-needs:#ff8a4c;--nd-fail:#ff5566;--nd-pewter:#505050;--nd-on-pewter:#f2f2f2;--nd-on-status:#070707;
   --nd-fail-wash:rgba(255,85,102,.08);--nd-fail-line:rgba(255,85,102,.45);
   --nd-sans:var(--sans,Cantarell,"Noto Sans",system-ui,sans-serif);--nd-mono:ui-monospace,"SFMono-Regular",Menlo,monospace;
   --nd-s1:4px;--nd-s2:8px;--nd-s3:12px;--nd-s4:16px;--nd-s6:24px;--nd-s8:32px;
@@ -29,7 +29,7 @@
    2026-09-30 screenshots: the panel hid Send and every worker card). */
 html[data-dream-view=nested].understand-open #main{display:none!important}
 html[data-dream-view=nested].understand-open #dream-nested-page{position:relative;inset:auto;flex:1 1 0;order:0}
-html[data-dream-view=nested] footer,html[data-dream-view=nested] .studio-foot{display:none!important}
+html[data-dream-view=nested] body>footer,html[data-dream-view=nested] .studio-foot{display:none!important}
 .nd *{box-sizing:border-box}
 .nd-num{font-variant-numeric:tabular-nums}
 .nd button{font:inherit;color:inherit;background:none;border:0;padding:0;min-height:0;cursor:pointer}
@@ -87,13 +87,20 @@ button.nd-pip::before{content:"";position:absolute;inset:-4px}
 .nd .nd-pip.nd-working{background:var(--nd-ok);color:var(--nd-on-status)}
 .nd .nd-pip.nd-verifying{background:var(--nd-verify);color:var(--nd-on-status)}
 .nd .nd-pip.nd-needs{background:var(--nd-needs);color:var(--nd-on-accent)}
-.nd .nd-pip.nd-failed,.nd .nd-pip.nd-stopped{background:var(--nd-fail);color:var(--nd-on-status)}
+/* DREAM-702 (the owner, 2026-11-21): a finished worker's box is grey, and its number and ring say how it went --
+   green: it finished well; red: it failed; yellow: it ended some other way (stopped, cut off, outcome not known).
+   A solid green box stays "working now". The number's tints keep 4.5:1 on the grey. */
+.nd .nd-pip.nd-done{color:#8ff0b8;box-shadow:inset 0 0 0 2px var(--nd-ok)}
+.nd .nd-pip.nd-failed{color:#ffb3bb;box-shadow:inset 0 0 0 2px var(--nd-fail)}
+.nd .nd-pip.nd-stopped,.nd .nd-pip.nd-unknown{color:var(--nd-verify);box-shadow:inset 0 0 0 2px var(--nd-verify)}
 /* Hovered or focused, a pip keeps its state colour (a little brighter) and its readable text. */
 #dream-nested-page .nd-pip:hover,#dream-nested-page .nd-pip:focus-visible{background:var(--nd-pewter);color:var(--nd-on-pewter);filter:brightness(1.12)}
 #dream-nested-page .nd-pip.nd-working:hover,#dream-nested-page .nd-pip.nd-working:focus-visible{background:var(--nd-ok);color:var(--nd-on-status)}
 #dream-nested-page .nd-pip.nd-verifying:hover,#dream-nested-page .nd-pip.nd-verifying:focus-visible{background:var(--nd-verify);color:var(--nd-on-status)}
 #dream-nested-page .nd-pip.nd-needs:hover,#dream-nested-page .nd-pip.nd-needs:focus-visible{background:var(--nd-needs);color:var(--nd-on-accent)}
-#dream-nested-page .nd-pip.nd-failed:hover,#dream-nested-page .nd-pip.nd-stopped:hover,#dream-nested-page .nd-pip.nd-failed:focus-visible,#dream-nested-page .nd-pip.nd-stopped:focus-visible{background:var(--nd-fail);color:var(--nd-on-status)}
+#dream-nested-page .nd-pip.nd-done:hover,#dream-nested-page .nd-pip.nd-done:focus-visible{color:#8ff0b8}
+#dream-nested-page .nd-pip.nd-failed:hover,#dream-nested-page .nd-pip.nd-failed:focus-visible{color:#ffb3bb}
+#dream-nested-page .nd-pip:is(.nd-stopped,.nd-unknown):hover,#dream-nested-page .nd-pip:is(.nd-stopped,.nd-unknown):focus-visible{color:var(--nd-verify)}
 .nd .nd-pip.nd-pausing,.nd .nd-pip.nd-stopping{background:var(--nd-ok);color:var(--nd-on-status)}
 #dream-nested-page .nd-pip.nd-pausing:hover,#dream-nested-page .nd-pip.nd-stopping:hover,#dream-nested-page .nd-pip.nd-pausing:focus-visible,#dream-nested-page .nd-pip.nd-stopping:focus-visible{background:var(--nd-ok);color:var(--nd-on-status)}
 /* A worker still waiting for an engine lane is doing nothing yet: pewter, whatever its pause or stop says. */
@@ -155,10 +162,10 @@ html.companion[data-dream-view=nested] #rail:not(.hide){z-index:6;inset:0 0 0 au
 }
 .nd-orch-body{flex:1;min-height:0;display:flex;flex-direction:column}
 /* The picture gives way first when the column is short (down to what keeps its move button), long before a request does. */
-.nd-hero{position:relative;height:128px;flex:0 9999 auto;min-height:44px;overflow:hidden;background:#07060a}
+.nd-hero{position:relative;height:128px;flex:0 9999 auto;min-height:44px;overflow:hidden;background:#000000}
 .nd-hero img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:68% 48%}
-.nd .nd-hero .nd-move{position:absolute;top:var(--nd-s2);right:var(--nd-s2);color:#fafafa;background:rgba(7,6,10,.55)}
-#dream-nested-page .nd-hero .nd-move:hover,#dream-nested-page .nd-hero .nd-move:focus-visible{background:rgba(7,6,10,.8);color:#fff}
+.nd .nd-hero .nd-move{position:absolute;top:var(--nd-s2);right:var(--nd-s2);color:#f2f2f2;background:rgba(7,7,7,.55)}
+#dream-nested-page .nd-hero .nd-move:hover,#dream-nested-page .nd-hero .nd-move:focus-visible{background:rgba(7,7,7,.8);color:#fff}
 .nd-goal-wrap{flex:none;padding:var(--nd-s3) var(--nd-s4) 0;container-type:inline-size}
 .nd-goal{margin:0;font:400 var(--nd-t14)/1.5 var(--nd-sans);color:var(--nd-fg1);text-wrap:pretty;overflow-wrap:anywhere}
 /* A short goal is the column's heading, as in the mockup; a long one reads as normal text (owner, 2026-09-30). */
@@ -192,6 +199,7 @@ html.companion[data-dream-view=nested] #rail:not(.hide){z-index:6;inset:0 0 0 au
 .nd-tool-args{font-family:var(--nd-mono);font-size:var(--nd-t12);color:var(--nd-fg1);min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nd-badge{font-size:var(--nd-t12);color:var(--nd-fg2);white-space:nowrap}
 .nd-badge.nd-bad{color:var(--nd-fail)}
+.nd-badge.nd-warn{color:var(--nd-verify)}   /* DREAM-727: a command that ran and ended with an error code */
 .nd-think{border-left:2px solid var(--nd-rose);padding-left:var(--nd-s3)}
 .nd-think summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:var(--nd-s2);font-size:var(--nd-t12);color:var(--nd-rose);min-height:32px}
 .nd-think summary::-webkit-details-marker{display:none}
@@ -488,6 +496,8 @@ html.companion[data-dream-view=nested] #rail:not(.hide){z-index:6;inset:0 0 0 au
   .nd-needs-sec{padding-top:var(--nd-s3)}
   .nd-needs-sec.nd-quiet{display:none}
   .nd-ask{padding:var(--nd-s2) var(--nd-s3);gap:var(--nd-s1)}
+  /* DREAM-638: narrower columns here, so five choices are two or three rows and stay above the composer */
+  #nd-stack .nd-opts{grid-template-columns:repeat(auto-fill,minmax(min(100%,10rem),1fr))}
   #nd-stack .nd-ask[data-ask] .nd-ask-reason{order:1}
   #nd-stack .nd-ask[data-ask] .nd-more{order:2}
   #nd-stack .nd-ask[data-ask] .nd-ask-reason:not(.nd-whole){display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}

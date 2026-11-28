@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import stat
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -414,7 +415,9 @@ async def test_sign_in_actions_sit_behind_the_token_and_origin_and_never_reach_t
 
     assert seen == []                                    # no sign-in action was handed to the session
     other = await client.post('/api/control', json={'action': 'permission_mode_status'}, headers=auth)
-    assert other.json() == {'ok': True, 'result': {'handled': True}} and len(seen) == 1
+    assert other.json() == {'ok': True, 'result': {'handled': True},
+                            'identity': {'session_id': 'one', 'workspace': ''}}
+    assert len(seen) == 1
 
 
 async def test_sign_in_is_answered_while_the_session_control_is_busy_or_absent(tmp_path, monkeypatch):
@@ -437,8 +440,9 @@ async def test_sign_in_is_answered_while_the_session_control_is_busy_or_absent(t
 # --- 2. /login ------------------------------------------------------------------------------------------------------------
 
 class NoModel:
-    """An engine whose every use is an error: /login must not touch it."""
+    """Passive account mode is readable; /login must not execute engine work."""
     store = None
+    shared_signin = False
 
     def __getattr__(self, name):
         raise AssertionError(f'/login used the engine: {name}')
@@ -490,6 +494,16 @@ async def test_slash_login_in_the_desktop_makes_the_same_request_as_the_button(t
     assert 'still waiting' in (await slash('/login grok', server))[0]
     assert (await slash('/login nonsense', server))[0].startswith('Unknown sign-in provider')
     assert server.login.desktop_view() == waiting
+
+
+@pytest.mark.parametrize('command', ['/login', '/login claude', '/login codex'])
+async def test_shared_account_login_routes_to_accounts_without_cli_or_turn(home, monkeypatch, command):
+    import subprocess
+    monkeypatch.setattr(NoModel, 'shared_signin', True)
+    monkeypatch.setattr(subprocess, 'Popen', Mock(side_effect=AssertionError('spawned')))
+    monkeypatch.setattr(pl, 'slash_lines', Mock(side_effect=AssertionError('CLI login requested')))
+    lines = await slash(command)
+    assert lines == ['Open Accounts in Dream to connect this provider. Chat and Bots use the same sign-in.']
 
 
 # --- 2. /login typed into a Studio prompt box (POST /api/prompt) ------------------------------------------------------

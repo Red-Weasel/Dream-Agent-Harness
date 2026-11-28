@@ -2,6 +2,7 @@
 import json
 from playwright.async_api import expect
 from test_deepsleep_ui import board_page, add
+from deepsleep_display import close_message_label, display, message_label, set_display, sync_workspace  # noqa: F401
 
 SHIFT_ENTER = '\x1b[13;2u'
 
@@ -59,7 +60,7 @@ async def test_shift_enter_blocked_when_process_stops_or_transport_disconnects(b
 async def test_native_shift_enter_is_not_rewritten(board_page):
     page,api,errors=board_page
     api.state['nodes']=[{'id':'native-1','provider':'anthropic','profile':'native','title':'Native Claude','state':'ready','layout':{'x':30,'y':30,'width':580,'height':480}}]
-    await page.get_by_role('button',name='Refresh workspace').click()
+    await sync_workspace(page)
     await expect(page.locator('.xterm-helper-textarea')).to_have_count(1)
     await page.locator('.xterm-helper-textarea').focus();before=len(inputs(api))
     await page.keyboard.press('Shift+Enter')

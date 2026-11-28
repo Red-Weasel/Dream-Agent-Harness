@@ -63,7 +63,7 @@ def _read_studio_media(path: Path, limit: int) -> bytes:
         os.close(directory)
 
 
-def prepare_studio_media(html_path: Path, html: str) -> str:
+def prepare_studio_media(html_path: Path, html: str, *, workspace: Path | None = None) -> str:
     """The page as the Studio frame can run it, without changing disk files: local media
     (as before), and -- A0 -- the page's own stylesheets, classic scripts, images and the
     fonts and images its CSS names, inlined from its folder tree with the same pinned reads
@@ -80,7 +80,14 @@ def prepare_studio_media(html_path: Path, html: str) -> str:
     """
     from bs4 import BeautifulSoup
 
-    root = html_path.resolve().parent
+    try:
+        root = html_path.resolve().parent
+    except (OSError, RuntimeError, ValueError):
+        if workspace is None:
+            raise
+        return html
+    if workspace is not None and not root.is_relative_to(workspace):
+        return html
     soup = BeautifulSoup(html, "html.parser")
     total = 0
     changed = False
@@ -118,10 +125,23 @@ def prepare_studio_media(html_path: Path, html: str) -> str:
             changed = True
     if html_path.suffix.lower() in {".html", ".htm"}:
         left: list[str] = []      # files the page loads by URL that stay URLs, each with its reason
-        assets = _StudioAssets(root, total, left)
+        remote_base = _remote_base_url(soup)
+        assets = _StudioAssets(root, total, left, remote_base=remote_base)
         changed = _inline_page_assets(soup, assets) or changed
         changed = _inline_modules(soup, assets) or changed
-        needs = _needs_site_frame(soup) + (["fetch() of a local file in a module"] if assets.module_fetch else [])
+        if remote_base is not None and assets.saw_relative and soup.find("base", href=True) is None:
+            # A saved copy of a live page (its CSS, scripts and images still on its own site) had no
+            # <base>, so its relative URLs had nothing to resolve against and showed as missing. Give the
+            # frame the page's own origin (from its <base>, canonical link or og:url) and it loads them
+            # from the site, as a real browser does -- internet on, https only, the sandbox unchanged.
+            head = soup.head
+            if head is None:
+                head = soup.new_tag("head")
+                (soup.html or soup).insert(0, head)
+            head.insert(0, soup.new_tag("base", href=remote_base))
+            changed = True
+        needs = _needs_site_frame(soup, remote_base) + (
+            ["fetch() of a local file in a module"] if assets.module_fetch else [])
         if needs or left:
             _add_notice(soup, needs, left)
             changed = True
@@ -133,9 +153,11 @@ class _StudioAssets:
     MAX_ASSET_BYTES per file, MAX_STUDIO_MEDIA_BYTES for the page (media counted). A file
     that cannot be inlined is left as the URL it was and named with its reason."""
 
-    def __init__(self, root: Path, total: int, left: list[str]) -> None:
+    def __init__(self, root: Path, total: int, left: list[str], remote_base: str | None = None) -> None:
         self.root, self.total, self.left = root, total, left
         self.module_fetch = False      # an inlined module fetches a local file by URL (the notice says so)
+        self.remote_base = remote_base # a public https <base> is in effect: relative refs load from the site
+        self.saw_relative = False      # a relative ref was seen (so an injected <base> is warranted)
 
     def read(self, ref: str, base: Path, kinds: tuple[str, ...] | None) -> tuple[Path, bytes, str] | None:
         """(path, bytes, mime) for a local reference whose type starts with one of ``kinds`` (None:
@@ -147,6 +169,9 @@ class _StudioAssets:
             return None
         if url.scheme or url.netloc or not url.path or ref.startswith(("/", "\\", "#")):
             return None
+        if self.remote_base is not None:
+            self.saw_relative = True
+            return None            # a relative ref under a remote <base>: the frame loads it from the site
         shown = unquote(url.path)
         try:
             path = (base / shown).resolve()
@@ -334,9 +359,12 @@ def _inline_modules(soup: Any, assets: _StudioAssets) -> bool:
     return True
 
 
-def _needs_site_frame(soup: Any) -> list[str]:
+def _needs_site_frame(soup: Any, remote_base: str | None = None) -> list[str]:
     """What the frame still cannot run once everything local is inlined: a module file that stayed a URL and
-    a script that fetches a local file by URL."""
+    a script that fetches a local file by URL. Under a remote <base> those relative URLs resolve against the
+    page's own site and the frame loads them (internet on), so they are not missing."""
+    if remote_base is not None:
+        return []
     needs: list[str] = []
     for tag in soup.find_all("script"):
         kind = str(tag.get("type") or "").strip().lower()
@@ -369,6 +397,36 @@ def _add_notice(soup: Any, needs: list[str], left: list[str]) -> None:
         soup.html.append(notice)
     else:
         soup.append(notice)
+
+
+def _remote_base_url(soup: Any) -> str | None:
+    """A public https origin the page's RELATIVE assets should resolve against, so a saved copy of a live
+    page renders from that site in the preview instead of showing its CSS, scripts and images as missing
+    local files. An explicit <base href> wins (only if it is https with a host; an http or relative base is
+    the page's own choice and is left alone); otherwise the page's canonical link or og:url. None when the
+    page declares no such origin -- then nothing changes and the old local-only behaviour holds."""
+    def ok(value: Any) -> str | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            parts = urlsplit(value.strip())
+        except ValueError:
+            return None
+        return value.strip() if parts.scheme == "https" and parts.netloc else None
+    base = soup.find("base", href=True)
+    if base is not None:
+        return ok(base.get("href"))          # an http/relative base: the page meant that; do not override
+    for link in soup.find_all("link", href=True):
+        rel = link.get("rel") or []
+        names = [str(r).lower() for r in (rel if isinstance(rel, list) else [rel])]
+        if "canonical" in names:
+            got = ok(link.get("href"))
+            if got is not None:
+                return got
+    meta = soup.find("meta", attrs={"property": "og:url"})
+    if meta is not None:
+        return ok(meta.get("content"))
+    return None
 
 
 def _local(ref: str, base: Path, root: Path) -> Path | None:

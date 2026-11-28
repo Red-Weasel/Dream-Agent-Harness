@@ -15,11 +15,11 @@ Do not start a recording as a side effect of running this skill.
   and unresolved failures rather than trimming the example into apparent success.
 
 Dream exposes `demonstration_list`, `demonstration_read` and
-`demonstration_draft` when enabled. Inspect returned frames with `see` before
+`demonstration_draft` when enabled. Inspect returned frames with `view_image` before
 describing their pixels. `demonstration_read` pages frame paths with `id`, `offset`
 and `limit`; paths alone are not evidence of clicks. Sampling does not log
 keystrokes and can miss intermediate actions. Each `frames[i].file` is relative:
-for `see`, join the returned `directory` with that file (for example,
+for `view_image`, join the returned `directory` with that file (for example,
 `directory + "/" + frames[i].file`). Keep the original relative frame name when
 citing it in `demonstration_draft`.
 

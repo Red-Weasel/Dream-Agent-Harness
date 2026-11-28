@@ -45,15 +45,23 @@ def test_default_is_plain_and_every_style_validates():
         settings.set_value("behaviour.response_style", "pirate")
 
 
-def test_the_settings_tab_offers_the_friendly_names():
-    from dream.gui import settings_panel
-    rows = {r["key"]: r for s in settings_panel.view(provider="machx", model=None)["sections"] for r in s["rows"]}
-    row = rows["behaviour.response_style"]
-    assert row["edit"]["kind"] == "choice" and row["edit"]["choices"] == list(response_styles.STYLES)
-    assert row["edit"]["labels"]["weasel-ee"] == "Weasel's Personal Style - EE"
-    assert row["applies"].startswith("New sessions")
-    settings_panel.save("behaviour.response_style", "concise")
+def _memories_styles():
+    """The response-style choice has one owner, the Memories page; the Settings tab shows no second editor."""
+    from dream.gui import lucid_routes, settings_panel
+    rows = {r["key"] for s in settings_panel.view(provider="machx", model=None)["sections"] for r in s["rows"]}
+    assert "behaviour.response_style" not in rows
+    return lucid_routes.overview()["styles"]
+
+
+def test_the_memories_page_offers_the_friendly_names():
+    from dream.gui import lucid_routes, settings_panel
+    styles = _memories_styles()
+    assert [s["key"] for s in styles] == list(response_styles.STYLES)
+    assert {s["key"]: s["label"] for s in styles}["weasel-ee"] == "Weasel's Personal Style - EE"
+    assert [s["key"] for s in styles if s["active"]] == ["default"]
+    settings_panel.save("behaviour.response_style", "concise")       # the page saves through the Settings writer
     assert settings.response_style() == "concise"
+    assert [s["key"] for s in lucid_routes.overview()["styles"] if s["active"]] == ["concise"]
 
 
 def test_a_chosen_style_is_in_the_system_prompt_right_after_the_base(tmp_path):
@@ -160,15 +168,13 @@ def test_ordinary_requests_do_not_select_it(curated, prompt):
 
 # --- gate S1 fixes ------------------------------------------------------------------------------------------------
 
-def test_the_settings_row_shows_the_weasel_facts_for_the_easter_egg_and_labels_the_value():
-    from dream.gui import settings_panel
+def test_the_memories_page_shows_the_weasel_facts_for_the_easter_egg_and_labels_the_value():
     settings.set_value("behaviour.response_style", "weasel-ee")
-    rows = {r["key"]: r for s in settings_panel.view(provider="machx", model=None)["sections"] for r in s["rows"]}
-    row = rows["behaviour.response_style"]
-    assert "war dance" in row["edit"]["texts"]["weasel-ee"].lower()
-    assert row["edit"]["texts"]["concise"].startswith(response_styles.SUMMARIES["concise"])
-    assert row["display"] == "Weasel's Personal Style - EE"
-    assert not any(mark in json.dumps(row) for mark in _fingerprints())
+    styles = {s["key"]: s for s in _memories_styles()}
+    assert "war dance" in styles["weasel-ee"]["text"].lower()
+    assert styles["concise"]["summary"] == response_styles.SUMMARIES["concise"]
+    assert styles["weasel-ee"]["active"] and styles["weasel-ee"]["label"] == "Weasel's Personal Style - EE"
+    assert not any(mark in json.dumps(styles) for mark in _fingerprints())
 
 
 @pytest.mark.parametrize("prompt", [

@@ -289,12 +289,16 @@ def test_the_cli_refuses_a_nested_section_that_is_not_an_object(section, capsys)
 async def test_the_studio_save_reaches_the_running_session(tmp_path):
     b = _lane_backend(8, [], None)
     app = App(provider="machx", workspace=tmp_path)
-    app.engine = SimpleNamespace(provider=SimpleNamespace(key="machx"), model="fixture-model", backend=b)
-    result = await app._runtime_control({"action": "settings_save", "key": "nested.max_agents", "value": 5})
+    app.engine = SimpleNamespace(provider=SimpleNamespace(key="machx"), model="fixture-model", backend=b,
+                                 session_id="worker-cap-fixture")
+    view = await app._runtime_control({"action": "settings_get"})
+    identity = {"expected_workspace": view["workspace"], "expected_session_id": view["session_id"]}
+    result = await app._runtime_control({"action": "settings_save", "key": "nested.max_agents", "value": 5,
+                                         **identity})
     assert read_settings()["nested"] == {"max_agents": 5}
     assert b._agent_limit == 5 and "Up to 5 subagents run at once" in _task_text(b)
     assert result["applies"].startswith("Saved. Now: from the main agent's next reply")
-    await app._runtime_control({"action": "settings_save", "key": "nested.max_agents", "value": ""})
+    await app._runtime_control({"action": "settings_save", "key": "nested.max_agents", "value": "", **identity})
     assert "nested" not in read_settings()
     assert b._agent_limit is None and "Up to 8 subagents run at once" in _task_text(b)
 

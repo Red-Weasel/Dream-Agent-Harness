@@ -30,7 +30,7 @@ def test_catalog_prefers_attach_and_never_claims_auth_verified(monkeypatch):
     from dream.tui import picker
     monkeypatch.setattr(machx, 'served_model_id', lambda: 'running-model')
     monkeypatch.setattr(machx, 'available', lambda: False)
-    monkeypatch.setattr(picker, 'detect_providers', lambda: [SimpleNamespace(key='codex', label='ChatGPT', ready=True)])
+    monkeypatch.setattr(startup, 'account_choices', lambda: ([dict(provider='codex', kind='provider', shared_signin=True, ready=True, note='Saved sign-in shared with Bots. Model access is checked on the first message.')], []))
     data = startup.catalog()['choices']
     assert data[0]['kind'] == 'attach'
     assert data[0]['model'] == 'running-model'
@@ -51,6 +51,7 @@ async def test_attach_passes_workspace_and_never_starts_or_stops_model(monkeypat
     fake.run.assert_awaited_once()
     assert constructor.call_args.kwargs['workspace'] == tmp_path
     assert constructor.call_args.kwargs['gui'] is True
+    assert constructor.call_args.kwargs['shared_signin'] is False
     serve.assert_not_called()
     stop.assert_not_called()
 
@@ -164,7 +165,7 @@ def test_catalog_excludes_auxiliary_ggufs(monkeypatch, tmp_path):
     from dream.tui import picker
     monkeypatch.setattr(machx, 'served_model_id', lambda: None)
     monkeypatch.setattr(machx, 'available', lambda: True)
-    monkeypatch.setattr(picker, 'detect_providers', lambda: [])
+    monkeypatch.setattr(startup, 'account_choices', lambda: ([], []))
     names = ['mmproj-F16.gguf', 'MMProj-Q8_0.gguf', 'mtp-head.gguf', 'chat-model.gguf']
     monkeypatch.setattr(machx, 'list_models_detailed', lambda: [
         SimpleNamespace(path=tmp_path/name, name=name, size_gb=1, volume='fixture') for name in names])

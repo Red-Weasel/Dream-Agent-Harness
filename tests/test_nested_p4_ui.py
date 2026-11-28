@@ -21,46 +21,52 @@ FAILED = 'Subagent returned a failed or incomplete result: (subagent \'writer\' 
 async def test_queued_waiting_stopped_and_failed_rows_render_with_their_reasons(studio):
     async with studio() as s:
         page = await open_nested(s)
-        s.srv.bus.publish(_activity('r-1', 'writer', 'status', status='running', text='Subagent started.'))
-        s.srv.bus.publish(_activity('r-2', 'writer', 'status', status='running', text='Subagent started.'))
-        s.srv.bus.publish(_activity('r-3', 'writer', 'status', status='queued', text=QUEUED))
-        s.srv.bus.publish(_activity('r-4', 'writer', 'status', status='queued', text=QUEUED))
+
+        def publish(run, status, text):
+            s.srv.bus.publish(_activity(run, 'writer', 'status', status=status, text=text))
+
+        publish('r-1', 'running', 'Subagent started.')
+        publish('r-2', 'running', 'Subagent started.')
+        publish('r-3', 'queued', QUEUED)
+        publish('r-4', 'queued', QUEUED)
         pips = page.locator('.nd-pips .nd-pip')
         await expect(pips).to_have_count(4)
         await expect(pips.nth(2)).to_have_attribute('aria-label', '3 writer: Queued')
-        await expect(pips.nth(2)).to_have_class(r'nd-pip nd-queued')
-        await expect(pips.nth(2)).to_have_css('background-color', 'rgb(74, 70, 80)')          # pewter (the v2 mockup's)
+        await expect(pips.nth(2)).to_have_class('nd-pip nd-queued')
+        await expect(pips.nth(2)).to_have_css('background-color', 'rgb(80, 80, 80)')
         card3 = page.locator('.nd-card[data-run-id="r-3"]')
         await expect(card3.locator('.nd-state')).to_have_text('Queued')
         await expect(card3.locator('.nd-headline')).to_have_text(QUEUED)
-        # the third worker gets its lane and runs; the fourth is stopped while it still waits
-        s.srv.bus.publish(_activity('r-3', 'writer', 'status', status='running', text='Subagent started.'))
+
+        publish('r-3', 'running', 'Subagent started.')
         await expect(pips.nth(2)).to_have_attribute('aria-label', '3 writer: Working')
         await expect(card3.locator('.nd-headline')).to_have_text('Subagent started.')
-        s.srv.bus.publish(_activity('r-4', 'writer', 'status', status='interrupted', text=STOPPED))
+        publish('r-4', 'interrupted', STOPPED)
         await expect(pips.nth(3)).to_have_attribute('aria-label', '4 writer: Stopped')
-        await expect(pips.nth(3)).to_have_css('background-color', 'rgb(255, 85, 102)')        # the failed/stopped red (the v2 mockup's)
+        await expect(pips.nth(3)).to_have_css('background-color', 'rgb(80, 80, 80)')      # DREAM-702: grey when it has ended
+        await expect(pips.nth(3)).to_have_css('color', 'rgb(242, 193, 78)')               # yellow: it ended some other way
         await expect(page.locator('.nd-card[data-run-id="r-4"] .nd-headline')).to_have_text(STOPPED)
         await expect(page.locator('.nd-attn')).to_contain_text('1 failed')
-        # a lane waiting for another request on the local engine says so, and says when it is free
+
         win = page.locator('.nd-win[data-run-id="r-1"]')
         s.srv.bus.publish(_activity('r-1', 'writer', 'request', status='awaiting_response', request_index=1))
-        s.srv.bus.publish(_activity('r-1', 'writer', 'status', status='waiting', text=WAITING))
+        publish('r-1', 'waiting', WAITING)
         await expect(win.locator('.nd-headline')).to_have_text(WAITING)
         await expect(win.locator('.nd-state')).to_have_text('Working')
         await expect(pips.nth(0)).to_have_attribute('aria-label', '1 writer: Working')
-        s.srv.bus.publish(_activity('r-1', 'writer', 'status', status='running', text=FREED))
+        publish('r-1', 'running', FREED)
         await expect(win.locator('.nd-headline')).to_have_text(FREED)
-        # a failure carries its reason
-        s.srv.bus.publish(_activity('r-2', 'writer', 'status', status='failed', text=FAILED))
+        publish('r-2', 'failed', FAILED)
         win2 = page.locator('.nd-win[data-run-id="r-2"]')
         await expect(win2.locator('.nd-state')).to_have_text('Failed')
         await expect(win2.locator('.nd-headline')).to_have_text(FAILED)
         await expect(page.locator('.nd-attn')).to_contain_text('2 failed')
-        # the drawer counts the queued worker as idle and keeps every reason in the transcript
-        s.srv.bus.publish(_activity('r-5', 'writer', 'status', status='queued', text=QUEUED))
+
+        publish('r-5', 'queued', QUEUED)
         await page.locator('#nd-drawer-btn').click()
-        await expect(page.locator('#nd-filters button')).to_have_text(['All 5', 'Needs you 0', 'Working 2', 'Failed or stopped 2', 'Idle 1'])
+        await expect(page.locator('#nd-filters button')).to_have_text(
+            ['All 5', 'Needs you 0', 'Working 2', 'Failed or stopped 2', 'Idle 1'],
+        )
         await page.locator('#nd-dlist .nd-item[data-run-id="r-1"]').click()
         entries = page.locator('#nd-detail .nd-dbody .nd-entry')
         await expect(entries).to_have_count(4)

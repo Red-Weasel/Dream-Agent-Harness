@@ -63,7 +63,8 @@ def _lead(launch):
 
 def _app(launch):
     app = App(provider="machx", model="lead-model")
-    app.engine = SimpleNamespace(store=None, backend=_lead(launch), provider=get_provider("machx"), model="lead-model")
+    app.engine = SimpleNamespace(store=None, backend=_lead(launch), provider=get_provider("machx"), model="lead-model",
+                                 session_id="fixture-session")     # every Engine has one; Settings checks it
     app.renderer.console = Console(file=io.StringIO(), width=400, force_terminal=False, color_system=None)
     return app
 
@@ -140,10 +141,20 @@ def _studio_rows(app):
         return _rows(reply.json()["result"])
 
 
+def _moved_row(app, rows, key="overrides.output_tokens"):
+    """The reply budget's editor is Controls > Runtime (DREAM-340); the Settings tab shows no second one. The
+    row itself is built here as the Settings view builds every row, from the running session's values."""
+    assert key not in rows
+    provider, model, session = app._settings_session(engine=app.engine)
+    value, source = settings.effective(provider=provider, model=model, session=session, strict=False)[key]
+    return settings_panel._row(key, value, source, settings.read_runtime(), provider=provider)
+
+
 def test_the_settings_tab_shows_the_launch_value_its_source_and_where_to_change_it():
     _save()
-    rows = _studio_rows(_app({"max_tokens": LAUNCH}))
-    row = rows["overrides.output_tokens"]
+    app = _app({"max_tokens": LAUNCH})
+    rows = _studio_rows(app)
+    row = _moved_row(app, rows)
     assert row["display"] == "16,384" and row["value"] == LAUNCH and row["origin"] == "session"
     assert row["source_text"] == ("From this model's load screen (max tokens; Max output on its card); the saved 60,000 "
                                   "applies only where no launch sets it (another provider, or an engine that was "
@@ -151,19 +162,21 @@ def test_the_settings_tab_shows_the_launch_value_its_source_and_where_to_change_
     assert row["edit"] is None and row["locked"] == (
         "Set by this model's launch: change max tokens on its load screen and load it again, or use /maxtokens in "
         "this session. Runtime → Next session changes only the saved value.")
-    ceiling = rows["output.ceiling"]                # it showed Dream's own 131,072, "in effect since Dream started"
+    # (it showed Dream's own 131,072, "in effect since Dream started"; read-only, so not listed in the tab)
+    ceiling = _moved_row(app, rows, "output.ceiling")
     assert ceiling["value"] == LAUNCH and ceiling["display"] == "16,384" and ceiling["origin"] == "session"
     assert ceiling["source_text"] == "From this model's load screen (max tokens; Max output on its card)"
 
 
 def test_the_settings_tab_without_a_launch_max_tokens_is_as_before():
     _save()
-    rows = _studio_rows(_app({}))
-    row = rows["overrides.output_tokens"]
+    app = _app({})
+    rows = _studio_rows(app)
+    row = _moved_row(app, rows)
     assert row["display"] == "60,000" and row["origin"] == "global"
     assert row["source_text"] == "Saved in runtime-settings.json"
     assert row["locked"] is None and row["edit"]["kind"] == "number"   # edited in the tab since 2026-10-13
-    ceiling = rows["output.ceiling"]
+    ceiling = _moved_row(app, rows, "output.ceiling")
     assert ceiling["value"] == SAVED and ceiling["source_text"] == "Saved in runtime-settings.json (profile output_tokens)"
 
 
@@ -171,12 +184,13 @@ def test_the_settings_tab_with_maxtokens_over_a_launch_value(monkeypatch):
     _save()
     monkeypatch.setattr(config, "MAX_OUTPUT_TOKENS", 40_000)
     monkeypatch.setattr(config, "MAX_OUTPUT_TOKENS_OVERRIDE", 40_000)
-    rows = _studio_rows(_app({"max_tokens": LAUNCH}))
-    row = rows["overrides.output_tokens"]
+    app = _app({"max_tokens": LAUNCH})
+    rows = _studio_rows(app)
+    row = _moved_row(app, rows)
     assert row["display"] == "40,000" and row["origin"] == "session"
     assert row["source_text"].startswith("Set in this session (/maxtokens, in place of the load screen's 16,384); the saved")
     assert row["locked"].startswith("Set by this model's launch: ")
-    assert rows["output.ceiling"]["value"] == 40_000
+    assert _moved_row(app, rows, "output.ceiling")["value"] == 40_000
 
 
 # --- the load screen's field ---------------------------------------------------------------------------------

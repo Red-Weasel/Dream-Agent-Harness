@@ -45,13 +45,14 @@ def _run_fixture(name: str) -> tuple[list, str | None]:
 def test_translate_simple_fixture():
     events, session = _run_fixture("codex_simple.jsonl")
 
-    assert [e.kind for e in events] == ["assistant_done", "result"]
+    assert [e.kind for e in events] == ["text_delta", "assistant_done", "result"]  # DREAM-478: answer also streamed
     # thread.started captured, not rendered; the skills-budget error dropped.
     assert session == "00000000-0000-4000-8000-000000000002"
 
-    assert events[0].data == "pong"
+    assert events[0].data == "pong"          # text_delta renders the answer
+    assert events[1].data == "pong"          # assistant_done carries it for storage
 
-    result = events[1].data
+    result = events[2].data
     assert result["is_error"] is False
     assert result["subtype"] == "success"
     assert result["total_cost_usd"] is None
@@ -66,25 +67,25 @@ def test_translate_toolcall_fixture():
     events, session = _run_fixture("codex_toolcall.jsonl")
 
     assert [e.kind for e in events] == [
-        "assistant_done", "tool_use", "tool_result", "assistant_done", "result",
+        "text_delta", "assistant_done", "tool_use", "tool_result", "text_delta", "assistant_done", "result",
     ]
     assert session == "00000000-0000-4000-8000-000000000003"
 
     assert events[0].data == "I'll run `ls -a` once in the current directory and report the output."
 
-    tool_use = events[1].data
+    tool_use = events[2].data
     assert tool_use["name"] == "shell"
     assert tool_use["input"]["command"] == "/bin/bash -lc 'ls -a'"
     assert tool_use["id"] == "item_2"
 
-    tool_result = events[2].data
+    tool_result = events[3].data
     assert tool_result["name"] == "shell"
     assert tool_result["content"] == ".\n..\n"
     assert tool_result["is_error"] is False
 
-    assert events[3].data == "The directory contains only `.` and `..` — no files."
-    assert events[4].kind == "result"
-    assert events[4].data["usage"]["completion_tokens"] == 141
+    assert events[5].data == "The directory contains only `.` and `..` — no files."
+    assert events[6].kind == "result"
+    assert events[6].data["usage"]["completion_tokens"] == 141
 
 
 # --- translate() edge cases --------------------------------------------------
@@ -125,13 +126,94 @@ def test_command_nonzero_exit_is_error():
     assert event.data["content"] == "boom"
 
 
+# --- DREAM-514: failures and edits Codex reports outside the items above -----
+
+
+def test_turn_failed_is_an_error_event_and_a_failed_result_carrying_the_reason():
+    adapter = CodexAdapter()
+    reason = "You've hit your usage limit. Try again at 9:41 PM."
+    error, result = adapter.translate({"type": "turn.failed", "error": {"message": reason}}, {})
+    assert (error.kind, error.data) == ("error", reason)
+    assert result.kind == "result" and result.data["is_error"] is True
+    assert result.data["subtype"] == "error" and result.data["error"] == reason
+
+    # Bounded; a reason in another shape, or none at all, still fails the turn in words.
+    long_error, long_result = adapter.translate({"type": "turn.failed", "error": {"message": "x" * 5000}}, {})
+    assert len(long_error.data) == len(long_result.data["error"]) == 1000
+    assert adapter.translate({"type": "turn.failed", "error": "plain text"}, {})[0].data == "plain text"
+    bare = adapter.translate({"type": "turn.failed"}, {})
+    assert [e.kind for e in bare] == ["error", "result"]
+    assert "without giving a reason" in bare[0].data and bare[1].data["is_error"] is True
+
+
+def test_top_level_error_is_a_system_note_not_a_failure():
+    adapter = CodexAdapter()
+    (note,) = adapter.translate({"type": "error", "message": "Reconnecting... 1/5"}, {})
+    assert (note.kind, note.data) == ("system", "Reconnecting... 1/5")
+    assert len(adapter.translate({"type": "error", "message": "y" * 5000}, {})[0].data) == 1000
+    # Housekeeping stays quiet here as it does for an error item, and an empty notice says nothing.
+    clamp = "clamping SessionEnd hook timeout to 3s in /fixture/hooks.json"
+    assert adapter.translate({"type": "error", "message": clamp}, {}) == []
+    assert adapter.translate({"type": "error"}, {}) == []
+
+
+def test_file_change_item_is_a_matched_tool_pair_listing_the_paths():
+    adapter = CodexAdapter()
+    changes = [{"path": "/work/app.py", "kind": "update"}, {"path": "/work/new.txt", "kind": "add"}]
+    item = {"id": "item_4", "type": "file_change", "changes": changes, "status": "completed"}
+    use, result = adapter.translate({"type": "item.completed", "item": item}, {})
+    assert use.kind == "tool_use"
+    assert use.data == {"name": "file_change", "input": {"changes": changes}, "id": "item_4"}
+    assert result.kind == "tool_result"
+    assert result.data == {"name": "file_change", "content": "update /work/app.py\nadd /work/new.txt",
+                           "is_error": False, "id": "item_4"}
+    # The pair is emitted once, when the edit is applied: a started record for the same item adds nothing.
+    assert adapter.translate({"type": "item.started", "item": {**item, "status": "in_progress"}}, {}) == []
+
+    # A patch that did not apply is an error result.
+    failed = adapter.translate({"type": "item.completed", "item": {**item, "status": "failed"}}, {})
+    assert failed[1].data["is_error"] is True
+
+    # Bounded, and without an id from the provider the two halves still share one (numbered within the turn).
+    many = {"type": "item.completed", "item": {
+        "type": "file_change", "changes": [{"path": f"/work/{i}.py", "kind": "add"} for i in range(250)]}}
+    state: dict = {}
+    use, result = adapter.translate(many, state)
+    assert len(use.data["input"]["changes"]) == 100 and use.data["input"]["omitted"] == 150
+    assert result.data["content"].endswith("and 150 more")
+    assert use.data["id"] == result.data["id"] == "file_change_1"
+    assert adapter.translate(many, state)[0].data["id"] == "file_change_2"
+
+
+def test_unknown_completed_item_is_a_neutral_tool_pair_named_after_its_type():
+    adapter = CodexAdapter()
+    item = {"id": "item_7", "type": "web_search", "query": "dream harness", "status": "completed"}
+    use, result = adapter.translate({"type": "item.completed", "item": item}, {})
+    assert (use.kind, result.kind) == ("tool_use", "tool_result")
+    assert use.data == {"name": "web_search", "id": "item_7",
+                        "input": {"query": "dream harness", "status": "completed"}}
+    assert result.data == {"name": "web_search", "content": "completed", "is_error": False, "id": "item_7"}
+
+    # Whatever the item carries is clipped, and a failed one is an error result.
+    plan = {"type": "todo_list", "status": "failed", "items": [{"text": "t" * 2000, "completed": False}]}
+    use, result = adapter.translate({"type": "item.completed", "item": plan}, {})
+    assert use.data["name"] == "todo_list" and use.data["id"] == result.data["id"] == "todo_list_1"
+    assert isinstance(use.data["input"]["items"], str) and len(use.data["input"]["items"]) == 500
+    assert result.data["is_error"] is True
+
+    # Items the adapter does know keep their own mapping; an item without a type has no name to show.
+    assert adapter.translate({"type": "item.completed", "item": {"type": "reasoning", "text": ""}}, {}) == []
+    assert adapter.translate({"type": "item.completed", "item": {"id": "item_9"}}, {}) == []
+    assert adapter.translate({"type": "item.started", "item": item}, {}) == []
+
+
 # --- MCP tool calls (Dream's own tools reaching codex over the stdio server) ---
 
 
 def test_mcp_tool_call_fixture_translates_to_dream_tool_events():
     events, session = _run_fixture("codex_mcp_toolcall.jsonl")
     kinds = [e.kind for e in events]
-    assert kinds == ["tool_use", "tool_result", "assistant_done", "result"]
+    assert kinds == ["tool_use", "tool_result", "text_delta", "assistant_done", "result"]
     tu, tr = events[0], events[1]
     assert tu.data["name"] == "recall" and tu.data["input"] == {"query": "the user"}
     assert tr.data["name"] == "recall" and tr.data["is_error"] is False
@@ -160,8 +242,8 @@ def test_argv_injects_session_scoped_mcp_overrides():
     assert 'mcp_servers.dream.args=["-m", "dream.mcp"]' in joined
     assert 'mcp_servers.dream.env={"DREAM_SESSION_ID"="s1"}' in joined
     assert argv[-1] == "-"  # the prompt travels on stdin
-    # No config → no overrides (unchanged argv).
-    assert "-c" not in adapter.argv("hi", cwd="/w", resume_id=None, sandbox="read-only")
+    # No config → no MCP overrides.
+    assert "mcp_servers" not in " ".join(adapter.argv("hi", cwd="/w", resume_id=None, sandbox="read-only"))
 
 
 # --- argv ---------------------------------------------------------------------
@@ -172,7 +254,7 @@ def test_argv_first_turn_and_resume():
     first = adapter.argv("hello", cwd="/work", resume_id=None, sandbox="read-only")
     assert first == [
         "codex", "exec", "--json", "--skip-git-repo-check",
-        "--sandbox", "read-only", "-C", "/work", "-",
+        "--sandbox", "read-only", "-C", "/work", "-c", 'model_reasoning_summary="detailed"', "-",
     ]
 
     # Options belong to `exec` and must come BEFORE the subcommand. This test
@@ -183,7 +265,8 @@ def test_argv_first_turn_and_resume():
     resumed = adapter.argv("again", cwd="/work", resume_id="tid-9", sandbox="workspace-write")
     assert resumed == [
         "codex", "exec", "--json", "--skip-git-repo-check",
-        "--sandbox", "workspace-write", "-C", "/work", "resume", "tid-9", "-",
+        "--sandbox", "workspace-write", "-C", "/work", "-c", 'model_reasoning_summary="detailed"',
+        "resume", "tid-9", "-",
     ]
     # The flags must precede the subcommand, whatever else changes.
     assert resumed.index("--sandbox") < resumed.index("resume")
@@ -220,13 +303,13 @@ async def test_ask_subprocess_streams_events_and_captures_thread_id(tmp_path, mo
 
     # First turn: streams the fixture's events, captures the resume id.
     turn1 = [e async for e in backend.ask("ping")]
-    assert [e.kind for e in turn1] == ["assistant_done", "result"]
+    assert [e.kind for e in turn1] == ["text_delta", "assistant_done", "result"]
     assert turn1[0].data == "pong"
     assert backend._session_id == "00000000-0000-4000-8000-000000000002"
 
     # Second turn: resumes the captured session.
     turn2 = [e async for e in backend.ask("again")]
-    assert [e.kind for e in turn2] == ["assistant_done", "result"]
+    assert [e.kind for e in turn2] == ["text_delta", "assistant_done", "result"]
 
     call0 = (argsdir / "call_0").read_text()
     call1 = (argsdir / "call_1").read_text()
@@ -326,7 +409,7 @@ async def test_abort_kills_a_cli_that_ignores_sigterm(tmp_path, monkeypatch):
 
     gen = backend.ask("ping")
     ev = await gen.__anext__()
-    assert ev.kind == "assistant_done"
+    assert ev.kind == "text_delta"
 
     t0 = time.monotonic()
     await gen.aclose()  # consumer walks away mid-stream — must not hang

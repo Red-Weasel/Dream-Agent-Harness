@@ -40,8 +40,10 @@ class LocalSubagentSpec:
 # Canonical specs. sdk_tools are what the Claude/SDK backend understands;
 # local_tools are the equivalents that exist on the OpenAI-compat backend
 # (Dream's own tools + the NATIVE_TOOLS read_file/write_file/list_dir/run_bash).
-# There is no local Grep/Glob/Edit — run_bash covers grep/find, write_file covers
+# There is no local Glob/Edit — run_bash covers find, write_file covers
 # edits — so the mappings are deliberately not 1:1.
+# DREAM-595: the read-only roles get the local `grep` (it only reads); without it
+# "search broadly" meant listing folders and reading files one at a time.
 _SPECS: tuple[dict, ...] = (
     {
         "name": "researcher",
@@ -57,12 +59,12 @@ _SPECS: tuple[dict, ...] = (
             "support — not a raw dump. Note anything you couldn't verify."
         ),
         "sdk_tools": [
-            _dream("web_search"), _dream("browse"), _dream("see"),
+            _dream("web_search"), _dream("browse"), _dream("view_image"),
             _dream("recall"), _dream("remember"), _dream("note"),
             "Read", "Grep", "Glob",
         ],
         "local_tools": (
-            "web_search", "browse", "see", "recall", "remember", "note",
+            "web_search", "browse", "view_image", "recall", "remember", "note",
             "read_file", "list_dir", "run_bash",
         ),
     },
@@ -93,7 +95,7 @@ _SPECS: tuple[dict, ...] = (
             "Never modify files."
         ),
         "sdk_tools": ["Read", "Grep", "Glob", _dream("recall")],
-        "local_tools": ("read_file", "list_dir", "recall"),
+        "local_tools": ("read_file", "list_dir", "grep", "recall"),
     },
     {
         "name": "reviewer",
@@ -114,7 +116,7 @@ _SPECS: tuple[dict, ...] = (
             "Read", "Grep", "Glob",
             _dream("recall"), _dream("skill_find"), _dream("skill_open"),
         ],
-        "local_tools": ("read_file", "list_dir", "recall",
+        "local_tools": ("read_file", "list_dir", "grep", "recall",
                         "skill_find", "skill_open"),
     },
     {
@@ -182,7 +184,7 @@ _SPECS: tuple[dict, ...] = (
             "states or repeat successful checks without a concrete uncertainty. "
             "Load it with show_html and read get_webview_logs — an error there is a "
             "finding. Then save_screenshot (one plain step, and one per state the "
-            "task names) and LOOK at the images with see: clipped or overflowing "
+            "task names) and LOOK at the images with view_image: clipped or overflowing "
             "text, empty regions, overlapping elements, a missing image, unreadable "
             "contrast, a layout that only works at one size. Probe with eval_js when "
             "a look is not enough — a button that does nothing, a slide count that "
@@ -193,10 +195,10 @@ _SPECS: tuple[dict, ...] = (
         ),
         "sdk_tools": [
             _dream("show_html"), _dream("get_webview_logs"), _dream("save_screenshot"),
-            _dream("multi_screenshot"), _dream("eval_js"), _dream("see"), "Read",
+            _dream("multi_screenshot"), _dream("eval_js"), _dream("view_image"), "Read",
         ],
         "local_tools": ("show_html", "get_webview_logs", "save_screenshot",
-                        "multi_screenshot", "eval_js", "see", "read_file"),
+                        "multi_screenshot", "eval_js", "view_image", "read_file"),
     },
     {
         "name": "filer",

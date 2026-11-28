@@ -35,7 +35,7 @@ def make_skill(root, name, *, filename='SKILL.md', text='Apply the specific work
 
 def test_default_catalog_is_small_and_all_workflows_are_packaged(curated):
     assert {s.name for s in curated} == set(config.CURATED_SKILLS)
-    assert len(curated) == 20
+    assert len(curated) == 23
     # 10 workflows fit in 16k; the four process skills added 2026-09-22 (brainstorming,
     # debugging, gated-build, frontend-design) bring the curated set to 14 at ~2.1k each;
     # grill-me and handoff (owner request 2026-09-23, DREAM-090) bring it to 16 at ~1.5k each;
@@ -49,12 +49,13 @@ def test_default_catalog_is_small_and_all_workflows_are_packaged(curated):
     # Like the others after `understand` by name, neither is in the 1,600-char wake index.
     # DREAM-181 adds thinking-out-loud (1,868 chars; its worked example is a reference file, read on demand): the texts
     # sum under 41,000 + 1,868 < 43,000, and its index line keeps the joined index under 2,400 + 260.
-    assert sum(len(s.manifest.read_text()) for s in curated) < 43000
-    assert len('\n'.join(loader.index_lines(curated))) < 2660
+    # DREAM-339 adds three requested-only hubs, under 4k characters combined.
+    assert sum(len(s.manifest.read_text()) for s in curated) < 47000
+    assert len('\n'.join(loader.index_lines(curated))) < 3100
     project = tomllib.loads((ROOT/'pyproject.toml').read_text())
     wheel = project['tool']['hatch']['build']['targets']['wheel']
     selected = set(wheel['only-include'])
-    assert selected == {'dream', 'skills/illuminati-handshake', 'skills/domains',   # DREAM-172 domain skills
+    assert selected == {'dream', 'skills/illuminati-handshake', 'skills/domains', 'skills/read-twice',   # DREAM-172 domain skills
                         *(f'skills/{skill.name}' for skill in curated)}
     mapping = wheel['sources']
     assert mapping == {'skills': 'dream/resources/skills'}

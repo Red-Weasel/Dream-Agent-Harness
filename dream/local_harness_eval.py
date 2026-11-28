@@ -7,6 +7,7 @@ synthetic transport tests are not model-quality or endurance qualification.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import hashlib
 import ipaddress
@@ -23,6 +24,53 @@ _SOURCE_FILES = ("dream/local_harness_eval.py", "dream/local_eval_catalog.py", "
                  "dream/core/phase_runner.py", "dream/core/loop.py", "dream/core/evaluator.py",
                  "dream/core/task_checkpoints.py", "dream/core/run_state.py", "dream/tools/native.py",
                  "dream/tools/registry.py", "dream/tools/demonstration_tools.py", "dream/tools/capability_tools.py")
+
+_FAILURE_MESSAGES = {
+    "isolation": "Fixture isolation checks failed. Start a new run through the local fixture launcher.",
+    "fixture_preparation": "Fixture inputs could not be prepared. Check the offline fixture installation and run storage.",
+    "task_store": "The private task store could not be prepared. Check run storage and offline storage tests.",
+    "packaged_skills": "Packaged workflows could not be prepared. Run the offline packaged-skill checks.",
+    "tool_catalog": "Built-in tool catalog could not be prepared. Run the offline catalog checks.",
+    "catalog_snapshot": "The catalog snapshot could not be saved. Check space and permissions for the new run.",
+    "backend_setup": "The fixture backend could not be prepared. Run the offline local-backend checks.",
+    "runner_setup": "The fixture runner could not be prepared. Run the offline phase-runner checks.",
+    "report": "Fixture evidence could not be assembled. Run the offline local-fixture reporting checks.",
+    "backend_cleanup": "Fixture backend cleanup failed. Review the offline local-backend cleanup checks.",
+    "store_cleanup": "Private task-store cleanup failed. Review the offline storage cleanup checks.",
+    "fixture": "Local fixture setup or reporting failed. Run the offline local-fixture checks.",
+}
+
+
+class _FixtureFailure(Exception):
+    """Static stage evidence, never the underlying exception's text or payload."""
+
+    def __init__(self, stage: str, exception_type: str):
+        self.stage = stage
+        self.exception_type = exception_type
+        super().__init__(stage)
+
+
+@contextmanager
+def _failure_stage(stage: str):
+    if stage not in _FAILURE_MESSAGES:
+        raise ValueError("Unknown local fixture failure stage")
+    try:
+        yield
+    except _FixtureFailure:
+        raise
+    except Exception as exc:
+        raise _FixtureFailure(stage, type(exc).__name__) from exc
+
+
+@contextmanager
+def _preserve_primary(failed=False):
+    """Cleanup must not replace an active exception or an already failed result."""
+    primary = failed or sys.exc_info()[0] is not None
+    try:
+        yield
+    except BaseException:
+        if not primary:
+            raise
 
 
 def _packaged_root():
@@ -133,6 +181,11 @@ def child_environment(root: Path, config: LocalEvalConfig) -> dict[str, str]:
             if not Path(lease).is_absolute():
                 raise ValueError("Shared inference lease directory must be absolute")
             env["DREAM_INFERENCE_LEASE_DIR"] = lease
+    else:
+        # DREAM-683: a test run's child cannot tell that it belongs to a test (pytest's flags are not passed on),
+        # and with nothing set it used this computer's real lease folder: every evaluation test left records
+        # there, and a cut-off one refused a later test that drew the same port. Its own folder, in its own run.
+        env["DREAM_INFERENCE_LEASE_DIR"] = str(root / "leases")
     return env
 
 
@@ -197,21 +250,23 @@ async def run_fixture(config: LocalEvalConfig, root: Path, *, transport_factory=
     from .tools.context import ToolContext, bind_context, err, ok
     from .tools.native import read_file, write_file
 
-    root = root.resolve()
-    if (settings.ROOT != root or Path.home() != root / "home"
-            or Path.cwd() != root / "workspace"):
-        raise ValueError("Local evaluation requires its fresh isolated child process")
-    expected_env = child_environment(root, config)
-    if any(os.environ.get(key) != value for key, value in expected_env.items()):
-        raise ValueError("Local evaluation environment differs from its pinned isolation policy")
-    workspace = root / "workspace"
-    fixture = next(case for case in load_cases() if case["id"] == "data-totals")
-    (workspace / "sales.csv").write_text(fixture["input"], encoding="utf-8")
-    before = capture_workspace_manifest(workspace)
-    calls, requests, preflight, refused_selections = [], [], [], []
-    started = time.monotonic()
-    request_dir = root / "requests"
-    request_dir.mkdir(mode=0o700)
+    with _failure_stage("isolation"):
+        root = root.resolve()
+        if (settings.ROOT != root or Path.home() != root / "home"
+                or Path.cwd() != root / "workspace"):
+            raise ValueError("Local evaluation requires its fresh isolated child process")
+        expected_env = child_environment(root, config)
+        if any(os.environ.get(key) != value for key, value in expected_env.items()):
+            raise ValueError("Local evaluation environment differs from its pinned isolation policy")
+    with _failure_stage("fixture_preparation"):
+        workspace = root / "workspace"
+        fixture = next(case for case in load_cases() if case["id"] == "data-totals")
+        (workspace / "sales.csv").write_text(fixture["input"], encoding="utf-8")
+        before = capture_workspace_manifest(workspace)
+        calls, requests, preflight, refused_selections = [], [], [], []
+        started = time.monotonic()
+        request_dir = root / "requests"
+        request_dir.mkdir(mode=0o700)
     provider = Provider(key="machx", label="Explicit local fixture", kind="openai",
                         base_url=config.endpoint.rstrip("/"), default_api_key="", multimodal=False)
     profile = RuntimeProfile("local-fixture", "compact", 16384, 2048, 0, .10, 1,
@@ -323,16 +378,42 @@ async def run_fixture(config: LocalEvalConfig, root: Path, *, transport_factory=
             try:
                 response = await self._client.get(provider.base_url.removesuffix("/v1") + "/health")
                 health = response.json() if response.status_code == 200 else {}
-                if (not isinstance(health, dict) or any(type(health.get(key)) is not int or health[key] != 0
-                                                       for key in ("inflight", "queued", "lanes_active"))):
+                # Single-worker MachX omits parallel-lane telemetry. Only an
+                # explicit parallel=1 permits that omission; reported lane
+                # activity is still checked, even on a single-worker response.
+                single_worker = (isinstance(health, dict) and type(health.get("parallel")) is int
+                                 and health["parallel"] == 1)
+                counters = (("inflight", "queued") if single_worker and "lanes_active" not in health
+                            else ("inflight", "queued", "lanes_active"))
+                if (not isinstance(health, dict) or health.get("status") != "ok"
+                        or any(type(health.get(key)) is not int or health[key] != 0 for key in counters)):
                     raise ValueError("Serving endpoint is busy or its health is unknown; no inference dispatched")
                 self.n_ctx = await self._probe_n_ctx()
                 if self.n_ctx is None:
                     raise ValueError("Serving context is unknown; no inference dispatched")
             except BaseException:
-                await self._client.aclose()
+                with _preserve_primary():
+                    await self._client.aclose()
                 raise
             self._configure_tool_images()
+
+        async def disconnect(self):
+            # Qualification must observe cleanup failures, while still attempting
+            # every owned resource. The general backend permits best-effort close.
+            failure = None
+            closers = [self.close_background]
+            if self._transport is not None:
+                closers.append(self._transport.aclose)
+            if self._client is not None:
+                closers.append(self._client.aclose)
+            for close in closers:
+                try:
+                    await close()
+                except BaseException as exc:
+                    if failure is None:
+                        failure = exc
+            if failure is not None:
+                raise failure
 
     def make_backend(tools, prompt, recipient):
         backend = FixtureBackend(provider=provider, model=config.model, system_prompt=prompt,
@@ -364,210 +445,225 @@ async def run_fixture(config: LocalEvalConfig, root: Path, *, transport_factory=
                                    input_schema=tool.input_schema, handler=invoke))
 
     project = project_key(workspace)
-    store = MemoryStore(root / "tasks.db")
-    store.project = project
-    tasks = TaskStore(store)
-    context = ToolContext(None, None, None, session_id="local-fixture", workspace=workspace, tasks=tasks)
-    prompt = "Use the supplied real tools. Inspect inputs, save the requested artifact, and verify it."
-    lead_tools = [guarded(read_file), guarded(write_file)]
-    catalog = {"kind": "fixture", "count": len(lead_tools),
-               "allowed": [tool.name for tool in lead_tools], "denied": []}
-    skill_rows, skill_index = (), ""
-    if config.catalog_mode == "builtin_tools_skills":
-        from .local_eval_skills import load_packaged_skills, find_skills, open_skill
-        from .tools.installed_skill_tools import skill_find, skill_open
-        from .tools.artifact_tools import artifact_read
-        from .core import discovery
-        skill_rows = load_packaged_skills(_packaged_root())
-        if not any(row.name == "data-analysis" for row in skill_rows):
-            raise ValueError("Packaged data-analysis workflow is unavailable")
-        (root / "skills-snapshot.json").write_text(json.dumps([asdict(row) for row in skill_rows],
-                                                              ensure_ascii=False, indent=2), encoding="utf-8")
-        lines, omitted = discovery.bounded_lines(
-            [discovery.entry_line(row.name, row.description) for row in skill_rows], discovery.SKILL_INDEX_CHARS)
-        skill_index = "\nPackaged workflow descriptions:\n" + "\n".join(lines)
-        skill_index += f"\n{omitted} additional workflows: skill_find searches names/descriptions by all query words."
+    with _failure_stage("task_store"):
+        store = MemoryStore(root / "tasks.db")
+    lead, failure = None, None
+    try:
+        with _failure_stage("task_store"):
+            store.project = project
+            tasks = TaskStore(store)
+            context = ToolContext(None, None, None, session_id="local-fixture", workspace=workspace, tasks=tasks)
+            prompt = "Use the supplied real tools. Inspect inputs, save the requested artifact, and verify it."
+            lead_tools = [guarded(read_file), guarded(write_file)]
+            catalog = {"kind": "fixture", "count": len(lead_tools),
+                       "allowed": [tool.name for tool in lead_tools], "denied": []}
+        skill_rows, skill_index = (), ""
+        with _failure_stage("packaged_skills"):
+            if config.catalog_mode == "builtin_tools_skills":
+                from .local_eval_skills import load_packaged_skills, find_skills, open_skill
+                from .tools.installed_skill_tools import skill_find, skill_open
+                from .tools.artifact_tools import artifact_read
+                from .core import discovery
+                skill_rows = load_packaged_skills(_packaged_root())
+                if not any(row.name == "data-analysis" for row in skill_rows):
+                    raise ValueError("Packaged data-analysis workflow is unavailable")
+                (root / "skills-snapshot.json").write_text(json.dumps([asdict(row) for row in skill_rows],
+                                                                      ensure_ascii=False, indent=2), encoding="utf-8")
+                lines, omitted = discovery.bounded_lines(
+                    [discovery.entry_line(row.name, row.description) for row in skill_rows], discovery.SKILL_INDEX_CHARS)
+                skill_index = "\nPackaged workflow descriptions:\n" + "\n".join(lines)
+                skill_index += f"\n{omitted} additional workflows: skill_find searches names/descriptions by all query words."
 
-        async def find_handler(arguments):
-            if set(arguments) - {"query"}:
-                return err("Packaged skill search accepts only query")
+                async def find_handler(arguments):
+                    if set(arguments) - {"query"}:
+                        return err("Packaged skill search accepts only query")
+                    try:
+                        hits = find_skills(skill_rows, arguments.get("query", ""))
+                    except ValueError as exc:
+                        return err(str(exc))
+                    # JSON lines retain exact metadata; each query response is bounded.
+                    text = json.dumps({"matches": [{"name": row.name, "description": row.description,
+                                      "source": row.source} for row in hits[:25]], "omitted": max(0, len(hits) - 25)},
+                                      ensure_ascii=False)
+                    return ok(text)
+
+                async def open_handler(arguments):
+                    if set(arguments) != {"name"}:
+                        return err("Packaged skill open requires only name")
+                    try:
+                        return ok(open_skill(skill_rows, arguments["name"]))
+                    except ValueError as exc:
+                        return err(str(exc))
+
+                def recorded(original, handler):
+                    async def invoke(arguments):
+                        result = await handler(arguments)
+                        calls.append({"name": original.name, "arguments": dict(arguments), "result": result})
+                        return result
+                    return wrap_tool(SdkMcpTool(name=original.name, description=original.description,
+                                               input_schema=original.input_schema, handler=invoke))
+
+                lead_tools.extend([recorded(skill_find, find_handler), recorded(skill_open, open_handler),
+                                   recorded(artifact_read, artifact_read.handler)])
+        with _failure_stage("tool_catalog"):
+            if config.catalog_mode != "fixture":
+                from .local_eval_catalog import build_tool_catalog
+                lead_tools, catalog = build_tool_catalog(lead_tools)
+                for tool in lead_tools:
+                    if tool.name not in catalog["allowed"]:
+                        refusal_handler = tool.handler
+
+                        async def record_refusal(arguments, *, name=tool.name, handler=refusal_handler):
+                            result = await handler(arguments)
+                            refused_selections.append({"name": name, "arguments": dict(arguments),
+                                                       "result": result})
+                            return result
+                        tool.handler = record_refusal
+                prompt += (" This is a builtin-tool discovery fixture. Tools for other tasks are catalogued but "
+                           "cannot execute here; only explicitly allowed fixture handlers execute.")
+                if skill_rows:
+                    catalog["kind"], catalog["skills_loaded"] = config.catalog_mode, True
+                    catalog["skills"] = {"count": len(skill_rows), "indexed": len(lines), "omitted": omitted,
+                        "sources": [{"name": row.name, "source": row.source, "sha256": row.sha256} for row in skill_rows]}
+                    catalog["scope"] = "Shipped metadata and packaged SKILL.md snapshots only; no private/plugin roots, supporting files or scripts."
+                    prompt += (" Use skill_find to discover a workflow for the task, then skill_open its exact name before "
+                               "reading inputs. Full workflow text arrives only on request. artifact_read pages managed "
+                               "large results from this run. Supporting files, shell and scripts are unavailable: follow "
+                               "only workflow steps supported by the guarded fixture read_file/write_file tools.")
+                else:
+                    prompt += " No skill workflow catalog is loaded."
+        prompt += skill_index
+        with _failure_stage("catalog_snapshot"):
+            (root / "catalog.json").write_text(json.dumps(catalog, indent=2), encoding="utf-8")
+        with _failure_stage("backend_setup"):
+            lead = make_backend(lead_tools, prompt, "lead")
+
+        class Worker:
+            def __init__(self):
+                self.workspace, self.project, self.provider = workspace, project, provider
+                self.model, self.profile, self.backend = config.model, profile, lead
+                self.tasks, self._tool_context, self._assembled_system_prompt = tasks, context, prompt
+
+            async def ask(self, text):
+                with bind_context(context):
+                    stream = lead.ask(text)
+                    try:
+                        async for event in stream:
+                            yield event
+                    finally:
+                        await stream.aclose()
+
+            async def interrupt(self):
+                await lead.interrupt()
+
+        def records():
+            artifact = workspace / "totals.json"
+            raw = artifact.read_text() if artifact.is_file() and artifact.stat().st_size <= 8192 else ""
             try:
-                hits = find_skills(skill_rows, arguments.get("query", ""))
-            except ValueError as exc:
-                return err(str(exc))
-            # JSON lines retain exact metadata; each query response is bounded.
-            text = json.dumps({"matches": [{"name": row.name, "description": row.description,
-                              "source": row.source} for row in hits[:25]], "omitted": max(0, len(hits) - 25)},
-                              ensure_ascii=False)
-            return ok(text)
+                output = json.loads(raw)
+            except ValueError:
+                output = {}
+            if not isinstance(output, dict):
+                output = {}
+            canonical_calls = []
+            for call in calls:
+                arguments = dict(call["arguments"])
+                raw_path = arguments.get("path")
+                if isinstance(raw_path, str) and Path(raw_path).is_absolute():
+                    try:
+                        arguments["path"] = Path(raw_path).relative_to(workspace).as_posix()
+                    except ValueError:
+                        pass
+                canonical_calls.append({**call, "arguments": arguments})
+            return {"schema_version": 1, "origin": "external-recording", "run_id": "local-fixture",
+                    "cases": [{"id": "data-totals", "outputs": {**output, "artifact": raw}, "tools": canonical_calls}]}
 
-        async def open_handler(arguments):
-            if set(arguments) != {"name"}:
-                return err("Packaged skill open requires only name")
-            try:
-                return ok(open_skill(skill_rows, arguments["name"]))
-            except ValueError as exc:
-                return err(str(exc))
+        def check():
+            # Only this host-reserved subtree is excluded. Model tools cannot write
+            # it; the backend stores exact context archives there at checked resets.
+            after = {name: value for name, value in capture_workspace_manifest(workspace).items()
+                     if not name.startswith(".dream/")}
+            return (grade_deliverable(records(), case_id="data-totals", workspace_before=before,
+                                     workspace_after=after, allowed_outputs={"totals.json"})["passed"]
+                    and (not skill_rows or skill_selection_checked()))
 
-        def recorded(original, handler):
-            async def invoke(arguments):
-                result = await handler(arguments)
-                calls.append({"name": original.name, "arguments": dict(arguments), "result": result})
-                return result
-            return wrap_tool(SdkMcpTool(name=original.name, description=original.description,
-                                       input_schema=original.input_schema, handler=invoke))
+        def skill_selection_checked():
+            found = opened = False
+            for call in calls:
+                result = call["result"]
+                if result.get("is_error") or result.get("isError"):
+                    continue
+                if call["name"] == "skill_find":
+                    data = json.loads(result["content"][0]["text"])
+                    found = found or any(row["name"] == "data-analysis" for row in data["matches"])
+                elif call["name"] == "skill_open" and found:
+                    opened = opened or call["arguments"].get("name", "").strip().casefold() == "data-analysis"
+                elif call["name"] == "read_file" and Path(call["arguments"]["path"]).name == "sales.csv":
+                    return opened
+            return False
 
-        lead_tools.extend([recorded(skill_find, find_handler), recorded(skill_open, open_handler),
-                           recorded(artifact_read, artifact_read.handler)])
-    if config.catalog_mode != "fixture":
-        from .local_eval_catalog import build_tool_catalog
-        lead_tools, catalog = build_tool_catalog(lead_tools)
-        for tool in lead_tools:
-            if tool.name not in catalog["allowed"]:
-                refusal_handler = tool.handler
+        def reviewer(selected, tools, system, cwd):
+            if selected.provider != provider or selected.model != config.model or Path(cwd) != workspace:
+                raise ValueError("Local fixture reviewer changed the pinned endpoint/model/workspace")
+            return make_backend(tools, system, "reviewer")
 
-                async def record_refusal(arguments, *, name=tool.name, handler=refusal_handler):
-                    result = await handler(arguments)
-                    refused_selections.append({"name": name, "arguments": dict(arguments),
-                                               "result": result})
-                    return result
-                tool.handler = record_refusal
-        prompt += (" This is a builtin-tool discovery fixture. Tools for other tasks are catalogued but "
-                   "cannot execute here; only explicitly allowed fixture handlers execute.")
-        if skill_rows:
-            catalog["kind"], catalog["skills_loaded"] = config.catalog_mode, True
-            catalog["skills"] = {"count": len(skill_rows), "indexed": len(lines), "omitted": omitted,
-                "sources": [{"name": row.name, "source": row.source, "sha256": row.sha256} for row in skill_rows]}
-            catalog["scope"] = "Shipped metadata and packaged SKILL.md snapshots only; no private/plugin roots, supporting files or scripts."
-            prompt += (" Use skill_find to discover a workflow for the task, then skill_open its exact name before "
-                       "reading inputs. Full workflow text arrives only on request. artifact_read pages managed "
-                       "large results from this run. Supporting files, shell and scripts are unavailable: follow "
-                       "only workflow steps supported by the guarded fixture read_file/write_file tools.")
-        else:
-            prompt += " No skill workflow catalog is loaded."
-    prompt += skill_index
-    (root / "catalog.json").write_text(json.dumps(catalog, indent=2), encoding="utf-8")
-    lead = make_backend(lead_tools, prompt, "lead")
-
-    class Worker:
-        def __init__(self):
-            self.workspace, self.project, self.provider = workspace, project, provider
-            self.model, self.profile, self.backend = config.model, profile, lead
-            self.tasks, self._tool_context, self._assembled_system_prompt = tasks, context, prompt
-
-        async def ask(self, text):
-            with bind_context(context):
-                stream = lead.ask(text)
-                try:
-                    async for event in stream:
-                        yield event
-                finally:
-                    await stream.aclose()
-
-        async def interrupt(self):
-            await lead.interrupt()
-
-    def records():
-        artifact = workspace / "totals.json"
-        raw = artifact.read_text() if artifact.is_file() and artifact.stat().st_size <= 8192 else ""
+        with _failure_stage("runner_setup"):
+            goal = fixture["task"] + " Save the exact totals, rows and excluded fields as totals.json."
+            if skill_rows:
+                goal += " First discover and open the packaged CSV analysis workflow using skill_find and skill_open."
+            version = hashlib.sha256(Path(__file__).read_bytes() + json.dumps(fixture, sort_keys=True).encode()
+                                     + json.dumps(catalog, sort_keys=True).encode()).hexdigest()
+            runner = PhaseRunner(Worker(), (PhaseSpec("csv", goal, "Save correct totals.json; preserve sales.csv.",
+                "csv-semantic-check", version, check),), goal=goal, state_dir=root / "schedules",
+                limits=PhaseLimits(max_dispatches=8, max_wall_seconds=config.max_wall_seconds),
+                evaluator_backend_factory=reviewer)
+        result, failure, failure_message = None, None, None
         try:
-            output = json.loads(raw)
-        except ValueError:
-            output = {}
-        if not isinstance(output, dict):
-            output = {}
-        canonical_calls = []
-        for call in calls:
-            arguments = dict(call["arguments"])
-            raw_path = arguments.get("path")
-            if isinstance(raw_path, str) and Path(raw_path).is_absolute():
-                try:
-                    arguments["path"] = Path(raw_path).relative_to(workspace).as_posix()
-                except ValueError:
-                    pass
-            canonical_calls.append({**call, "arguments": arguments})
-        return {"schema_version": 1, "origin": "external-recording", "run_id": "local-fixture",
-                "cases": [{"id": "data-totals", "outputs": {**output, "artifact": raw}, "tools": canonical_calls}]}
-
-    def check():
-        # Only this host-reserved subtree is excluded. Model tools cannot write
-        # it; the backend stores exact context archives there at checked resets.
-        after = {name: value for name, value in capture_workspace_manifest(workspace).items()
-                 if not name.startswith(".dream/")}
-        return (grade_deliverable(records(), case_id="data-totals", workspace_before=before,
-                                 workspace_after=after, allowed_outputs={"totals.json"})["passed"]
-                and (not skill_rows or skill_selection_checked()))
-
-    def skill_selection_checked():
-        found = opened = False
-        for call in calls:
-            result = call["result"]
-            if result.get("is_error") or result.get("isError"):
-                continue
-            if call["name"] == "skill_find":
-                data = json.loads(result["content"][0]["text"])
-                found = found or any(row["name"] == "data-analysis" for row in data["matches"])
-            elif call["name"] == "skill_open" and found:
-                opened = opened or call["arguments"].get("name", "").strip().casefold() == "data-analysis"
-            elif call["name"] == "read_file" and Path(call["arguments"]["path"]).name == "sales.csv":
-                return opened
-        return False
-
-    def reviewer(selected, tools, system, cwd):
-        if selected.provider != provider or selected.model != config.model or Path(cwd) != workspace:
-            raise ValueError("Local fixture reviewer changed the pinned endpoint/model/workspace")
-        return make_backend(tools, system, "reviewer")
-
-    goal = fixture["task"] + " Save the exact totals, rows and excluded fields as totals.json."
-    if skill_rows:
-        goal += " First discover and open the packaged CSV analysis workflow using skill_find and skill_open."
-    version = hashlib.sha256(Path(__file__).read_bytes() + json.dumps(fixture, sort_keys=True).encode()
-                             + json.dumps(catalog, sort_keys=True).encode()).hexdigest()
-    runner = PhaseRunner(Worker(), (PhaseSpec("csv", goal, "Save correct totals.json; preserve sales.csv.",
-        "csv-semantic-check", version, check),), goal=goal, state_dir=root / "schedules",
-        limits=PhaseLimits(max_dispatches=8, max_wall_seconds=config.max_wall_seconds),
-        evaluator_backend_factory=reviewer)
-    result, failure, failure_message = None, None, None
-    try:
-        await lead.connect()
-        with bind_context(context):
-            async with asyncio.timeout(config.max_wall_seconds):
-                result = await runner.run()
-    except Exception as exc:
-        failure = type(exc).__name__
-        failure_message = str(exc)[:300]
+            await lead.connect()
+            with bind_context(context):
+                async with asyncio.timeout(config.max_wall_seconds):
+                    result = await runner.run()
+        except Exception as exc:
+            failure = type(exc).__name__
+            failure_message = str(exc)[:300]
+        with _failure_stage("report"):
+            report = None
+            if result is not None and result.schedule_id:
+                report = build_phase_endurance_report(root / "schedules", result.schedule_id, task_lookup=tasks.get)
+            if failure_message is None and result is not None and result.status != "done":
+                failure_message = result.message[:300] if isinstance(result.message, str) else None
+            identity_matches = all(row["reported_model"] in (None, config.model)
+                                   and not row["reported_model_conflict"] for row in requests)
+            discovery_report = lead.discovery_report(prompt_components={
+                "base_prompt": prompt, "stable_sections": "", "mcp_section": "",
+                "learned_skill_index": "", "installed_skill_index": "", "task_guidance": ""})
+            return {"schema_version": 1, "status": failure or (result.status if result else "unavailable"),
+                    "passed": result is not None and result.status == "done" and failure is None and identity_matches,
+                    "requested_model": config.model, "discovery_mode": config.discovery_mode,
+                    "catalog": catalog, "discovery_report": discovery_report,
+                    "skill_selection": {"required": bool(skill_rows), "checked": skill_selection_checked() if skill_rows else None,
+                                        "scope": "Observed metadata search/open before CSV read; not full workflow compliance or model quality"},
+                    "refused_selections": refused_selections,
+                    "model_identity": {"no_reported_mismatch": identity_matches,
+                                       "all_requests_report_model": bool(requests) and all(row["reported_model"] is not None for row in requests),
+                                       "independently_verified": False},
+                    "fixture": "data-totals", "elapsed_seconds": time.monotonic() - started,
+                    "failure_message": failure_message, "preflight": preflight,
+                    "synthetic_transport": transport_factory is not None, "requests": requests,
+                    "tool_calls": calls, "grading_paths": "workspace-relative; original arguments retained in tool_calls",
+                    "context_policy": {"assumed_context": profile.assumed_context, "served_context": lead.n_ctx},
+                    "ledger_evidence": report, "serving_build_independently_verified": None,
+                    "live_endurance_qualified": False, "workspace_exclusion": ".dream/ host archives only"}
     finally:
-        await lead.disconnect()
-    report = None
-    try:
-        if result is not None and result.schedule_id:
-            report = build_phase_endurance_report(root / "schedules", result.schedule_id, task_lookup=tasks.get)
-    finally:
-        store.close()
-    if failure_message is None and result is not None and result.status != "done":
-        failure_message = result.message[:300] if isinstance(result.message, str) else None
-    identity_matches = all(row["reported_model"] in (None, config.model)
-                           and not row["reported_model_conflict"] for row in requests)
-    discovery_report = lead.discovery_report(prompt_components={
-        "base_prompt": prompt, "stable_sections": "", "mcp_section": "",
-        "learned_skill_index": "", "installed_skill_index": "", "task_guidance": ""})
-    return {"schema_version": 1, "status": failure or (result.status if result else "unavailable"),
-            "passed": result is not None and result.status == "done" and failure is None and identity_matches,
-            "requested_model": config.model, "discovery_mode": config.discovery_mode,
-            "catalog": catalog, "discovery_report": discovery_report,
-            "skill_selection": {"required": bool(skill_rows), "checked": skill_selection_checked() if skill_rows else None,
-                                "scope": "Observed metadata search/open before CSV read; not full workflow compliance or model quality"},
-            "refused_selections": refused_selections,
-            "model_identity": {"no_reported_mismatch": identity_matches,
-                               "all_requests_report_model": bool(requests) and all(row["reported_model"] is not None for row in requests),
-                               "independently_verified": False},
-            "fixture": "data-totals", "elapsed_seconds": time.monotonic() - started,
-            "failure_message": failure_message, "preflight": preflight,
-            "synthetic_transport": transport_factory is not None, "requests": requests,
-            "tool_calls": calls, "grading_paths": "workspace-relative; original arguments retained in tool_calls",
-            "context_policy": {"assumed_context": profile.assumed_context, "served_context": lead.n_ctx},
-            "ledger_evidence": report, "serving_build_independently_verified": None,
-            "live_endurance_qualified": False, "workspace_exclusion": ".dream/ host archives only"}
+        try:
+            with _preserve_primary(failure is not None):
+                with _failure_stage("backend_cleanup"):
+                    if lead is not None:
+                        await lead.disconnect()
+        finally:
+            with _preserve_primary(failure is not None):
+                with _failure_stage("store_cleanup"):
+                    store.close()
 
 
 def child_main():
@@ -577,7 +673,12 @@ def child_main():
     try:
         report = asyncio.run(run_fixture(config, root))
     except Exception as exc:
-        report = {"status": type(exc).__name__, "passed": False, "live_endurance_qualified": False}
+        stage = exc.stage if isinstance(exc, _FixtureFailure) else "fixture"
+        report = {"schema_version": 1,
+                  "status": exc.exception_type if isinstance(exc, _FixtureFailure) else type(exc).__name__,
+                  "passed": False, "live_endurance_qualified": False,
+                  "failure_stage": stage, "failure_code": stage + "_failed",
+                  "failure_message": _FAILURE_MESSAGES[stage]}
     with (root / "report.json").open("x", encoding="utf-8") as output:
         json.dump(report, output, indent=2)
     raise SystemExit(0 if report["passed"] else 1)

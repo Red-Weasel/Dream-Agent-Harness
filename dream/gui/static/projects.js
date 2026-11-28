@@ -11,7 +11,7 @@
         <details data-source-box><summary>Source excerpt</summary><pre data-source></pre></details></section>
         <section><h3>Pins</h3><p>Only explicit pins enter project context. Constraints receive space first.</p>
         <form data-pin><label>Kind<select name="kind"><option value="constraint">Constraint</option><option value="fact">Fact</option><option value="decision">Decision</option><option value="task">Task note</option><option value="file">File reference</option></select></label><label>Label<input name="label" maxlength="120" placeholder="Optional short label"></label><label>Note or workspace-relative file path<textarea name="value" required maxlength="1000" rows="3"></textarea></label><button>Pin to project</button></form><div data-pins></div></section></div>
-        <section><h3>Context preview</h3><p>Rebuilds project pins and task notes. It does not restore a model's conversation state or replay tools.</p><button data-preview>Refresh context preview</button><button data-handoff>Use handoff in chat</button><p data-loaded></p><pre data-context></pre><ul data-warnings></ul></section>
+        <section><h3>Project context preview</h3><p>Saved project instructions, selected notes and pins prepared for ordinary chat turns. Global memory and the current conversation are separate. This does not replay tools.</p><button data-preview>Refresh context preview</button><button data-handoff>Use handoff in chat</button><p data-loaded></p><pre data-context></pre><ul data-warnings></ul></section>
         <section><h3>Run recovery</h3><p data-recovery-message></p><div data-runs></div></section>`;
       container.append(root);
       const $ = sel => root.querySelector(sel);

@@ -26,7 +26,7 @@ class ModelChooser(Gtk.MenuButton):
         super().__init__()
         self.choices, self.active = [], -1
         self.get_style_context().add_class('model-chooser')
-        self.get_accessible().set_name('Agent or local model')
+        self.get_accessible().set_name('Select Lead-Agent')
         header = Gtk.Box(spacing=12)
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self.title = label('Choose an agent or model', 'model-name')

@@ -50,7 +50,7 @@ async def command(app, argument: str):
             with turn_origin.generated(turn_origin.LEARN):   # Dream wrote this prompt; the transcript marks it
                 await app._ask(
                     f"Analyze my demonstration {rest[0]} ({info['name']}). Use demonstration_read to select representative "
-                    "frames, then see to inspect them. Work in small batches, inspect transitions and uncertainty. "
+                    "frames, then view_image to inspect them. Work in small batches, inspect transitions and uncertainty. "
                     "Create a reusable skill draft with demonstration_draft, concrete outcome checks and frame evidence. "
                     "Label inferred actions; screenshots do not record keystrokes. Do not install, enable, or replay the skill.")
         elif action == "draft" and len(rest) == 1:

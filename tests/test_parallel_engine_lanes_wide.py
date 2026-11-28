@@ -22,11 +22,20 @@ from test_parallel_engine_launch import (MIMO, RETIRED, V41, _clean, _serve_args
 
 GGUF = ("qwen4exp", "qwen35moe", "qwen35")
 STARTS = {"qwen4exp": "Qwen3.8-Flash", "qwen35moe": "The 35B-A3B class", "qwen35": "Qwen3.8-27B"}   # as a sentence starts
-FIVE = "MiMo-V2.6, DeepSeek-V4.1, Qwen3.8-Flash, the 35B-A3B class and Qwen3.8-27B"
+LISTED = "MiMo-V2.6, DeepSeek-V4.1, Qwen3.8-Flash, the 35B-A3B class, Qwen3.8-27B and Inkling 2 Mini"  # DREAM-778
 GGUF_HINT = ("requests served at once, in lanes; 1–16 (every extra lane reserves VRAM at load on both cards, and a count "
              "that does not fit is refused with the engine's numbers); 2 or more need two cards; images need 1")
 NOTE_2 = ("2 lanes: up to 2 requests, the main model's and sub-agents', run at once; lane 2 holds 16,384 tokens (at most "
           "the context); images need 1 lane, so Dream sends none.")
+# DREAM-438 (2026-11-14): Qwen3.8-Flash's engine serves images on every lane, as DeepSeek-V4.1's does, so its notice
+# and report say so instead of "images need 1 lane".
+NOTE_2_IMAGES = NOTE_2.replace("images need 1 lane, so Dream sends none.",
+                               "images still work (an image prompt prefills while the other lanes wait); no routing "
+                               "profile is recorded (the engine records one at 1 lane only).")
+
+
+def note_2(architecture):
+    return NOTE_2_IMAGES if architecture in LANE_IMAGE_ARCHITECTURES else NOTE_2
 
 
 @pytest.fixture(autouse=True)
@@ -42,12 +51,12 @@ def caps(architecture, **features):
 
 # --- the table, the names and the load screen's controls -------------------------------------------------------------
 
-def test_the_lanes_table_names_the_five_models_and_only_v41_takes_images_on_lanes():
-    assert LANE_ARCHITECTURES == ("mimo_v2", "deepseek_v41", "qwen4exp", "qwen35moe", "qwen35")
+def test_the_lanes_table_names_the_five_models_and_v41_and_qwen_flash_take_images_on_lanes():
+    assert LANE_ARCHITECTURES == ("mimo_v2", "deepseek_v41", "qwen4exp", "qwen35moe", "qwen35", "inkling2_loop")  # DREAM-778
     assert set(DIRECTORY_ARCHITECTURES) <= set(LANE_ARCHITECTURES)
     names = getattr(local_models, "LANE_MODEL_NAMES", None)          # absent before DREAM-207: the test fails, not the import
-    assert names and tuple(names) == LANE_ARCHITECTURES and getattr(local_models, "LANE_MODELS_LISTED", None) == FIVE
-    assert LANE_IMAGE_ARCHITECTURES == ("deepseek_v41",)
+    assert names and tuple(names) == LANE_ARCHITECTURES and getattr(local_models, "LANE_MODELS_LISTED", None) == LISTED
+    assert LANE_IMAGE_ARCHITECTURES == ("deepseek_v41", "qwen4exp", "inkling2_loop")   # DREAM-438, DREAM-771
 
 
 @pytest.mark.parametrize("architecture", GGUF)
@@ -88,9 +97,10 @@ def test_every_lanes_model_offers_the_sub_agent_context_on_the_load_screen(archi
 def test_a_gguf_lanes_models_own_parallel_puts_it_on_lanes(architecture):
     options = {"temperature": 0.7, "parallel": 2, "slot_ctx": 16384}
     launched, lanes, note = local_settings.engine_lanes(options, architecture, ctx=32768, gpus=2)
-    assert launched == options and lanes == 2 and note == NOTE_2
-    assert local_settings.lanes_report(2, 2, architecture) == ("MachX serving 2 lanes: up to 2 requests run at once; "
-                                                               "images need 1 lane")
+    assert launched == options and lanes == 2 and note == note_2(architecture)
+    assert local_settings.lanes_report(2, 2, architecture) == (
+        "MachX serving 2 lanes: up to 2 requests run at once"
+        + ("" if architecture in LANE_IMAGE_ARCHITECTURES else "; images need 1 lane"))
     assert local_settings.engine_lanes(options, architecture, ctx=32768, gpus=None)[1] == 2     # auto: the engine's
     launched, lanes, note = local_settings.engine_lanes({"parallel": 3}, architecture, ctx=32768, gpus=2)
     assert launched == {"parallel": 3} and lanes == 3 and note.startswith("3 lanes: up to 3 requests")
@@ -202,7 +212,7 @@ def test_the_engines_own_lanes_switches_in_dreams_environment_are_said(monkeypat
     for value in ("0", "0x"):                           # the notice names the value set (DREAM-207 gate, round 3)
         monkeypatch.setenv(variable, value)
         note = local_settings.engine_lanes({"parallel": 2}, architecture, ctx=32768, gpus=2)[2]
-        assert note.startswith(NOTE_2.replace("16,384 tokens", "the engine's own 32,768 tokens"))
+        assert note.startswith(note_2(architecture).replace("16,384 tokens", "the engine's own 32,768 tokens"))
         assert f"{variable}={value} is set in Dream's environment" in note and says in note
     for value in ("1", " 0"):                           # lanes on as the engine reads them: only a leading 0 is off
         monkeypatch.setenv(variable, value)

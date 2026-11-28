@@ -237,7 +237,7 @@ def recommended_card(modes, notes, active=None, facts=None):
 
 TOOLBAR_SELECTS = frozenset(('provider', 'profile', 'model', 'layout'))
 TOOLBAR_INPUTS = frozenset(('name',))
-TOOLBAR_BUTTONS = frozenset(('add', 'tile', 'group', 'connections', 'preview', 'refresh', 'characters'))
+TOOLBAR_BUTTONS = frozenset(('add', 'node', 'templates', 'tile', 'group', 'connections', 'preview', 'refresh', 'settings', 'menu'))
 
 
 def toolbar_state(raw: str, session_id: str, workspace: str) -> dict | None:

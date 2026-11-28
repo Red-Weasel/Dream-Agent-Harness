@@ -29,6 +29,39 @@ from ..core.run_state import atomic_write
 DISCOVERY_ENV = 'DREAM_PARENT_BRIDGE_FILE'
 _MAX_REQUEST = 1024 * 1024
 _MAX_RESPONSE = 8 * 1024 * 1024
+# Match view_image's six 8,000,000-byte inputs after base64, plus the existing
+# bounded envelope. This allowance never applies to arbitrary tool results.
+_MAX_IMAGE_DATA = 4 * ((8_000_000 + 2) // 3)
+_MAX_SEE_RESPONSE = _MAX_RESPONSE + 6 * _MAX_IMAGE_DATA
+
+
+class _SeeResult(dict):
+    """Parent-only provenance; never constructed from a wire field or tool name."""
+
+
+def _bounded_image_data(data):
+    if not isinstance(data, str) or len(data) > _MAX_IMAGE_DATA or len(data) % 4:
+        return False
+    padding = 2 if data.endswith('==') else 1 if data.endswith('=') else 0
+    return len(data) // 4 * 3 - padding <= 8_000_000
+
+
+def _image_response_limit(value):
+    blocks = value.get('content') if isinstance(value, dict) else None
+    if not isinstance(blocks, list):
+        return _MAX_RESPONSE
+    images = [block for block in blocks if isinstance(block, dict) and block.get('type') == 'image']
+    if not 1 <= len(images) <= 6 or any(
+            block.get('mimeType') not in {'image/png', 'image/jpeg', 'image/webp', 'image/gif'}
+            or not _bounded_image_data(block.get('data'))
+            for block in images):
+        return _MAX_RESPONSE
+    # Only image data gets additional space; text/metadata retain the old cap.
+    envelope = dict(value, content=[dict(block, data='') if isinstance(block, dict)
+                                   and block.get('type') == 'image' else block for block in blocks])
+    if len(json.dumps(envelope).encode()) > _MAX_RESPONSE:
+        return _MAX_RESPONSE
+    return _MAX_SEE_RESPONSE
 
 
 class BridgeError(RuntimeError):
@@ -120,8 +153,9 @@ class SessionToolBridge:
         return (secrets.compare_digest(request.headers.get('x-dream-bridge-token', '').encode(), self._token.encode())
                 and request.headers.get('x-dream-session-id') == self.session_id)
 
-    async def _schemas(self):
-        tools = await _resolve(self._list_tools())
+    async def _schemas(self, tools=None):
+        if tools is None:
+            tools = await _resolve(self._list_tools())
         if not isinstance(tools, (list, tuple)) or len(tools) > 1024:
             raise BridgeError('Invalid or oversized parent tool list')
         # SdkMcpTool.input_schema may be a Python type map or TypedDict, not
@@ -157,9 +191,11 @@ class SessionToolBridge:
 
     @staticmethod
     def _response(value, status_code=200):
-        if len(json.dumps(value).encode()) > _MAX_RESPONSE:
+        limit = _image_response_limit(value) if isinstance(value, _SeeResult) else _MAX_RESPONSE
+        response = JSONResponse(value, status_code=status_code, headers={'Cache-Control': 'no-store'})
+        if len(response.body) > limit:
             return JSONResponse(_error('Parent result exceeds the bridge limit; outcome may already be completed'), status_code=502)
-        return JSONResponse(value, status_code=status_code, headers={'Cache-Control': 'no-store'})
+        return response
 
     async def _listing(self, request):
         if not self._authorized(request):
@@ -225,16 +261,34 @@ class SessionToolBridge:
     async def _invoke(self, name, arguments, request_id):
         try:
             async with self._slots:
-                schemas = await self._schemas()
+                tools = await _resolve(self._list_tools())
+                schemas = await self._schemas(tools)
                 if name not in {schema['name'] for schema in schemas}:
                     self._requests[request_id] = 'denied: tool not active'
                     return _error('Tool is not active in the parent session')
+                from ..tools.vision import view_image
+                image_tool = name == view_image.name and any(
+                    getattr(tool, 'name', None) == view_image.name
+                    and inspect.unwrap(getattr(tool, 'handler', None)) is inspect.unwrap(view_image.handler)
+                    for tool in tools)
+                if image_tool:
+                    from ..core.tool_validation import validate_arguments
+                    image_schema = next(s['inputSchema'] for s in schemas if s['name'] == name)
+                    invalid = validate_arguments(image_schema, arguments)
+                    if invalid:
+                        self._requests[request_id] = 'denied: invalid image arguments'
+                        return _error(invalid)
                 # Parent callback is the authorization boundary. Do not use the
                 # SdkMcpTool.handler from the listing, which could bypass policy.
                 pending = self._call_tool(name, arguments)
                 if not inspect.isawaitable(pending):
                     raise BridgeError('Parent call callback must be async')
                 result = _result(await pending)
+                # Names and MCP schemas are untrusted. Only the actual built-in
+                # view_image handler (through Dream's wraps-preserving middleware) may
+                # produce a larger result. Dispatch still uses parent policy.
+                if image_tool:
+                    result = _SeeResult(result)
                 self._requests[request_id] = 'completed'
                 return result
         except asyncio.CancelledError:
@@ -318,17 +372,24 @@ class ParentBridgeClient:
         return cls(os.environ[DISCOVERY_ENV], expected_session=os.environ.get('DREAM_SESSION_ID'))
 
     async def _request(self, method, path, body=None):
+        image_call = (method == 'POST' and path == '/api/mcp/call'
+                      and isinstance(body, dict) and body.get('name') == 'view_image')
+        limit = _MAX_SEE_RESPONSE if image_call else _MAX_RESPONSE
         try:
             async with asyncio.timeout(self.timeout):
                 async with self._http.stream(method, path, json=body) as response:
                     raw = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        raw.extend(chunk)
-                        if len(raw) > _MAX_RESPONSE:
+                    async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                        if len(raw) + len(chunk) > limit:
                             raise BridgeError('Parent response exceeds size limit; outcome uncertain')
+                        raw.extend(chunk)
                     if response.status_code != 200:
                         raise BridgeError(f'Parent bridge HTTP {response.status_code}; request was not replayed; inspect parent state')
-                    return json.loads(raw)
+                    result = json.loads(raw)
+                    if len(raw) > _MAX_RESPONSE and (
+                            not image_call or len(raw) > _image_response_limit(result)):
+                        raise BridgeError('Parent response exceeds image result limits; outcome uncertain')
+                    return result
         except (httpx.HTTPError, asyncio.TimeoutError, ValueError):
             raise BridgeError('Parent bridge unavailable; request was not replayed and outcome may be uncertain') from None
 

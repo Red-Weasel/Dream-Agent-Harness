@@ -253,7 +253,7 @@ def test_a_session_posting_too_fast_is_held_back_until_the_window_passes(path):
     "password = hunter2hunter2",
     "API_KEY: 9f8e7d6c5b4a3210",
     "-----BEGIN " "OPENSSH PRIVATE KEY----- abc",
-    "token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    "token=eyJhbGciOiJIUzI1NiJ9." "eyJzdWIiOiIxMjM0NTY3ODkwIn0." "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
     "hf_" "abcdefghijklmnopqrstuvwxyzABCDEFGH",
 ])
 def test_a_post_that_looks_like_a_secret_is_refused(path, secret):

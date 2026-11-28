@@ -3,13 +3,18 @@ name = "dream"
 version = "0.2.0"
 description = "Your models. Your workspace. A multi-model agent harness."
 requires-python = ">=3.12"
+license-files = ["NOTICE", "licenses/*.txt"]
 dependencies = [
     "claude-agent-sdk>=0.2.110",
     # Dream's stdio server uses the MCP 1.x low-level server contract.
     "mcp>=1.28.1,<2",
     "rich>=14",
+    # Text tool-call recovery needs CommonMark block boundaries.
+    "markdown-it-py>=2.2",
     "prompt_toolkit>=3.0.50",
     "httpx>=0.28",
+    # Subscription credentials are stored in the operating system keyring.
+    "keyring>=25",
     "jsonschema>=4.26",
     "referencing>=0.36",
     "trafilatura>=1.8",
@@ -37,6 +42,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+# Local EmbeddingGemma text retrieval. Default installs retain the lighter ONNX runtime.
+gemma = ["sentence-transformers[image]>=6.1,<7", "transformers>=5.18,<6", "torch>=2.6", "torchvision>=0.21"]
 # Sleepwalk connectors (DREAM-160): the system keyring for their secrets, and iCal repeat rules.
 sleepwalk = ["keyring>=25", "python-dateutil>=2.8"]
 
@@ -47,6 +54,15 @@ dream = "dream.__main__:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu", extra = "gemma" }
+torchvision = { index = "pytorch-cpu", extra = "gemma" }
+
 [tool.hatch.build.targets.wheel]
 # Ordinary selection honors exclusions; directory force-includes bypass them.
 only-include = [
@@ -54,7 +70,8 @@ only-include = [
     "skills/documents", "skills/data-analysis", "skills/media", "skills/library",
     "skills/verifying", "skills/computer-use", "skills/blender-animation",
     "skills/brainstorming", "skills/debugging", "skills/gated-build", "skills/frontend-design",
-    "skills/grill-me", "skills/handoff", "skills/thinking-out-loud", "skills/understand",
+    "skills/go", "skills/blindspot-pass", "skills/diff-quiz",
+    "skills/grill-me", "skills/handoff", "skills/read-twice", "skills/thinking-out-loud", "skills/understand",
     "skills/understand-dashboard", "skills/understand-domain",
     "skills/illuminati-handshake", "skills/domains",
 ]
@@ -66,15 +83,69 @@ dev-mode-dirs = ["."]
 [tool.hatch.build.targets.wheel.sources]
 "skills" = "dream/resources/skills"
 
+[tool.hatch.build.targets.wheel.force-include]
+# Keep the installed reference usable without distributing the private original.
+"packaging/skills/thinking-out-loud-example.md" = "dream/resources/skills/thinking-out-loud/references/example.md"
+
+[tool.hatch.build.targets.sdist]
+# Ship only reviewed runtime and build inputs, not local development records.
+# Hatch retains .gitignore so a source rebuild preserves wheel exclusions.
+only-include = [
+    "dream",
+    "skills/coding",
+    "skills/research",
+    "skills/writing",
+    "skills/documents",
+    "skills/data-analysis",
+    "skills/media",
+    "skills/library",
+    "skills/verifying",
+    "skills/computer-use",
+    "skills/blender-animation",
+    "skills/brainstorming",
+    "skills/debugging",
+    "skills/gated-build",
+    "skills/frontend-design",
+    "skills/go",
+    "skills/blindspot-pass",
+    "skills/diff-quiz",
+    "skills/grill-me",
+    "skills/handoff",
+    "skills/read-twice",
+    "skills/thinking-out-loud",
+    "skills/understand",
+    "skills/understand-dashboard",
+    "skills/understand-domain",
+    "skills/illuminati-handshake",
+    "skills/domains",
+    "pyproject.toml",
+    "uv.lock",
+    ".gitignore",
+    "NOTICE",
+    "licenses",
+    "packaging/skills/thinking-out-loud-example.md",
+]
+
 [tool.hatch.build]
 # Private state is excluded at any depth; only the root memory directory is
 # excluded because dream/memory is the harness's Python implementation.
 exclude = [
+    # Independent of .gitignore: standalone source rebuilds also exclude captures.
+    "raw", "**/raw/**", "raw-trace.json", "**/raw-trace.json",
     "data", "/memory", "var", "artifacts", ".remember", ".dream", ".agents",
-    ".codex", ".claude", ".codebase-memory", "*.db", "*.sqlite", "*.sqlite3",
+    ".codex", ".claude", ".codebase-memory", ".superpowers", "*.pem", "*.key",
+    "*.db", "*.sqlite", "*.sqlite3",
     "*.gguf", "*.safetensors", "*.onnx", "*.log", "*.pyc", ".env*",
+    "/skills/thinking-out-loud/references/example.md",
 ]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint.per-file-ignores]
+# Native GI versions must be selected before importing their namespaces.
+"dream/desktop/window.py" = ["E402"]

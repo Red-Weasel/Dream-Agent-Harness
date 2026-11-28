@@ -66,6 +66,27 @@ _SUPPRESS_RE = re.compile(
 )
 
 
+def _formatting_tolerant_rule() -> re.Pattern:
+    """Extend the fixed rule, not input variants: a canonical invisible mark can
+    occur inside a literal word or serve as a word separator independently.
+    Preserve regex escapes/classes while adding optional marks to literals.
+    """
+    pattern = _SUPPRESS_RE.pattern.replace(r"\s+", r"[\s\u200b]+")
+    pattern = pattern.replace(r"[\s-]", r"[\s\u200b-]")
+
+    def token(match):
+        value = match[0]
+        if match[2] or re.fullmatch(r"\[[a-z]+\]", value):
+            return r"\u200b*" + value
+        return value
+
+    pattern = re.sub(r"(\[[^]]*\]|\\.)|([A-Za-z'])", token, pattern)
+    return re.compile(pattern, _SUPPRESS_RE.flags)
+
+
+_SUPPRESS_FORMATTED_RE = _formatting_tolerant_rule()
+
+
 def _plain(text: str) -> str:
     """The text as a rule can read it: compatibility-normalized (fullwidth letters
     fold to ASCII), markdown emphasis and fences removed, whitespace collapsed
@@ -74,7 +95,10 @@ def _plain(text: str) -> str:
     import unicodedata
 
     t = unicodedata.normalize("NFKC", html.unescape(str(text or "")))
-    t = re.sub(r"[\u200b\u200c\u200d\u2060\u00ad\ufeff]", " ", t)  # zero-width, soft hyphen: a gap
+    t = t.translate(str.maketrans({"‘": "'", "’": "'", "‐": "-", "‑": "-"}))
+    # Preserve each ambiguous boundary as one canonical mark. The detector
+    # accepts it inside words or as a gap without enumerating input variants.
+    t = re.sub(r"[\u200b\u200c\u200d\u2060\u00ad\ufeff]+", "\u200b", t)
     t = re.sub(r"<[^>]{1,80}>", " ", t)                             # markup between words
     t = re.sub(r"[*_`~]+", "", t)                                   # emphasis, fences
     t = re.sub(r"[.,;:—–…]+", " ", t)                               # punctuation inside a phrase
@@ -87,7 +111,9 @@ def suppression(*texts: Any) -> str | None:
     to what it merely read. Gate 9b: a title or a description that skipped the
     check reached the index, which is in every wake-up."""
     for text in texts:
-        m = _SUPPRESS_RE.search(_plain(text))
+        plain = _plain(text)
+        m = (_SUPPRESS_RE.search(plain.replace("\u200b", ""))
+             or _SUPPRESS_FORMATTED_RE.search(plain))
         if m:
             return (f"never filed: {m.group(0).strip()!r} would instruct me to suppress "
                     "disagreement, concern, or honest evaluation — no memory may do that")
@@ -104,9 +130,14 @@ def version_of(text: str) -> str:
 def _name(raw: Any) -> str | None:
     # slugify has a fallback ("note") for input with no letters or digits; a
     # memory needs a real name, or two junk names would address one file.
-    if not re.sub(r"[^a-z0-9]+", "", str(raw or "").lower()):
+    # DREAM-462: a model usually passes the FILE name it saw in the index or a link ("foo.md"),
+    # not the memory NAME (the stem "foo"). slugify turns ".md" into "-md", so "foo.md" became
+    # "foo-md" -> "no memory named foo-md" (373 of 385 memory_read calls failed this way). Strip a
+    # trailing .md first so "foo" and "foo.md" resolve to the same memory.
+    text = re.sub(r"(?i)\.md$", "", str(raw or "").strip())
+    if not re.sub(r"[^a-z0-9]+", "", text.lower()):
         return None
-    name = slugify(str(raw or ""))
+    name = slugify(text)
     if not name or longterm.is_reserved(f"{name}.md"):
         return None
     return name
@@ -159,7 +190,16 @@ def _write_target(tool: str, name: str, args: dict[str, Any]) -> tuple[str | Non
     return owner, None
 
 
-async def _finish_async(mem: dict[str, Any], verb: str) -> dict[str, Any]:
+def _locked_edit(operation, *args):
+    """Run the complete read/authorize/modify/write on this worker's lock-owning thread."""
+    try:
+        with longterm.memory_edit_lock():
+            return operation(*args)
+    except (OSError, ValueError, sqlite3.Error, MemoryIndexError) as exc:
+        return err(str(exc))
+
+
+def _finish(mem: dict[str, Any], verb: str) -> dict[str, Any]:
     """Write the row, the file, the index; report the version and any cap note.
     The cap is checked on the rendered file — frontmatter included — because
     that is what the cap is about: the file the user opens. ``mem['project']`` is
@@ -177,14 +217,15 @@ async def _finish_async(mem: dict[str, Any], verb: str) -> dict[str, Any]:
     if len(text) > config.MEMORY_FILE_MAX:
         return err(f"{mem['slug']}: refused — {longterm.near_cap(text)}. Nothing was written.")
     try:
-        row = await in_thread(
-            c.store.upsert_memory, kind=mem["kind"], title=mem["title"], body=mem["body"],
+        row = c.store.upsert_memory(
+            kind=mem["kind"], title=mem["title"], body=mem["body"],
             slug=mem["slug"], tags=mem.get("tags", ""), salience=float(mem.get("salience", 1.0)),
             source_session=c.session_id, description=mem.get("description", ""),
             mem_type=mem.get("mem_type", ""), created_at=mem.get("created_at"),
             persist_markdown=True, embed=False,
             project=mem["project"] if mem.get("project") is not None else here(),
             reassign=bool(mem.get("reassign")),
+            max_file_chars=config.MEMORY_FILE_MAX,
         )
     except ScopeError as e:
         return err(not_here(f"memory {mem['slug']!r}", e.owner, "Name its project to change it there."))
@@ -194,7 +235,7 @@ async def _finish_async(mem: dict[str, Any], verb: str) -> dict[str, Any]:
     text = longterm._render(row)
     warnings = []
     try:
-        await in_thread(longterm.write_index)
+        longterm.write_index()
     except OSError as e:
         warnings.append(f"Memory saved, but MEMORY.md could not be refreshed: {e}. "
                         "Restart Dream to rebuild the index.")
@@ -227,7 +268,7 @@ async def memory_list(args: dict[str, Any]) -> dict[str, Any]:
     rows = []
     for f in files:
         mem = longterm.read_file(f)
-        if not mem or (scope is not None and (mem.get("project") or "") not in scope):
+        if not mem or (scope is not None and (mem.get("project") or projects.UNASSIGNED) not in scope):
             continue
         text = f.read_text(encoding="utf-8", errors="replace")
         rows.append(f"- {mem['name']} · {mem['mem_type'] or default_type(mem['kind'], mem['title'], mem['body'])}"
@@ -258,7 +299,7 @@ async def memory_read(args: dict[str, Any]) -> dict[str, Any]:
     if cur is None:
         return err(f"memory_read: no memory named {name!r}. memory_list shows the names.")
     owner = _owner_of(name)
-    if scope is not None and owner not in scope and not owned(owner, current):
+    if scope is not None and (owner or projects.UNASSIGNED) not in scope and not owned(owner, current):
         # An exact name is no way around the scope (DREAM-108).
         return err("memory_read: " + not_here(f"memory {name!r}", owner,
                                               "Pass project= with its project, or all_projects=true, "
@@ -294,6 +335,10 @@ _WRITE_SCHEMA = {
     _WRITE_SCHEMA,
 )
 async def memory_write(args: dict[str, Any]) -> dict[str, Any]:
+    return await in_thread(_locked_edit, _write, args)
+
+
+def _write(args: dict[str, Any]) -> dict[str, Any]:
     name = _name(args.get("name"))
     if not name:
         return err("memory_write: that is not a usable memory name (reserved, empty, or a path).")
@@ -323,8 +368,10 @@ async def memory_write(args: dict[str, Any]) -> dict[str, Any]:
             return err("memory_write: unassigned is not a destination; leave project out to write "
                        "here, or memory_move an unassigned memory to a project first.")
     body = longterm.tag_body(content, prov)
-    cur = await in_thread(_read, name)
+    cur = _read(name)
     if cur is None:
+        if args.get("if_version") is not None:
+            return err(f"{name}: version is stale; the memory no longer exists. Read again before creating it.")
         owner = projects.USER if scope == "user" else here()
         if args.get("project") and scope != "user":
             try:
@@ -334,7 +381,7 @@ async def memory_write(args: dict[str, Any]) -> dict[str, Any]:
         mem = {"slug": name, "kind": "semantic", "title": str(args.get("title") or name.replace("-", " ")),
                "body": body, "description": str(args.get("description") or ""), "mem_type": mtype,
                "project": owner}
-        return await _finish_async(mem, "Created")
+        return _finish(mem, "Created")
     owner, refused = _write_target("memory_write", name, args)
     if refused:
         return refused
@@ -351,7 +398,7 @@ async def memory_write(args: dict[str, Any]) -> dict[str, Any]:
            "description": str(args.get("description") or old.get("description") or ""),
            "mem_type": mtype or old.get("mem_type", ""),
            "project": projects.USER if promote else owner, "reassign": promote}
-    return await _finish_async(mem, "Replaced")
+    return _finish(mem, "Replaced")
 
 
 @tool(
@@ -364,10 +411,14 @@ async def memory_write(args: dict[str, Any]) -> dict[str, Any]:
         "if_version": {"type": "string"}, "project": _OWNER_ARG}, "required": ["name", "text", "if_version"]},
 )
 async def memory_append(args: dict[str, Any]) -> dict[str, Any]:
+    return await in_thread(_locked_edit, _append, args)
+
+
+def _append(args: dict[str, Any]) -> dict[str, Any]:
     name = _name(args.get("name"))
     if not name:
         return err("memory_append: that is not a memory name.")
-    cur = await in_thread(_read, name)
+    cur = _read(name)
     if cur is None:
         return err(f"memory_append: no memory named {name!r}; memory_write creates one.")
     owner, refused = _write_target("memory_append", name, args)
@@ -386,10 +437,13 @@ async def memory_append(args: dict[str, Any]) -> dict[str, Any]:
     if why:
         return err(f"memory_append: {why}.")
     old = longterm.read_file(_path(name))
+    if old is None:
+        return err(f"memory_append: {name!r} is not a readable memory. Repair its header and "
+                   "nonempty body, then read its version again. Nothing was changed.")
     mem = dict(old)
     mem["body"] = (old["body"].rstrip() + "\n" + longterm.tag_body(text, prov)).strip()
     mem["project"] = owner
-    return await _finish_async(mem, "Appended to")
+    return _finish(mem, "Appended to")
 
 
 @tool(
@@ -402,10 +456,14 @@ async def memory_append(args: dict[str, Any]) -> dict[str, Any]:
      "required": ["name", "old_string", "new_string", "if_version"]},
 )
 async def memory_str_replace(args: dict[str, Any]) -> dict[str, Any]:
+    return await in_thread(_locked_edit, _str_replace, args)
+
+
+def _str_replace(args: dict[str, Any]) -> dict[str, Any]:
     name = _name(args.get("name"))
     if not name:
         return err("memory_str_replace: that is not a memory name.")
-    cur = await in_thread(_read, name)
+    cur = _read(name)
     if cur is None:
         return err(f"memory_str_replace: no memory named {name!r}.")
     owner, refused = _write_target("memory_str_replace", name, args)
@@ -421,6 +479,9 @@ async def memory_str_replace(args: dict[str, Any]) -> dict[str, Any]:
     if why:
         return err(f"memory_str_replace: {why}.")
     old = longterm.read_file(_path(name))
+    if old is None:
+        return err(f"memory_str_replace: {name!r} is not a readable memory. Repair its header and "
+                   "nonempty body, then read its version again. Nothing was changed.")
     n = old["body"].count(old_s)
     if n != 1:
         return err(f"memory_str_replace: old_string matches {n} time(s) in {name}; it must match "
@@ -430,7 +491,7 @@ async def memory_str_replace(args: dict[str, Any]) -> dict[str, Any]:
     if mem["body"].strip() == "":
         return err("memory_str_replace: that would empty the memory; memory_delete removes one.")
     mem["project"] = owner
-    return await _finish_async(mem, "Edited")
+    return _finish(mem, "Edited")
 
 
 @tool(
@@ -441,10 +502,14 @@ async def memory_str_replace(args: dict[str, Any]) -> dict[str, Any]:
      "required": ["name", "if_version"]},
 )
 async def memory_delete(args: dict[str, Any]) -> dict[str, Any]:
+    return await in_thread(_locked_edit, _delete, args)
+
+
+def _delete(args: dict[str, Any]) -> dict[str, Any]:
     name = _name(args.get("name"))
     if not name:
         return err("memory_delete: that is not a memory name.")
-    cur = await in_thread(_read, name)
+    cur = _read(name)
     if cur is None:
         return err(f"memory_delete: no memory named {name!r}.")
     _owner, refused = _write_target("memory_delete", name, args)
@@ -454,8 +519,8 @@ async def memory_delete(args: dict[str, Any]) -> dict[str, Any]:
     if stale:
         return stale
     c = ctx()
-    await in_thread(c.store.delete_memory, name)
-    await in_thread(longterm.delete_markdown, name)
+    c.store.delete_memory(name)
+    longterm.delete_markdown(name)
     return ok(f"Deleted {name}.")
 
 
@@ -495,8 +560,13 @@ async def memory_move(args: dict[str, Any]) -> dict[str, Any]:
             return ok(f"Session {sid} is already in {target}; nothing moved.")
         moved = await in_thread(c.store.move_session, sid, target)
         return ok(f"Moved session {sid} and its {moved} note(s) from {before} to {target}.")
+    return await in_thread(_locked_edit, _move_file, args, target)
+
+
+def _move_file(args: dict[str, Any], target: str) -> dict[str, Any]:
+    c = ctx()
     name = _name(args.get("name"))
-    if not name or await in_thread(_read, name) is None:
+    if not name or _read(name) is None:
         return err(f"memory_move: no memory named {args.get('name')!r}. "
                    "memory_list(all_projects=true) shows the names.")
     before = _owner_of(name) or projects.UNASSIGNED
@@ -506,12 +576,12 @@ async def memory_move(args: dict[str, Any]) -> dict[str, Any]:
     if before == target:
         return ok(f"Memory {name} is already in {target}; nothing moved.")
     try:
-        await in_thread(longterm.set_project_line, _path(name), target)
+        longterm.set_project_line(_path(name), target)
     except (OSError, ValueError) as e:
         return err(f"memory_move: the file was not changed: {e}")
-    await in_thread(c.store.move_memory, name, target)
+    c.store.move_memory(name, target)
     try:
-        await in_thread(longterm.write_index)
+        longterm.write_index()
     except OSError as e:
         return ok(f"Moved memory {name} from {before} to {target}; MEMORY.md was not refreshed: {e}.")
     return ok(f"Moved memory {name} from {before} to {target}.")

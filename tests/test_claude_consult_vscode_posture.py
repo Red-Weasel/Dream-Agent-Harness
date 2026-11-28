@@ -16,7 +16,7 @@ from dream.core import moe
 from dream.core.backends import anthropic
 from dream.core.evaluator import ReviewSettings, ScopedReader, collect_review, review_backend
 from dream.core.providers import get_provider
-from dream.tools import context, moe_tools
+from dream.tools import context
 
 _SERVER = {'type': 'sdk', 'name': config.MCP_SERVER_NAME, 'instance': object()}
 _MODES = {'plan': 'plan', 'ask': 'plan', 'accept-edits': 'acceptEdits', 'auto': 'bypassPermissions'}
@@ -24,7 +24,7 @@ _PRESET_TOOLS = {'type': 'preset', 'preset': 'claude_code'}
 _NATIVE = ('Bash', 'WebSearch', 'WebFetch', 'Read', 'Write', 'Edit', 'Glob', 'Grep')
 _SESSION_STATE = ('update_plan', 'update_todos', 'set_project_title', 'project_note', 'skill_save',
                   'skill_patch', 'task_add', 'forget', 'memory_delete', 'memory_move')
-_OWNER_FACING = ('questions_v2', 'ask_user_input', 'show_html', 'done', 'see', 'suggest_skills',
+_OWNER_FACING = ('questions_v2', 'ask_user_input', 'show_html', 'done', 'view_image', 'suggest_skills',
                  'suggest_plugin_install', 'visualize_show_widget', 'chart_display_v0')
 _ISOLATION = "none: runs like Claude Code (owner's settings)"
 
@@ -232,17 +232,6 @@ async def test_council_records_claude_code_provenance(tmp_path, monkeypatch):
     assert provenance['permission_mode'] == 'auto' and provenance['sdk_permission_mode'] == 'bypassPermissions'
     assert provenance['cwd'] == str(tmp_path)
     assert 'settings' in provenance['configuration'] and 'refused' in provenance['without_asking']
-
-
-async def test_consult_tool_says_how_claude_ran(tmp_path, monkeypatch):
-    async def advisor(provider, prompt, **kwargs):
-        return 'advice'
-    monkeypatch.setattr(moe, '_consult_anthropic', advisor)
-    session = SimpleNamespace(moe_config=moe.MoeConfig('machx', ['anthropic']), workspace=tmp_path,
-                              mode_getter=lambda: 'plan')
-    with context.bind_context(session):
-        result = await moe_tools.consult.handler({'advisor': 'anthropic', 'question': 'q'})
-    assert 'runs like Claude Code' in result['content'][0]['text']
 
 
 @pytest.mark.parametrize('mode', ['plan', 'ask', 'accept-edits', 'auto'])

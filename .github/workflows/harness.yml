@@ -67,5 +67,6 @@ jobs:
         run: uv run --locked python scripts/harness_report.py
       - name: Build and inspect distribution
         run: |
+          uv run --locked python scripts/audit_raw_privacy.py .
           uv build --wheel --out-dir /tmp/dream-wheel
           uv run --locked python scripts/audit_distribution.py /tmp/dream-wheel

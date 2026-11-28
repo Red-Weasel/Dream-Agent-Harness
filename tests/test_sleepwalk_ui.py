@@ -23,6 +23,20 @@ CHOICES = [
 ]
 
 
+async def model_list(route):
+    """A runner's model is chosen from its provider's list (DREAM-439); the page asks this route for it. The fixture's
+    own providers answer, so no sign-in or provider is read."""
+    from urllib.parse import parse_qs, urlparse
+    query = parse_qs(urlparse(route.request.url).query, keep_blank_values=True)
+    asked = (route.request.post_data_json if route.request.method == 'POST'
+             else {key: value[0] for key, value in query.items()})
+    row = next((c for c in CHOICES if c['key'] == asked.get('provider')), {})
+    await route.fulfill(json={'ok': True, 'result': {
+        'provider': asked.get('provider'), 'transport': asked.get('transport'), 'state': 'ready',
+        'models': [{'id': m['id'], 'label': m['label'], 'efforts': m['efforts'], 'catalog_source': 'fixture_provider',
+                    'availability_checked': True} for m in row.get('models', [])]}})
+
+
 @pytest.fixture
 def studio(tmp_path, monkeypatch):
     monkeypatch.delenv('DREAM_DESKTOP_SESSION_FILE', raising=False)
@@ -61,7 +75,7 @@ async def shot(page, name):
         await page.screenshot(path=os.path.join(SHOTS, name), full_page=False)
 
 
-@pytest.mark.parametrize('width,height', [(1100, 800), (390, 844)])
+@pytest.mark.parametrize('width,height', [(1100, 800), (390, 844), (900, 480)])
 async def test_create_save_run_read(studio, width, height):
     srv, calls = studio
     url = await srv.start()
@@ -72,6 +86,7 @@ async def test_create_save_run_read(studio, width, height):
             page.set_default_timeout(5000)
             errors = []
             page.on('pageerror', lambda e: errors.append(str(e)))
+            await page.route('**/api/model-catalog*', model_list)
             await page.goto(url.replace('/#', '/?companion=1#'))
             await page.locator('#dream-nav-sleepwalk').click()
             sw = page.locator('#dream-sleepwalk-page')
@@ -85,9 +100,19 @@ async def test_create_save_run_read(studio, width, height):
             await sw.get_by_role('button', name='New automation').click()
             editor = page.locator('#sw-editor')
             await expect(editor).to_be_visible()
+            geometry = await editor.evaluate("""n => {
+                const b=n.querySelector('.sw-dialog-body').getBoundingClientRect();
+                const f=n.querySelector('.sw-dialog-foot').getBoundingClientRect();
+                return {body:b.height, footer:f.bottom, overlap:b.bottom>f.top+1, dialog:n.getBoundingClientRect().bottom};
+            }""")
+            assert geometry['body'] >= min(200, height - 180), geometry
+            assert geometry['footer'] <= height and geometry['dialog'] <= height, geometry
+            assert not geometry['overlap'], geometry
             await expect(editor.locator('.sw-runner select').first).to_have_value('codex')
-            await expect(editor.locator('.sw-runner select').nth(1)).to_have_value('gpt-6-astra')
-            await expect(editor.locator('.sw-runner select').nth(2)).to_have_value('high')
+            # A new automation runs on the provider's default model and effort until the owner picks (none is assumed).
+            await expect(editor.locator('.sw-runner select').nth(1)).to_have_value('')
+            await editor.locator('.sw-runner select').nth(1).select_option('gpt-6-astra')
+            await editor.locator('.sw-runner select').nth(2).select_option('high')
             await editor.get_by_label('Automation name').fill('Moon facts')
             await editor.locator('.sw-icon-tile').click()
             await editor.locator('.sw-icon-grid button[data-icon=moon]').click()
@@ -166,6 +191,7 @@ async def test_template_add_and_failed_runner(studio):
             browser = await p.chromium.launch(args=['--disable-gpu'])
             page = await browser.new_page(viewport={'width': 1100, 'height': 800})
             page.set_default_timeout(5000)
+            await page.route('**/api/model-catalog*', model_list)
             await page.goto(url.replace('/#', '/?companion=1#'))
             await page.locator('#dream-nav-sleepwalk').click()
             sw = page.locator('#dream-sleepwalk-page')
@@ -211,6 +237,7 @@ async def test_connectors_notifications_and_attachments(studio, width, height):
             page.set_default_timeout(5000)
             errors = []
             page.on('pageerror', lambda e: errors.append(str(e)))
+            await page.route('**/api/model-catalog*', model_list)
             await page.goto(url.replace('/#', '/?companion=1#'))
             await page.locator('#dream-nav-sleepwalk').click()
             await page.locator('.sw-card', has_text='Morning notes').get_by_role('button', name='Edit').click()
@@ -277,6 +304,7 @@ async def test_background_runs_switch(studio, tmp_path, monkeypatch, width, heig
             browser = await p.chromium.launch(args=['--disable-gpu'])
             page = await browser.new_page(viewport={'width': width, 'height': height})
             page.set_default_timeout(5000)
+            await page.route('**/api/model-catalog*', model_list)
             await page.goto(url.replace('/#', '/?companion=1#'))
             await page.locator('#dream-nav-sleepwalk').click()
             switch = page.locator('#dream-sleepwalk-page .sw-bg')
@@ -307,6 +335,7 @@ async def test_first_gmail_setup_with_default_hosts_and_an_edit_keeps_the_secret
             browser = await p.chromium.launch(args=['--disable-gpu'])
             page = await browser.new_page(viewport={'width': width, 'height': height})
             page.set_default_timeout(5000)
+            await page.route('**/api/model-catalog*', model_list)
             await page.goto(url.replace('/#', '/?companion=1#'))
             await page.locator('#dream-nav-sleepwalk').click()
             await page.locator('.sw-card', has_text='Mail notes').get_by_role('button', name='Edit').click()

@@ -1,0 +1,31 @@
+Dream Bots third-party acknowledgements
+
+Rakazo, Apache License 2.0, https://github.com/hehenugas/rakazo
+Reference revision 140287a. Its worker topology, editable bot interaction,
+OAuth callback and refresh-retirement behavior informed Dream's independent
+Python implementation. The Apache-2.0 page browser helper is adapted in
+dream/bots/computer_image/page_browser.py; its bundled license is also retained
+in the computer image. License: licenses/Rakazo-Apache-2.0.txt.
+
+@earendil-works/pi-ai 0.87.1, MIT License
+Copyright (c) 2025 Mario Zechner
+https://github.com/earendil-works/pi/tree/main/packages/ai
+OAuth parameters, model protocol conversions, stream event shapes and replay
+rules are adapted in dream/core/signin/ and dream/core/backends/transports/.
+License: licenses/pi-ai-MIT.txt. These Python implementations include Dream's
+own lifecycle, permission, credential isolation and event handling.
+
+noVNC v1.7.0, Mozilla Public License 2.0 (with retained component licenses)
+https://github.com/novnc/noVNC, commit63107bd06d9e1f6136ff21aeda8cd62cbf0d433e.
+Unmodified browser core/vendor modules are packaged under
+dream/bots/static/novnc/, with upstream notices, complete license texts,
+source/archive hash and per-file manifest. The host serves these trusted files;
+computer containers never supply owner-origin executable viewer content.
+
+claude-agent-sdk 0.2.152, MIT License
+Copyright (c) 2025 Anthropic, PBC
+https://github.com/anthropics/claude-agent-sdk-python
+Schema and result compatibility helpers in dream/core/sdk_mcp_server.py are
+adapted from this SDK. The source file retains the complete upstream MIT notice.
+Dream supplies bounded external-schema validation and preserves the public
+SDK server factory cancellation registration.

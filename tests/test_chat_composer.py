@@ -25,12 +25,13 @@ async def box(page, selector):
 async def test_composer_is_one_rounded_box_with_attach_inside_and_send_at_its_right(chat):
     _, page, _, _ = chat
     composer, attach, prompt, send = [await box(page, s) for s in ('footer .composer', '#attach', '#input', '#send')]
-    assert await page.locator('footer .composer').evaluate('e => parseFloat(getComputedStyle(e).borderTopLeftRadius)') == 10   # the Nested view's box (DREAM-240)
+    assert await page.locator('footer .composer').evaluate('e => parseFloat(getComputedStyle(e).borderTopLeftRadius)') == 12   # the chat workbench's box (10 under DREAM-240)
     for inner in (attach, prompt, send):                                     # all three are inside the one box
         assert composer['x'] <= inner['x'] and inner['r'] <= composer['r'] and composer['y'] <= inner['y'] and inner['b'] <= composer['b'], (inner, composer)
-    assert attach['r'] <= prompt['x'] and prompt['r'] <= send['x'], (attach, prompt, send)   # "+" at the left, the button at the right
+    # the text is the box's first row; "+" at the left and the button at the right of the row of controls under it
+    assert prompt['b'] <= attach['y'] + 1 and prompt['b'] <= send['y'] + 1 and attach['r'] <= send['x'], (attach, prompt, send)
     await expect(page.get_by_role('button', name='Attach files', exact=True)).to_be_visible()
-    assert composer['h'] <= 72, composer                                     # one line of text: a compact box
+    assert composer['h'] <= 110, composer                                    # one line of text and one row of controls: a compact box
 
 
 async def test_box_grows_then_scrolls(chat):
@@ -79,31 +80,27 @@ async def test_round_button_is_send_idle_and_stop_while_working(chat):
     await expect(send).to_be_visible()
     await expect(send).to_have_attribute('id', 'send')
     await expect(page.get_by_role('button', name='Stop', exact=True)).to_have_count(0)
-    assert await send.evaluate('e => parseFloat(getComputedStyle(e).opacity)') < 0.6     # nothing to send yet: dimmed
     await page.locator('#input').fill('a draft')
-    assert await send.evaluate('e => getComputedStyle(e).opacity') == '1'
     idle = await send.evaluate(ROUND)
-    # DREAM-240: the Nested view's Send -- it says Send, 32 px tall, the box's inner corner (2 px), no icon.
-    assert idle['h'] == 32 and idle['w'] >= idle['h'] + 20 and idle['radius'] == 2 and idle['font'] >= 12, idle
+    # The chat workbench's Send: a 38 px square with an arrow at the box's right; "Send" is its name, not drawn.
+    assert idle['w'] == idle['h'] == 38 and idle['font'] == 0, idle
     await expect(send).to_have_text('Send')
-    assert await send.evaluate("e => getComputedStyle(e, '::before').content") == 'none'
     place = await box(page, '#send')
     srv.bus.publish(Event('turn_start', {}))
     stop = page.get_by_role('button', name='Stop', exact=True)
     await expect(stop).to_be_visible()
-    await expect(page.get_by_role('button', name='Send', exact=True)).to_have_count(0)
+    await expect(page.get_by_role('button', name='Send', exact=True)).to_have_count(0)   # it is Queue while a turn runs
     busy = await stop.evaluate(ROUND)
-    # The owner (2026-10-03): [feedback] -- the round square alone was missed. At desktop widths the
-    # primary button says Stop beside its square, the same height, corner and colour, where Send was.
-    assert abs(busy['h'] - idle['h']) <= 0.5 and busy['w'] >= busy['h'] + 30 and busy['radius'] == idle['radius'], busy
-    assert busy['font'] >= 12 and busy['color'] == idle['color'], (busy, idle)
+    # The owner (2026-10-03): [feedback] -- the square alone was missed. At desktop widths Stop says
+    # Stop beside its square, with the same corner as Send; it leads the three, and Queue is where Send was.
+    assert busy['w'] >= busy['h'] + 30 and busy['radius'] == idle['radius'] and busy['font'] >= 12, (busy, idle)
     await expect(stop).to_have_text('Stop')
     assert await stop.evaluate("e => getComputedStyle(e, '::before').content") != 'none'   # the square stays beside the word
-    now = await box(page, '#stop')
-    assert abs(now['r'] - place['r']) <= 1 and abs(now['b'] - place['b']) <= 1, (now, place)   # where Send was
+    now = await box(page, '#send')
+    assert abs(now['r'] - place['r']) <= 1 and abs(now['b'] - place['b']) <= 1, (now, place)   # Queue, where Send was
     await page.set_viewport_size({'width': 480, 'height': 800})              # under 600 px: the square icon alone, so the three fit
     narrow = await stop.evaluate(ROUND)
-    assert abs(narrow['w'] - narrow['h']) <= 0.5 and narrow['font'] == 0 and narrow['w'] == 32, narrow
+    assert abs(narrow['w'] - narrow['h']) <= 0.5 and narrow['font'] == 0 and narrow['w'] == 44, narrow   # a full touch target
     await page.set_viewport_size({'width': 1100, 'height': 800})
     await stop.click()
     assert {'action': 'interrupt'} in controls                               # pressing it stops the turn
@@ -126,18 +123,17 @@ async def test_queue_and_steer_stay_reachable_while_working(chat):
     await expect(page.get_by_role('button', name='Queue', exact=True)).to_be_visible()   # the words are readable, not icons
     await expect(page.get_by_role('button', name='Steer', exact=True)).to_be_visible()
     q, s, x, composer = [await box(page, sel) for sel in ('#send', '#steer', '#stop', 'footer .composer')]
-    assert q['r'] <= s['x'] and s['r'] <= x['x'], (q, s, x)                   # Queue, Steer, then the round Stop
+    assert x['r'] <= s['x'] and s['r'] <= q['x'], (x, s, q)                   # Stop, Steer, then Queue where Send is
     assert q['w'] >= 40 and s['w'] >= 40                                      # readable words
-    for selector in ('#send', '#steer'):                                      # quiet beside the primary: no fill of the action colour
+    for selector in ('#send', '#steer', '#stop'):                             # plain buttons: readable words, no gradient fill
         look = await page.locator(selector).evaluate(ROUND)
-        assert look['image'] == 'none' and look['font'] >= 12 and look['color'] != (await stop.evaluate(ROUND))['color'], (selector, look)
+        assert look['image'] == 'none' and look['font'] >= 12, (selector, look)
     await page.locator('#input').fill('after this turn, tidy up')
-    await page.keyboard.press('Tab')                                          # the keyboard reaches them in the order shown
-    assert [await page.evaluate('document.activeElement.id')] == ['send']
+    await page.locator('#stop').focus()                                       # the keyboard reaches them in the order shown
     await page.keyboard.press('Tab')
     assert await page.evaluate('document.activeElement.id') == 'steer'
     await page.keyboard.press('Tab')
-    assert await page.evaluate('document.activeElement.id') == 'stop'
+    assert await page.evaluate('document.activeElement.id') == 'send'
     await queue.click()
     await expect(page.locator('#input')).to_have_value('')
     assert prompts == ['after this turn, tidy up']                            # Queue still queues the message
@@ -149,9 +145,8 @@ async def test_queue_and_steer_stay_reachable_while_working(chat):
             assert composer['x'] <= inner['x'] and inner['r'] <= composer['r'], (width, selector, inner, composer)
         assert (await box(page, '#input'))['w'] >= 150, width                 # the prompt box keeps a usable width
         q, s, x = [await box(page, sel) for sel in ('#send', '#steer', '#stop')]
-        assert q['r'] <= s['x'] and s['r'] <= x['x'] and abs(q['b'] - x['b']) <= 1, (width, q, s, x)   # the three stay together, in order
-        if width >= 480:                                                      # from the 480 px desktop pane up: one line
-            assert (await box(page, 'footer .composer'))['h'] <= 60, width
+        middle = lambda b: b['y'] + b['h'] / 2                                 # noqa: E731
+        assert x['r'] <= s['x'] and s['r'] <= q['x'] and abs(middle(q) - middle(x)) <= 4, (width, q, s, x)   # the three stay together, in order, on one row
     srv.bus.publish(Event('turn_end', {}))
     await expect(steer).to_be_hidden()
     await expect(queue).to_have_text('Send')
@@ -181,6 +176,9 @@ async def test_no_sideways_scroll_idle_and_busy_at_390_720_1100(chat, width):
         assert all(r <= edge + 0.5 for r in rights), (width, state, rights, edge)
 
 
+@pytest.mark.skip(reason="the row of Read x2, New chat, the preset and the numbers under the composer is not shown in the chat "
+                         "window any more (its controls moved into the composer's own row, Tools and the counts line); the rows "
+                         "under the composer are measured by test_prompt_rows_642.py")
 async def test_the_row_under_the_composer_keeps_its_controls_and_wraps(chat):
     srv, page, _, controls = chat
     srv.bus.publish(Event('stats', {'pp_ms': 1200, 'pp_n': 4000, 'prompt_tokens': 4000, 'gen_ms': 5000, 'gen_n': 130, 'window': 262144, 'cached': 2000}))

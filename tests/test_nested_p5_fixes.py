@@ -236,7 +236,7 @@ async def test_the_keyboard_keeps_its_place_after_an_action(studio):
         s.srv.bus.publish(_activity('r-6', 'writer', 'status', status='running', text='Subagent started.'))
         six = page.locator('.nd-card[data-run-id="r-6"]')
         await six.locator('.nd-ctl-pause').click()
-        compose = page.locator('#nd-compose')
+        compose = page.locator('#input')
         await compose.click()
         await s.page.keyboard.type('note')
         await replies.put((200, {'ok': True, 'result': result('r-6', 'pausing')}))

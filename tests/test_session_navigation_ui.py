@@ -53,71 +53,23 @@ async def navigation(tmp_path, monkeypatch):
         await server.stop()
 
 
-@pytest.mark.parametrize('previous', ['Runtime', 'Extensions'])
-async def test_sidebar_settings_selects_settings_after_other_controls_tab(navigation, previous):
+@pytest.mark.parametrize('previous', ['Advanced', 'Extensions'])
+async def test_sidebar_settings_selects_general_after_another_settings_tab(navigation, previous):
+    # Settings is a page now (it was a dialog): leaving it is going to another page, and coming back by the
+    # sidebar shows General, not the tab that was open before.
     page, api, reads, errors = navigation
     sidebar = page.locator('#dream-nav-settings')
     await sidebar.click()
     await page.get_by_role('tab', name=previous, exact=True).click()
     await expect(page.get_by_role('tab', name=previous, exact=True)).to_have_attribute('aria-selected', 'true')
-    await page.get_by_role('button', name='Close controls', exact=True).click()
+    await page.locator('#dream-nav-chat').click()
+    await expect(page.locator('html')).to_have_attribute('data-dream-view', 'chat')
     await sidebar.focus()
     await page.keyboard.press('Enter')
-    await expect(page.get_by_role('tab', name='Settings', exact=True)).to_have_attribute('aria-selected', 'true')
-    await expect(page.locator('#dc-settings').get_by_role('heading', name='Fixture settings', exact=True)).to_be_visible()
+    await expect(page.get_by_role('tab', name='General', exact=True)).to_have_attribute('aria-selected', 'true')
+    await expect(page.locator('#dc-settings')).to_be_visible()             # General's own panel, read afresh
+    await expect(page.locator('#dc-settings')).to_contain_text('Find a setting')
     assert reads and not any(call['action'] == 'council_configure' for call in api.calls)
-    await page.keyboard.press('Escape')
-    await expect(page.locator('#dream-controls')).not_to_be_visible()
-    await expect(sidebar).to_be_focused()
     assert not errors
 
 
-@pytest.mark.parametrize('view', ['chat', 'nested'])
-@pytest.mark.parametrize('state', ['busy', 'unavailable'])
-async def test_sidebar_council_remains_accessible_in_active_or_disconnected_session(navigation, view, state):
-    page, api, _, errors = navigation
-    api.status.update(busy=state == 'busy', main_available=state != 'unavailable')
-    await page.locator('#dream-nav-' + view).click()
-    sidebar = page.locator('#dream-nav-council')
-    await expect(sidebar).to_be_visible()
-    await expect(sidebar).to_be_enabled()
-    await sidebar.focus()
-    await page.keyboard.press('Enter')
-    await expect(page.locator('#dream-council')).to_be_visible()
-    await expect(page.locator('html')).to_have_attribute('data-dream-view', view)
-    await expect(page.get_by_label('Main provider')).to_have_value('openai')
-    await expect(page.locator('#council-session-state')).to_contain_text('active' if state == 'busy' else 'disconnected')
-    await page.keyboard.press('Escape')
-    await expect(page.locator('#dream-council')).not_to_be_visible()
-    await expect(sidebar).to_be_focused()
-    await expect(page.locator('html')).to_have_attribute('data-dream-view', view)
-    assert not any(call['action'] in ('council_ask', 'council_work', 'council_configure', 'interrupt') for call in api.calls)
-    assert not errors
-
-
-async def test_paused_configuration_can_close_reopen_and_retains_draft(navigation):
-    page, api, _, errors = navigation
-    sidebar = page.locator('#dream-nav-council')
-    await sidebar.click()
-    await expect(page.get_by_label('Main provider')).to_have_value('openai')
-    await page.get_by_label('Main model', exact=True).select_option('retained-draft')
-    await page.get_by_label('Question for advisors').fill('Keep this useful task draft')
-    gate = asyncio.Event()
-    api.pause['council_configure'] = gate
-    await page.get_by_role('button', name='Apply Council', exact=True).click()
-    try:
-        await expect(page.locator('#council-session-state')).to_contain_text('Applying')
-        await page.get_by_role('button', name='Close Council', exact=True).click()
-        await expect(sidebar).to_be_focused()
-        await sidebar.click()
-        await expect(page.locator('#dream-council')).to_be_visible()
-        await expect(page.locator('html')).to_have_attribute('data-dream-view', 'chat')
-        await expect(page.get_by_label('Main model', exact=True)).to_have_value('retained-draft')
-        await expect(page.get_by_label('Question for advisors')).to_have_value('Keep this useful task draft')
-        assert len([call for call in api.calls if call['action'] == 'council_configure']) == 1
-        assert not any(call['action'] in ('council_ask', 'council_work') for call in api.calls)
-    finally:
-        gate.set()
-    await expect(page.locator('#council-feedback')).to_contain_text('applied')
-    await expect(page.get_by_label('Main model', exact=True)).to_have_value('retained-draft')
-    assert not errors

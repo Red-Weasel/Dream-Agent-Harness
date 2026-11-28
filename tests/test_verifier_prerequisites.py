@@ -9,7 +9,7 @@ import pytest
 from dream.core.backends.openai_compat import OpenAICompatBackend
 from dream.core.subagents import local_subagents
 
-REQUIRED = ("show_html", "get_webview_logs", "save_screenshot", "see")
+REQUIRED = ("show_html", "get_webview_logs", "save_screenshot", "view_image")
 
 
 def viewer_backend(*, images=True, omitted=None, allowed=None):
@@ -67,7 +67,7 @@ async def test_registration_alone_cannot_bypass_disabled_vision(mode):
                        allowed=REQUIRED[:-1] if mode == "allowlist" else None)
     # No client at all: dispatch would fail for the wrong reason.
     text, failed = await b._run_subagent("verifier", "Check the page")
-    assert failed and "unverified" in text and "see" in text
+    assert failed and "unverified" in text and "view_image" in text
     assert "unavailable" in text
 
 
@@ -90,3 +90,18 @@ async def test_available_tools_keep_normal_route_without_claiming_image_qualific
     assert len(calls) == 1
     assert {s["function"]["name"] for s in calls[0]["tools"]} == (
         set(REQUIRED) if agent == "verifier" else set())
+
+
+@pytest.mark.asyncio
+async def test_unavailable_automatic_review_never_creates_a_failed_worker(monkeypatch):
+    b = viewer_backend(omitted='view_image')
+    async def forbidden(*args, **kwargs):
+        raise AssertionError('Known unavailable review must not create a worker')
+    monkeypatch.setattr(b, '_run_subagent', forbidden)
+    b._verify_at_turn_end = 'created.html'
+    events = await b._verifier_sweep()
+    assert b._delivery_review['status'] == 'unverified'
+    assert b._delivery_review['reason'] == 'inspection_unavailable'
+    assert 'artifact is preserved' in b._delivery_review['summary']
+    assert 'view_image' in str(events[0].data)
+    assert not b._workers

@@ -170,3 +170,44 @@ async def test_a_capability_that_really_changed_during_approval_is_still_refused
     app._read_answer = answer
     with pytest.raises(PermissionRefused, match="changed during approval"):
         await app._permission("run_bash", {"command": OUTSIDE})
+
+
+# --- DREAM-522: the engine's own rules are named; only the owner's No reads as the owner's ----------------
+
+def _engine(tmp_path, mode, owner):
+    from dream.core.engine import Engine
+    engine = Engine(provider="machx", workspace=tmp_path, can_use_tool=owner, mode_getter=lambda: mode)
+    return engine
+
+
+async def test_plan_mode_is_named_as_dreams_rule_not_the_owners_no(tmp_path):
+    asked = []
+    async def owner(name, args):
+        asked.append(name)
+        return True
+    engine = _engine(tmp_path, "plan", owner)
+    tool = _RecTool("write_file")
+    text, is_error = await _openai_backend([tool], engine._can_use_tool)._exec_tool(
+        "write_file", {"path": str(tmp_path / "a.txt"), "content": "x"})
+    assert is_error and text.startswith("Not run: plan mode") and "the owner was not asked" in text
+    assert "Declined by the user" not in text and asked == [] and tool.ran == 0
+    assert await engine._authorize_tool("write_file", {"path": str(tmp_path / "a.txt"), "content": "x"}) is False
+
+
+async def test_a_run_with_nobody_to_ask_says_so(tmp_path):
+    engine = _engine(tmp_path, "ask", None)
+    tool = _RecTool("write_file")
+    text, is_error = await _openai_backend([tool], engine._can_use_tool)._exec_tool(
+        "write_file", {"path": str(tmp_path / "a.txt"), "content": "x"})
+    assert is_error and "nobody to ask" in text and "Declined by the user" not in text and tool.ran == 0
+
+
+async def test_the_owners_own_no_through_the_engine_still_reads_declined(tmp_path):
+    async def owner(name, args):
+        return False
+    engine = _engine(tmp_path, "ask", owner)
+    tool = _RecTool("write_file")
+    text, is_error = await _openai_backend([tool], engine._can_use_tool)._exec_tool(
+        "write_file", {"path": str(tmp_path / "a.txt"), "content": "x"})
+    assert is_error and text == "Declined by the user." and tool.ran == 0
+

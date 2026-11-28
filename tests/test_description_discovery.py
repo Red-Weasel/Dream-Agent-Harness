@@ -50,7 +50,7 @@ def _catalog_names(surface):
     dash, so a line that is neither a tool nor a notice shows up here as a name and fails the caller's check."""
     text = surface.tools[0]["function"]["description"]
     body = text.split("Available:\n", 1)[1] if "Available:\n" in text else ""
-    return [line.split(" — ", 1)[0] for line in body.splitlines() if discovery.is_entry(line)]
+    return [discovery.line_name(line) for line in body.splitlines() if discovery.is_entry(line)]   # DREAM-706: a line names its arguments
 
 
 # --- the mode ------------------------------------------------------------------
@@ -123,7 +123,7 @@ def test_the_surface_does_not_grow_with_the_toolset():
         tools = discovery.surface([_schema(f"tool_{i:05d}", f"Tool number {i} does one job.") for i in range(n)])
         return sum(len(text) for text in tools.components.values()), tools
 
-    small, s_small = size(300)
+    small, s_small = size(600)            # more than the catalog holds (14,400 characters since DREAM-706)
     huge, s_huge = size(6000)
     assert abs(huge - small) <= 8, "only the count of unlisted tools may differ"
     assert s_huge.omitted > s_small.omitted > 0
@@ -132,7 +132,7 @@ def test_the_surface_does_not_grow_with_the_toolset():
 
 
 def test_every_listed_description_belongs_to_a_schema_that_was_given():
-    schemas = [_schema(f"t{i}", "x" * 400) for i in range(80)]
+    schemas = [_schema(f"t{i}", "x" * 400) for i in range(160)]
     surface = discovery.surface(schemas)
     names = _catalog_names(surface)
     assert names and set(names) <= {s["function"]["name"] for s in schemas}
@@ -141,7 +141,7 @@ def test_every_listed_description_belongs_to_a_schema_that_was_given():
 
 
 def test_the_count_of_unlisted_tools_is_a_notice_and_never_reads_as_a_tool():
-    schemas = [_schema(f"t{i}", "x" * 400) for i in range(80)]
+    schemas = [_schema(f"t{i}", "x" * 400) for i in range(160)]
     surface = discovery.surface(schemas)
     text = surface.tools[0]["function"]["description"]
     last = text.splitlines()[-1]
@@ -151,7 +151,8 @@ def test_the_count_of_unlisted_tools_is_a_notice_and_never_reads_as_a_tool():
     # every other line under the heading IS an entry, and each is a real tool with its dash
     body = text.split("Available:\n", 1)[1].splitlines()[:-1]
     assert body and all(discovery.is_entry(line) and " — " in line for line in body)
-    assert [line.split(" — ", 1)[0] for line in body] == list(surface.listed)
+    assert [discovery.line_name(line) for line in body] == list(surface.listed)
+    assert all(line.startswith(f"{name}(p?) — ") for line, name in zip(body, surface.listed))   # its arguments, then the dash
     # nothing left out: no notice at all, and a tool with no description is still listed (by its name alone)
     small = discovery.surface([_schema("alpha", "Does a."), _schema("bare", "")])
     assert _catalog_names(small) == ["alpha", "bare"] == list(small.listed) and small.omitted == 0
@@ -199,7 +200,7 @@ def test_search_reads_the_whole_description_not_the_preview():
     other = _schema("ext__tide", "Reports on the sea.")
     assert "perigee" not in discovery.catalog_line(deep), "the premise: the word is past the preview"
     lines, total = discovery.search([other, deep], "perigee sky")
-    assert total == 1 and lines[0].startswith("ext__moon — ")
+    assert total == 1 and lines[0].startswith("ext__moon(p?) — ")
     assert discovery.search([other, deep], "perigee sea") == ([], 0), "every word must match"
     assert discovery.search([other, deep], "   ") == ([], 0)
     many, count = discovery.search([_schema(f"t{i}", "shared word") for i in range(50)], "shared", limit=5)
@@ -218,6 +219,18 @@ def test_a_well_formed_wrapper_yields_the_target_and_its_own_arguments():
     # a model that writes the object as text: still one JSON object, so it is taken
     assert discovery.unwrap_invocation({"name": "read_file", "arguments": '{"path": "a"}'},
                                        controls=_CONTROLS) == ("read_file", {"path": "a"}, None)
+    # DREAM-466: the target tool's own arguments written BESIDE `arguments` (a common model mistake) are
+    # taken as the arguments; the target tool validates them on its own path.
+    assert discovery.unwrap_invocation({"name": "read_file", "path": "a"},
+                                       controls=_CONTROLS) == ("read_file", {"path": "a"}, None)
+    assert discovery.unwrap_invocation({"name": "run_bash", "command": "ls", "timeout_ms": 1000},
+                                       controls=_CONTROLS) == ("run_bash", {"command": "ls", "timeout_ms": 1000}, None)
+    # DREAM-469: wrapping the lookup control is the top live tool_call failure; it now passes through to the
+    # dispatcher's tool_schema handler rather than being refused. Other controls below stay refused.
+    assert discovery.unwrap_invocation({"name": "tool_schema", "arguments": {"name": "read_file"}},
+                                       controls=_CONTROLS) == ("tool_schema", {"name": "read_file"}, None)
+    assert discovery.unwrap_invocation({"name": "tool_schema", "search": "edit a file"},
+                                       controls=_CONTROLS) == ("tool_schema", {"search": "edit a file"}, None)
 
 
 @pytest.mark.parametrize("args", [
@@ -226,9 +239,7 @@ def test_a_well_formed_wrapper_yields_the_target_and_its_own_arguments():
     {"name": "Task", "arguments": {}},
     {"name": "tool_call", "arguments": {"name": "read_file", "arguments": {}}},
     {"name": "TOOL_CALL", "arguments": {}},
-    {"name": "tool_schema", "arguments": {"name": "read_file"}},
     {"name": "snip", "arguments": {}}, {"name": "fork_verifier_agent", "arguments": {}},
-    {"name": "read_file", "path": "a"},
     {"name": "read_file", "arguments": "{not json"},
     {"name": "read_file", "arguments": "[1, 2]"},
     {"name": "read_file", "arguments": [1]}, {"name": "read_file", "arguments": 3},

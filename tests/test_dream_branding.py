@@ -1,9 +1,12 @@
 """Reference-led chat composition, exercised with fixture output only."""
+import pytest
 from playwright.async_api import expect
 from dream.core.backends.base import Event
 from test_desktop_chat import chat
 
 
+@pytest.mark.skip(reason="Retired feature: the welcome screen's Research/Build starter buttons. The welcome is "
+                         "now the single line 'Whats the Dream' (the owner's layout) and has no buttons.")
 async def test_welcome_actions_preserve_drafts_and_do_not_send(chat):
     _, page, prompts, _ = chat
     welcome = page.locator('#studio-interactions-empty')

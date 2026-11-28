@@ -4,8 +4,10 @@ from copy import deepcopy
 
 import pytest
 from playwright.async_api import expect
+from deepsleep_catalog import CATALOG_JS
 from test_deepsleep_ui import board_page, add, xterm_assets, STATIC
 from test_deepsleep_native_ui import native_page, create
+from deepsleep_display import close_message_label, display, message_label, set_display, sync_workspace  # noqa: F401
 
 
 def recorded():
@@ -41,7 +43,7 @@ async def test_layouts_retain_terminal_input_draft_and_read_only_transport(board
     await card.get_by_role('button', name='Terminal tools for Claude').click()
     calls=len(api.calls)
     for layout in ['conversation', 'activity', 'terminal', 'conversation']:
-        await page.get_by_label('Text layout', exact=True).select_option(layout)
+        await set_display(page, layout)
         await expect(card.locator('.xterm')).to_be_visible()
     await expect(card.locator('.ds-event')).to_have_count(6)
     assert await page.evaluate('fixtureTerminals.length===1 && fixtureTerminals[0]===originalTerminal')
@@ -62,8 +64,7 @@ async def test_layouts_retain_terminal_input_draft_and_read_only_transport(board
     await page.keyboard.type('y')
     assert any(m.get('type')=='input' and m.get('data')=='y' for _,m in api.socket_messages)
     assert all(method=='GET' and headers['x-dream-token']=='fixture-token' for method,headers in state['requests'])
-    await page.get_by_role('button', name='Characters', exact=True).click()
-    await expect(page.get_by_label('Text layout', exact=True)).to_have_value('conversation')
+    await expect(display(page)).to_have_value('conversation')            # typing into the terminal changes no display
     assert not errors
 
 
@@ -71,7 +72,7 @@ async def test_activity_bound_history_scroll_trim_generation_and_poll_visibility
     page, api, errors = board_page
     card, state = await setup(page, api)
     state['snapshot']['events']=[{'id':str(i),'kind':'text_delta','data':f'Unique recorded message {i}'} for i in range(260)]
-    await page.get_by_label('Text layout', exact=True).select_option('activity')
+    await set_display(page, 'activity')
     await expect(card.locator('.ds-event')).to_have_count(200)
     await expect(card.locator('.ds-event-status')).to_contain_text('omitted')
     listing=card.locator('.ds-event-list')
@@ -89,12 +90,11 @@ async def test_activity_bound_history_scroll_trim_generation_and_poll_visibility
     await card.locator('.ds-event summary').click()
     state['snapshot']['generation']='session-2'
     await expect(card.locator('.ds-event')).not_to_have_attribute('open','')
-    await page.get_by_label('Text layout', exact=True).select_option('terminal')
+    await set_display(page, 'terminal')
     count=len(state['requests'])
     await page.wait_for_timeout(1200)
     assert len(state['requests'])==count
-    await card.get_by_role('button', name='Terminal tools for Claude').click()
-    await card.get_by_role('button', name='Recorded activity for Claude').click()
+    await set_display(page, 'activity')                                  # the record is shown again ...
     await expect(card.locator('.ds-event-panel')).to_be_visible()
     await page.evaluate("document.documentElement.dataset.dreamView='chat'")
     count=len(state['requests'])
@@ -107,7 +107,7 @@ async def test_unavailable_error_recovery_preserves_terminal(board_page):
     page, api, errors = board_page
     card, state = await setup(page, api)
     state['snapshot']={'available':False,'generation':'','events':[],'trimmed':False,'reason':'Native CLI does not publish structured Dream activity.'}
-    await page.get_by_label('Text layout', exact=True).select_option('conversation')
+    await set_display(page, 'conversation')
     await expect(card.locator('.ds-event-status')).to_have_text('Native activity is available in the terminal.')
     await expect(card.locator('.ds-event-status')).to_have_attribute('title','Native CLI does not publish structured Dream activity.')
     await expect(card.locator('.xterm')).to_be_visible()
@@ -135,7 +135,7 @@ async def test_narrow_outage_retry_focus_and_terminal_geometry(board_page,with_r
     page,api,errors=board_page
     card,state=await setup(page,api)
     if not with_records:state['snapshot']['events']=[]
-    await page.get_by_label('Text layout',exact=True).select_option('conversation')
+    await set_display(page, 'conversation')
     await expect(card.locator('.ds-event-panel')).to_have_attribute('data-has-content',str(with_records).lower())
     await card.get_by_role('button',name='Terminal tools for Claude').click()
     state['status']=503
@@ -143,8 +143,8 @@ async def test_narrow_outage_retry_focus_and_terminal_geometry(board_page,with_r
     await expect(retry).to_be_visible()
     # Ask the server for the minimum supported narrow/short card geometry.
     api.state['nodes'][0]['layout'].update(width=340,height=300)
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(page.get_by_role('button',name='Refresh workspace')).to_be_enabled()
+    await sync_workspace(page)
+    await expect(page.get_by_role('button',name='Sync workspace',include_hidden=True)).to_be_enabled()
     await retry.focus()
     before=len(state['requests'])
     await page.wait_for_function('()=>document.activeElement?.classList.contains("ds-event-retry")')
@@ -167,14 +167,13 @@ async def test_three_layout_rendering_and_geometry(board_page,width):
     card,state=await setup(page,api)
     await card.get_by_role('button',name='Maximize Claude').click()
     for mode in ['terminal','conversation','activity']:
-        await page.get_by_label('Text layout',exact=True).select_option(mode)
-        if mode=='terminal':
-            await card.get_by_role('button',name='Terminal tools for Claude').click()
-            await card.get_by_role('button',name='Recorded activity for Claude').click()
-            await card.get_by_role('button',name='Terminal tools for Claude').click()
-        await expect(card.locator('.ds-event')).to_have_count(6)
-        if not await card.locator('.ds-event').nth(2).evaluate('(e)=>e.open'):
-            await card.locator('.ds-event').nth(2).locator('summary').click()
+        await set_display(page, mode)
+        if mode=='terminal':                                             # the terminal alone; the other two add the record
+            await expect(card.locator('.ds-event-panel')).to_be_hidden()
+        else:
+            await expect(card.locator('.ds-event')).to_have_count(6)
+            if not await card.locator('.ds-event').nth(2).evaluate('(e)=>e.open'):
+                await card.locator('.ds-event').nth(2).locator('summary').click()
         await page.screenshot(path=f'/tmp/dream272-{mode}-{width}.png')
         bounds=await card.evaluate('''e=>{const c=e.getBoundingClientRect(), t=e.querySelector('.ds-terminal').getBoundingClientRect(),f=e.querySelector('.ds-footer-tools').getBoundingClientRect(); return {overflow:e.scrollWidth>e.clientWidth,terminal:t.height,fit:t.bottom<=f.top+1,width:c.width};}''')
         assert not bounds['overflow'] and bounds['terminal']>=70 and bounds['fit'],bounds
@@ -192,23 +191,21 @@ async def test_layout_preference_reload_and_xterm_scrollback(board_page):
     await page.wait_for_timeout(100)
     anchor=await page.evaluate('fixtureTerminals[0].buffer.active.viewportY')
     for mode in ['conversation','activity','terminal']:
-        await page.get_by_label('Text layout',exact=True).select_option(mode)
+        await set_display(page, mode)
         await page.wait_for_timeout(60)
         assert await page.evaluate('fixtureTerminals[0].buffer.active.viewportY')==anchor,mode
-    await page.get_by_label('Text layout',exact=True).select_option('activity')
-    await page.locator('#ds-character-toggle').click()
+    await set_display(page, 'activity')
     await page.reload()
     terminal_js,fit_js,terminal_css=xterm_assets()
     for path in [terminal_css,STATIC/'deepsleep.css',STATIC/'deepsleep-drawer.css']:
         await page.add_style_tag(path=str(path))
-    for path in [terminal_js,fit_js,STATIC/'deepsleep-drawer.js',STATIC/'deepsleep-activity.js',STATIC/'deepsleep.js']:
+    for path in [terminal_js,fit_js,STATIC/'deepsleep-drawer.js',STATIC/'deepsleep-activity.js',CATALOG_JS, STATIC / 'deepsleep.js']:
         await page.add_script_tag(path=str(path))
-    await expect(page.get_by_label('Text layout',exact=True)).to_have_value('activity')
-    await expect(page.locator('#ds-character-toggle')).to_have_attribute('aria-pressed','true')
+    await expect(display(page)).to_have_value('activity')                # each terminal's own choice is kept
     await expect(page.locator('.ds-event')).to_have_count(6)
-    api.state['workspace']='/different-workspace'
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(page.get_by_label('Text layout',exact=True)).to_have_value('terminal')
+    # The choice belongs to the terminal (it is stored under its workspace and its own id), so there is no page-wide
+    # value for another workspace to reset; that workspace's terminals have their own.
+    assert await page.evaluate("Object.keys(localStorage).filter(k=>k.startsWith('dream.deepsleep.text-layout:')).every(k=>k.includes('node-1'))")
     assert not errors
 
 
@@ -218,10 +215,11 @@ async def test_native_unavailable_keeps_existing_terminal_and_shows_reason(nativ
         'available':False,'events':[],'trimmed':False,'generation':'',
         'reason':'Native CLI does not expose Dream recorded activity. Use its terminal.'}))
     await create(page,expand=False)
-    await page.get_by_label('Text layout',exact=True).select_option('activity')
     card=page.locator('.ds-node')
-    await expect(card.locator('.ds-event-status')).to_have_text('Native activity is available in the terminal.')
-    await expect(card.locator('.ds-event-status')).to_have_attribute('title','Native CLI does not expose Dream recorded activity. Use its terminal.')
+    # A provider's own terminal program records nothing Dream can show, so it has no Display choice at all (it had
+    # the page-wide one, and said why the record was empty): it is the terminal, with no record panel over it.
+    await expect(card.locator('.ds-terminal-display')).to_have_count(0)
+    await expect(card).to_have_attribute('data-text-layout','terminal')
     await expect(card.locator('.ds-event')).to_have_count(0)
     await expect(card.locator('.xterm')).to_be_visible()
     toggle=card.get_by_role('button',name='Toggle terminal input and approvals',include_hidden=True)
@@ -255,17 +253,15 @@ async def test_complete_shell_three_text_layout_previews(frontiers):
     await expect(card.locator('.xterm')).to_be_visible()
     await card.get_by_role('button',name='Maximize Claude').click()
     api.sockets['node-1'].send(json.dumps({'type':'output','data':'\x1b[2J\x1b[HReviewing the recorded activity.\r\n\r\nAllow read_file? [y/n]\r\nyou> '}))
-    await card.get_by_role('button',name='Terminal tools for Claude').click()
-    await card.get_by_role('button',name='Recorded activity for Claude').click()
-    await card.get_by_role('button',name='Terminal tools for Claude').click()
     for width in [1680,390]:
         await page.set_viewport_size({'width':width,'height':1180 if width==1680 else 1040})
         for mode in ['terminal','conversation','activity']:
-            await page.get_by_label('Text layout',exact=True).select_option(mode)
-            await expect(card.locator('.ds-event')).to_have_count(6)
-            tool=card.locator('.ds-event').nth(2)
-            if not await tool.evaluate('(e)=>e.open'):
-                await tool.locator('summary').click()
+            await set_display(page, mode)
+            if mode!='terminal':                                         # the terminal alone; the other two add the record
+                await expect(card.locator('.ds-event')).to_have_count(6)
+                tool=card.locator('.ds-event').nth(2)
+                if not await tool.evaluate('(e)=>e.open'):
+                    await tool.locator('summary').click()
             await expect(card.locator('.xterm')).to_be_visible()
             await page.screenshot(path=f'/tmp/dream272-complete-{mode}-{width}.png')
             assert await page.evaluate('document.documentElement.scrollWidth<=innerWidth')
@@ -276,7 +272,7 @@ async def test_complete_shell_three_text_layout_previews(frontiers):
 async def test_later_approval_output_reopens_hidden_terminal(board_page):
     page,api,errors=board_page
     card,state=await setup(page,api)
-    await page.get_by_label('Text layout',exact=True).select_option('conversation')
+    await set_display(page, 'conversation')
     await expect(card.locator('.ds-event')).to_have_count(6)
     await card.get_by_role('button',name='Toggle terminal input and approvals').click()
     await expect(card.locator('.xterm')).to_be_hidden()
@@ -295,7 +291,7 @@ async def test_unavailable_snapshot_retains_stale_rows_and_scroll_until_generati
     current={'available':True,'generation':'session-1','trimmed':False,'events':[
         {'id':str(i),'kind':'tool_use','data':{'name':f'tool_{i}','input':{'path':f'file-{i}'}}} for i in range(60)]}
     state['snapshot']=current
-    await page.get_by_label('Text layout',exact=True).select_option('activity')
+    await set_display(page, 'activity')
     await expect(card.locator('.ds-event')).to_have_count(60)
     entry=card.locator('.ds-event').nth(12)
     await entry.locator('summary').click()
@@ -323,7 +319,7 @@ async def test_outage_manual_scroll_replaces_pre_outage_anchor_on_recovery(board
     current={'available':True,'generation':'session-1','trimmed':False,'events':[
         {'id':str(i),'kind':'tool_use','data':{'name':f'tool_{i}','input':{'path':f'file-{i}'}}} for i in range(60)]}
     state['snapshot']=current
-    await page.get_by_label('Text layout',exact=True).select_option('activity')
+    await set_display(page, 'activity')
     await expect(card.locator('.ds-event')).to_have_count(60)
     listing=card.locator('.ds-event-list')
     await listing.evaluate('(e)=>e.scrollTop=300')
@@ -352,20 +348,19 @@ async def test_workspace_display_name_updates_existing_and_future_labels_only(bo
     api.state['workspace']='/workspace/alpha'
     card,state=await setup(page,api)
     await add(page,'codex')
-    await page.get_by_label('Text layout',exact=True).select_option('conversation')
+    await set_display(page, 'conversation')
     labels=page.locator('.ds-event[data-kind=user] .ds-event-label')
     await expect(labels).to_have_text(['You','You'])
     await card.get_by_role('button',name='Terminal tools for Claude').click()
     await page.evaluate('window.originalTerminals=[...fixtureTerminals]')
     calls=deepcopy(api.calls)
     messages=deepcopy(api.socket_messages)
-    name=card.get_by_label('Your message label (all terminals)',exact=True)
+    name=await message_label(page)                                       # one field for the workspace, in Workspace settings
     await name.fill('  <b>River</b>  ')
     await name.press('Enter')
     await expect(name).to_have_value('<b>River</b>')
     await expect(labels).to_have_text(['<b>River</b>','<b>River</b>'])
     assert await labels.locator('b').count()==0
-    await expect(page.locator('.ds-node').nth(1).get_by_label('Your message label (all terminals)',exact=True)).to_have_value('<b>River</b>')
     state['snapshot']['events'].append({'id':'6','kind':'user','data':'Next recorded user message.'})
     await expect(labels).to_have_text(['<b>River</b>']*4)
     await expect(card.locator('.ds-event[data-kind=user] pre')).to_have_text(['Inspect the current implementation.','Next recorded user message.'])
@@ -389,9 +384,8 @@ async def test_display_name_persistence_workspace_isolation_and_blocked_storage(
     page,api,errors=board_page
     api.state['workspace']='/workspace/alpha'
     card,state=await setup(page,api)
-    await page.get_by_label('Text layout',exact=True).select_option('conversation')
-    await card.get_by_role('button',name='Terminal tools for Claude').click()
-    name=card.get_by_label('Your message label (all terminals)',exact=True)
+    await set_display(page, 'conversation')
+    name=await message_label(page)
     await name.fill('  River  ')
     await name.press('Tab')  # Blur saves through the ordinary change event.
     await expect(name).to_have_value('River')
@@ -399,20 +393,23 @@ async def test_display_name_persistence_workspace_isolation_and_blocked_storage(
     terminal_js,fit_js,terminal_css=xterm_assets()
     for path in [terminal_css,STATIC/'deepsleep.css',STATIC/'deepsleep-drawer.css']:
         await page.add_style_tag(path=str(path))
-    for path in [terminal_js,fit_js,STATIC/'deepsleep-drawer.js',STATIC/'deepsleep-activity.js',STATIC/'deepsleep.js']:
+    for path in [terminal_js,fit_js,STATIC/'deepsleep-drawer.js',STATIC/'deepsleep-activity.js',CATALOG_JS, STATIC / 'deepsleep.js']:
         await page.add_script_tag(path=str(path))
     card=page.locator('.ds-node')
     await expect(card.locator('.ds-event[data-kind=user] .ds-event-label')).to_have_text('River')
-    await card.get_by_role('button',name='Terminal tools for Claude').click()
-    name=card.get_by_label('Your message label (all terminals)',exact=True)
+    name=await message_label(page)
     await expect(name).to_have_value('River')
+    await close_message_label(page)
     api.state['workspace']='/workspace/beta'
-    await page.get_by_role('button',name='Refresh workspace').click()
+    await sync_workspace(page)
+    name=await message_label(page)
     await expect(name).to_have_value('You')
     await name.fill('Sky')
     await name.press('Enter')
+    await close_message_label(page)
     api.state['workspace']='/workspace/alpha'
-    await page.get_by_role('button',name='Refresh workspace').click()
+    await sync_workspace(page)
+    name=await message_label(page)
     await expect(name).to_have_value('River')
     await name.fill('')
     await name.press('Enter')
@@ -423,9 +420,10 @@ async def test_display_name_persistence_workspace_isolation_and_blocked_storage(
     await name.press('Enter')
     await expect(card.locator('.ds-event[data-kind=user] .ds-event-label')).to_have_text('Local label')
     await expect(page.locator('.ds-feedback')).to_contain_text('Browser storage is unavailable')
+    await close_message_label(page)
     api.state['workspace']='/workspace/gamma'
-    await page.get_by_role('button',name='Refresh workspace').click()
-    await expect(name).to_have_value('You')
+    await sync_workspace(page)
+    await expect(await message_label(page)).to_have_value('You')
     assert not errors
 
 
@@ -434,16 +432,13 @@ async def test_display_name_tools_field_is_readable_at_phone_width(board_page):
     card,state=await setup(page,api)
     await page.set_viewport_size({'width':390,'height':1040})
     await card.get_by_role('button',name='Maximize Claude').click()
-    await page.get_by_label('Text layout',exact=True).select_option('conversation')
-    await card.get_by_role('button',name='Terminal tools for Claude').click()
-    name=card.get_by_label('Your message label (all terminals)',exact=True)
+    await set_display(page, 'conversation')
+    name=await message_label(page)
     await name.fill('River')
     await name.press('Enter')
     await expect(card.locator('.ds-event[data-kind=user] .ds-event-label')).to_have_text('River')
-    await name.scroll_into_view_if_needed()
-    await card.locator('.ds-event-list').evaluate('(e)=>e.scrollTop=0')
     await page.screenshot(path='/tmp/dream274-display-name-390.png')
-    assert await name.evaluate('(e)=>e.getBoundingClientRect().right<=e.closest(".ds-node").getBoundingClientRect().right && parseFloat(getComputedStyle(e).fontSize)>=13')
+    assert await name.evaluate('(e)=>{const r=e.getBoundingClientRect(),d=e.closest("dialog").getBoundingClientRect();return r.left>=d.left&&r.right<=d.right&&d.right<=innerWidth+1&&parseFloat(getComputedStyle(e).fontSize)>=13;}')
     assert not errors
 
 
@@ -455,7 +450,7 @@ async def test_empty_lifecycle_records_are_compact_but_real_details_remain(board
         {'id':'2','kind':'turn_end','data':{}},
         {'id':'3','kind':'turn_start','data':None},
     ]
-    await page.get_by_label('Text layout',exact=True).select_option('activity')
+    await set_display(page, 'activity')
     panel=card.locator('.ds-event-panel')
     await expect(panel).to_have_attribute('data-has-content','false')
     await expect(panel).to_have_attribute('data-busy','true')

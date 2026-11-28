@@ -39,20 +39,20 @@ html[data-nd-pane=map] #dream-nested-page :is(#nd-maxw,#nd-lanes,.nd-top .nd-grp
 /* Preview: the page's preview panel over the workers' area, under their bar. Elsewhere in this view it is not shown
    (it lay, unseen but reachable by Tab, under the page). */
 html.companion[data-dream-view=nested] #artpanel{display:none}
-html.companion[data-dream-view=nested][data-nd-pane=preview] body.has-artifact #artpanel{display:flex;position:absolute;z-index:6;top:var(--nd-pane-top,56px);left:var(--nd-pane-left,46%);width:var(--nd-pane-width,54%);bottom:0;min-width:0;margin:0;border:0;border-radius:0;background:var(--nd-bg,#0b0a0e)}
-html.companion[data-dream-view=nested] #artpanel :is(.artbar,.artnote){background:var(--nd-bg,#0b0a0e)}
-html.companion[data-dream-view=nested] #artpanel .artbar{border-bottom:1px solid var(--nd-line,#26232c)}
-html.companion[data-dream-view=nested] #artpanel .seg{border-radius:6px;background:var(--nd-raised,#1c1a21)}
-html.companion[data-dream-view=nested] #artpanel .seg button.on{background:var(--nd-select,#2a1f33);color:var(--nd-fg1,#fafafa)}
-html.companion[data-dream-view=nested] #artpanel .artbar :is(.artmode,.artfollow){border-color:var(--nd-line,#26232c);border-radius:6px;background-color:transparent;color:var(--nd-fg2,#b3aeba)}
-html.companion[data-dream-view=nested] #artpanel #artbody{border-color:var(--nd-line,#26232c);border-radius:10px}
+html.companion[data-dream-view=nested][data-nd-pane=preview] body.has-artifact #artpanel{display:flex;position:absolute;z-index:6;top:var(--nd-pane-top,56px);left:var(--nd-pane-left,46%);width:var(--nd-pane-width,54%);bottom:0;min-width:0;margin:0;border:0;border-radius:0;background:var(--nd-bg,#000000)}
+html.companion[data-dream-view=nested] #artpanel :is(.artbar,.artnote){background:var(--nd-bg,#000000)}
+html.companion[data-dream-view=nested] #artpanel .artbar{border-bottom:1px solid var(--nd-line,#303030)}
+html.companion[data-dream-view=nested] #artpanel .seg{border-radius:6px;background:var(--nd-raised,#050505)}
+html.companion[data-dream-view=nested] #artpanel .seg button.on{background:var(--nd-select,#131313);color:var(--nd-fg1,#f2f2f2)}
+html.companion[data-dream-view=nested] #artpanel .artbar :is(.artmode,.artfollow){border-color:var(--nd-line,#303030);border-radius:6px;background-color:transparent;color:var(--nd-fg2,#b8b8b8)}
+html.companion[data-dream-view=nested] #artpanel #artbody{border-color:var(--nd-line,#303030);border-radius:10px}
 
 /* Map: the Understand dock over the same area. In this view it never flows beside the page (three squeezed columns,
    the owner's screenshot of 2026-10-04): the page keeps its place and the dock is the right-hand pane. */
 html[data-dream-view=nested].understand-open #dream-nested-page{position:absolute;inset:0;flex:none}
 html[data-dream-view=nested].understand-open #dream-understand{position:absolute;z-index:6;top:var(--nd-pane-top,56px);left:var(--nd-pane-left,46%);width:var(--nd-pane-width,54%);bottom:0;min-width:0;flex:none;border-left:0}
-html[data-dream-view=nested].understand-open #dream-understand{--ua-panel:var(--nd-bg,#0b0a0e)}
-html[data-dream-view=nested].understand-open #dream-understand .ua-bar{background:var(--nd-bg,#0b0a0e);border-bottom-color:var(--nd-line,#26232c)}
+html[data-dream-view=nested].understand-open #dream-understand{--ua-panel:var(--nd-bg,#070707)}
+html[data-dream-view=nested].understand-open #dream-understand .ua-bar{background:var(--nd-bg,#000000);border-bottom-color:var(--nd-line,#303030)}
 /* A narrow view is one column: either pane is a sheet over it, closed by its own close button. */
 @media (max-width:900px){
   html.companion[data-dream-view=nested][data-nd-pane=preview] body.has-artifact #artpanel,

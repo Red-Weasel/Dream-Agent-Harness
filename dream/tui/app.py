@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..core.profiles import is_local
+
 import asyncio
 import contextlib
 import copy
@@ -9,6 +11,7 @@ import html as _html
 import json
 import os
 import select
+import secrets
 import shutil
 import signal
 import sys
@@ -23,7 +26,6 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.filters import Always, Condition, has_focus
 from prompt_toolkit.enums import DEFAULT_BUFFER
-from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
@@ -37,9 +39,13 @@ import re
 
 from .. import config
 from ..core import effort as effort_mod
+from ..core.shared_completion import selected as shared_account_selected
 from ..core import checkpoints, instructions, policy
 from ..core.engine import Engine
-from ..core.linked_sessions import LinkedMessages, LinkedPrompt, TurnCapture, activate as _activate_link, deactivate as _deactivate_link
+from ..core.linked_sessions import (
+    LinkedMessages, LinkedPrompt, ReceiptCapacityError, TurnCapture,
+    activate as _activate_link, deactivate as _deactivate_link,
+)
 from ..core.invocations import InvokedPrompt
 from ..core.backends.base import Event
 from ..tools.widgets import CARD_TOOL_NAMES, end_requested, reset_end
@@ -52,6 +58,7 @@ from .status import minimal_status
 from .mindmap import MindMap
 from .plan import PlanTracker
 from .council import CouncilControls, CouncilRequest
+from .session_automation import AutomationControls, AutomationReady
 from .terminal_commands import TerminalCompleter, model_options
 from .turn_input import TurnInput
 from .render import (
@@ -141,14 +148,13 @@ def _session_workspace(sess: dict[str, Any], current: Path) -> Path | None:
 def _plan_excerpt(path: Path) -> list[str]:
     """PLAN.md's status line and phase headings as update_plan writes them (`Status: ...`, `## ● 1. Name`), clipped;
     a plan in another shape gives its first lines. [] when there is no readable PLAN.md."""
+    from ..tools.project import LESSONS_HEADING, _lessons_from_text, read_plan
     try:
-        with path.open(encoding="utf-8", errors="replace") as fh:
-            text = fh.read(_PLAN_READ_CHARS)
+        text = read_plan(path)
     except OSError:
         return []
-    from ..tools.project import LESSONS_HEADING, plan_lessons
-
-    lessons = plan_lessons(path)
+    lessons = _lessons_from_text(text)
+    text = text[:_PLAN_READ_CHARS]
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if lessons:                                  # the section is shown once, below; not as a plan's first lines too
         inside, rest = False, []
@@ -196,7 +202,10 @@ Commands:
   /extensions [verb]    list · enable <kind:name> · disable <kind:name>
   /learn [verb]         record/import a demonstration, analyze and draft a skill
   /red-team <dir> [min] scoped local exercise; /red-team off restores the workspace
-  /loop <goal>          work autonomously toward a goal until done / needs you
+  /loop [interval] [prompt] schedule a session-local repeating task
+  /loop list | delete ID | stop   list jobs, delete one, cancel pending dynamic loops
+  /goal [condition|clear] keep working until a separate evaluator confirms the condition
+  /work <goal>          durable autonomous worker with contract and recovery
   /runs                 list durable autonomous runs
   /loop-resume <id> [note] resume; use --reconcile ID="report" for uncertain actions
   /recall <query>       search long-term memory
@@ -206,6 +215,8 @@ Commands:
   /tasks [verb]         open work: list · done <id> · add <title> · all
   /agents               list available sub-agents
   /model [name]         choose or switch model (Escape cancels)
+  /reconnect [fresh]    repair the provider connection; fresh explicitly starts new provider context
+  /restart [fresh]      alias for /reconnect; keeps this Dream session and saved history
   /effort [level]       reasoning effort: med|high|xhigh|max|ultra
   /toolcalls [n|off]    tool-call budget per prompt (off = unlimited)
   /maxtokens [n]        output-token ceiling for the rest of this session (takes effect now; --save keeps it)
@@ -224,9 +235,10 @@ Commands:
   /mind                 print the memory map (kinds, links, what's lit)
   /monitor [on|off]     GPU + inference telemetry (Ctrl+T shows details; bare = toggle)
   /plan                 print the current task plan
-  /council <q>          ask this terminal's configured Council advisors
   /login [provider]     sign in to claude · codex · grok · agy (Gemini) in a separate window (bare = list)
   /critique [cli] [note] ask claude|codex|gemini|grok to critique the latest render vs its reference
+  /btw <question>       tool-free side question outside the conversation
+  /checkup              inspect prompt layers, skill use, hooks and duplicate guidance
   /rewind [id]          list file checkpoints · roll one back (asks first)
   /review [--staged]    code-review the diff (or /review <base ref>)
   /handoff              rewrite this conversation as one Handoff now (between turns)
@@ -255,7 +267,10 @@ def memory_label(text: str) -> str | None:
     label = " ".join("".join(ch if ch.isprintable() else " " for ch in (text or "")).split())[:120].strip()
     return label or None
 
-class App(CouncilControls):
+from .workflow_additions import WorkflowAdditions, ChatHistory, is_side_question
+
+
+class App(WorkflowAdditions, AutomationControls, CouncilControls):
     def __init__(
         self,
         *,
@@ -265,6 +280,8 @@ class App(CouncilControls):
         workspace: str | Path | None = None,
         moe: Any = None,
         gui: bool | None = None,
+        bot: str | Path | None = None,
+        shared_signin: bool = False,
     ):
         self.renderer = Renderer()
         self.renderer.workspace_getter = lambda: getattr(self, "workspace", None)  # a call shows its path inside the workspace
@@ -292,7 +309,10 @@ class App(CouncilControls):
         # short preview) so /errors can recall exactly what went wrong.
         self.session_errors: list[tuple[str, str]] = []
         self._verbose = False
-        self.moe = moe  # a core.moe.MoeConfig for a council session, else None
+        from dataclasses import replace
+        moe = replace(moe, advisors=[], advisor_models={}, advisor_efforts={}) if moe is not None else None
+        self.moe = moe
+        self.shared_signin = bool(shared_signin)
         if moe is not None:
             provider = moe.orchestrator  # the council runs on the orchestrator engine
         self.provider = provider
@@ -303,16 +323,27 @@ class App(CouncilControls):
         # "/quit save" / "/quit nosave" answer the save-to-memory question up front
         # (the desktop close dialog asks it); None = ask at shutdown.
         self._exit_consolidate: bool | None = None
-        self.workspace = Path(workspace).expanduser().resolve() if workspace else config.ROOT
-        # DREAM-259: opening a terminal workspace initializes canonical instructions,
-        # even before the first model connection. Keep warnings for terminal and Studio.
-        from ..core.project_bootstrap import initialize
-        self.project_instruction_warnings = initialize(self.workspace)
+        # DREAM-300: a Bots session (`--bot <home>`): the bot's folder, name and switches; None for every other session.
+        if bot:
+            from ..bots.mode import BotMode
+            self.bot = BotMode.from_home(Path(bot).expanduser())
+        else:
+            self.bot = None
+        self.workspace = (Path(workspace).expanduser().resolve() if workspace
+                          else self.bot.work().resolve() if self.bot is not None else config.ROOT)
+        if self.bot is None:
+            # DREAM-259: opening a terminal workspace initializes canonical instructions,
+            # even before the first model connection. Keep warnings for terminal and Studio.
+            from ..core.project_bootstrap import initialize
+            self.project_instruction_warnings = initialize(self.workspace)
+        else:
+            self.project_instruction_warnings = []   # a bot reads BOT.md, never project files; none are created in work/
         # This workspace's .dream/settings.json is the session's project settings file (DREAM-146).
         from ..core import settings as runtime_settings
         runtime_settings.set_workspace(self.workspace)
         self.mode = "accept-edits"  # the public default: a shell command asks first; shift+tab cycles ask → accept-edits → auto → plan
         self.engine: Engine | None = None
+        self._settings_startup_id = "startup:" + secrets.token_hex(16)
         self._perm_lock = asyncio.Lock()  # one permission prompt at a time
         self._always_allow: set[str] = set()  # tools approved for the session
         # Ctrl-C bookkeeping: the innermost task an interrupt may cancel, and
@@ -336,8 +367,9 @@ class App(CouncilControls):
         # Dream's own undo. A turn's writes fold into ONE checkpoint — opened at the
         # first write (a turn that changes nothing needs no undo point), sealed when
         # the turn ends so a restore can tell Dream's edit from a later one of the user's.
-        self.checkpoints = checkpoints.default_store()
+        self.checkpoints = checkpoints.default_store(workspace=self.workspace)
         self._turn_checkpoint: str | None = None
+        self._session_automation = None
         self._active_loop = None  # set while an autonomous loop runs
         self._turn_label = ""  # the prompt line this turn's checkpoint is listed under
         # The cockpit: the visible memory map, the tasks panel, and the uncertainty
@@ -392,6 +424,14 @@ class App(CouncilControls):
             self._toggle_skip_once()
             event.app.invalidate()
 
+        @kb.add("escape", eager=False, filter=has_focus(DEFAULT_BUFFER))
+        def _cancel_wakeup(event) -> None:
+            automation=self._automation(False)
+            if automation is not None:
+                count=automation.scheduler.cancel_pending_dynamic()
+                if count:
+                    automation.changed();self.renderer.system(f'Cancelled {count} pending self-paced loop(s).')
+
         @kb.add("enter", filter=has_focus(DEFAULT_BUFFER))
         def _submit_input(event) -> None:
             event.current_buffer.validate_and_handle()
@@ -408,7 +448,7 @@ class App(CouncilControls):
 
         self.session = PromptSession(
             multiline=True,
-            history=FileHistory(str(config.VAR_DIR / "history")),
+            history=ChatHistory(str(config.VAR_DIR / "history")),
             completer=TerminalCompleter(lambda: self.provider, lambda: self.engine.model),
             complete_while_typing=Condition(lambda: bool(getattr(self, "session", None))
                                           and self.session.default_buffer.text.startswith("/")),
@@ -470,6 +510,11 @@ class App(CouncilControls):
             if win:
                 ctx_part += f"/{win / 1000:.0f}k ({eng.last_context_tokens / win:.0%})"
         tokens = f"tokens Σ {eng.session_tokens / 1000:.1f}k{ctx_part}"
+        automation=self._automation(False)
+        if automation is not None:
+            goal=automation.goal.status()
+            if goal['condition'] and goal['state'] not in {'cleared','achieved','failed'}:
+                tokens+=f" · goal {goal['state']} {int(goal['elapsed_s'])}s"
         if eng.total_cost_usd:
             tokens += f" · ${eng.total_cost_usd:.2f}"
 
@@ -753,6 +798,9 @@ class App(CouncilControls):
         previous_turn = getattr(self, "_turn_interrupt_target", None)
         if previous_turn is None or previous_turn.done():
             self._turn_interrupt_target = task
+        if getattr(self, "_stop_requested", False):
+            self._stop_requested = False      # DREAM-436: Stop pressed while this turn was preparing
+            task.cancel()
         try:
             with self._sigint_cancels(task):
                 return await task
@@ -789,8 +837,14 @@ class App(CouncilControls):
         """Ask a question at the terminal. Ctrl-C answers it (None) rather than
         unwinding the session, and stdin is released on every exit path."""
         studio = getattr(self, "studio", None)
-        if studio is not None and studio.client_count:
-            return await studio.request_permission("Confirm action", {}, prompt.strip(), {"y": "Yes", "n": "No"})
+        # A bot's question goes to Studio with or without a client (DREAM-300, C1): the request waits in Studio's
+        # pending list and is replayed to the runner when it subscribes; a bot's terminal is a pty nobody reads.
+        if studio is not None and (studio.client_count or getattr(self, "bot", None) is not None):
+            question = studio.request_permission("Confirm action", {}, prompt.strip(), {"y": "Yes", "n": "No"})
+            if getattr(self, "bot", None) is None:
+                return await question
+            from ..bots import policy as bot_policy     # the backstop of plan D8 (A3): no answer in 30 minutes is a Deny
+            return await bot_policy.bounded(question, expired=lambda: self.renderer.system("No answer in 30 minutes; treated as Deny."))
         self.renderer.force_echo_on()  # the Live footer leaves echo suppressed
         stop = threading.Event()
         task = asyncio.ensure_future(asyncio.to_thread(self._read_line, prompt, stop))
@@ -863,15 +917,21 @@ class App(CouncilControls):
         paths = policy._paths(tool_input, self.workspace)
         if not paths:
             return
-        try:
-            self._turn_checkpoint = await asyncio.to_thread(
-                self.checkpoints.take,
-                self._turn_label or "turn",
-                paths,
-                self._turn_checkpoint,
-            )
-        except OSError as e:
-            self._record_error("(checkpoint)", f"snapshot failed — {type(e).__name__}: {e}")
+        # DREAM-553: one snapshot at a time. Two helpers approved at the same moment both read "no checkpoint yet"
+        # while the first was still being taken, each started one, and the turn kept only the last.
+        lock = getattr(self, "_checkpoint_lock", None)
+        if lock is None:
+            lock = self._checkpoint_lock = asyncio.Lock()
+        async with lock:
+            try:
+                self._turn_checkpoint = await asyncio.to_thread(
+                    self.checkpoints.take,
+                    self._turn_label or "turn",
+                    paths,
+                    self._turn_checkpoint,
+                )
+            except OSError as e:
+                self._record_error("(checkpoint)", f"snapshot failed — {type(e).__name__}: {e}")
 
     async def _seal_checkpoint(self) -> None:
         """Record what Dream LEFT, at the end of the turn. Without it a restore
@@ -905,6 +965,16 @@ class App(CouncilControls):
             if any(path.is_relative_to(loop_dir) and path != loop_dir / "progress.md" for path in targets):
                 self.renderer.system("Run records and acceptance criteria are managed by Dream; write progress.md instead.")
                 return refuse("Dream manages this run's records and acceptance criteria; write progress.md instead")
+        bot = getattr(self, "bot", None)
+        bot_ask = None
+        if bot is not None:
+            # DREAM-300: the bot-mode rules (dream/bots/policy.py) come first. A deny is refused here, before Dream's
+            # policy; an ask turns an allow below into a question.
+            verdict = bot.refuse(tool_name, tool_input, self.workspace)
+            if verdict is not None and verdict[0] == "deny":
+                self.renderer.system(f"✗ {tool_name.split('__')[-1]} blocked — {verdict[1]}")
+                return refuse(verdict[1])
+            bot_ask = verdict[1] if verdict is not None else None
         native_shell = tool_name in {"run_bash", f"mcp__{config.MCP_SERVER_NAME}__run_bash"}
         scope = getattr(engine, "execution_scope", None)
         capability = getattr(engine, "execution_capability", None)
@@ -928,6 +998,8 @@ class App(CouncilControls):
         # Ask and Accept edits ran read-only commands unasked (`cat ~/.ssh/...` included) on the host.
         decision, reason = policy.decide(tool_name, tool_input, self.mode, self.workspace,
                                        execution_scope=getattr(engine, "execution_scope", None))
+        if bot_ask and decision == "allow":
+            decision, reason = "ask", bot_ask
         capability = getattr(engine, "execution_capability", None)
         # Dream has no shell sandbox (the owner, 2026-10-11): a native shell command always runs on the host.
         uncontained = native_shell
@@ -939,6 +1011,8 @@ class App(CouncilControls):
         # Boundary writes retain their own prompts. Explicit native Bash grants
         # below are exact-command/session scoped and distinguish host access.
         boundary = reason.startswith("outside workspace")
+        if bot_ask:
+            boundary = True   # M4: a bot's ask never offers "Allow this session"; the grant is keyed by tool name
         host_option = native_shell and not getattr(getattr(engine, "execution_scope", None), "red_team", False)
         # ...except the loop's own scratch directory. `var/loops/<run>/` is created
         # BY Dream for this run and holds progress.md, which the loop instructs the
@@ -947,7 +1021,9 @@ class App(CouncilControls):
         # asked — and in headless `--loop` there is nobody to ask, so it was denied.
         # The loop then ran with its own deliverable file unwritable. Dream's own
         # run directory is not user data; writing there is not a boundary crossing.
-        if boundary and self._loop_workspace is not None and not native_shell:
+        # A bot's ask (DREAM-300) is not that case: re-deciding it against the loop's
+        # folder would allow every read, so it goes on to the question.
+        if boundary and not bot_ask and self._loop_workspace is not None and not native_shell:
             inner, _ = policy.decide(tool_name, tool_input, self.mode, self._loop_workspace)
             if inner == "allow":
                 return True
@@ -1006,13 +1082,17 @@ class App(CouncilControls):
                 from contextlib import nullcontext
                 timing = getattr(engine, "turn_timing", None)
                 with timing.phase("approval_wait") if timing else nullcontext():
-                    if studio is not None and studio.client_count:
+                    if studio is not None and (studio.client_count or bot is not None):   # a bot always asks Studio (C1)
                         buttons = {"y": "Run once" if native_shell else "Allow once", "n": "Deny"}
                         if remember_host:
                             buttons['a'] = 'Always allow this command (session)'
                         if not native_shell and not boundary:
                             buttons["a"] = "Allow this session"
-                        ans = await studio.request_permission(tool_name, tool_input, desc, buttons)
+                        request = studio.request_permission(tool_name, tool_input, desc, buttons)
+                        if bot is not None:     # the backstop of plan D8 (A3): no answer in 30 minutes is a Deny
+                            from ..bots import policy as bot_policy
+                            request = bot_policy.bounded(request, expired=lambda: self.renderer.system("No answer in 30 minutes; treated as Deny."))
+                        ans = await request
                     else:
                         ans = await self._read_answer(choices)
             finally:
@@ -1043,16 +1123,36 @@ class App(CouncilControls):
         """Build an Engine bound to THIS app's provider + workspace. The one place
         engines are constructed, so a fresh session (via /new) can never drift back
         to the default provider (Claude) or Dream's own repo."""
-        return Engine(
+        context_self_edit = getattr(self, 'initial_context_self_edit', None)
+        if context_self_edit is not None and type(context_self_edit) is not bool:
+            raise ValueError('CLM must be on or off for this conversation.')
+        context_management = getattr(self, 'initial_context_management', None)
+        if context_management is not None:
+            from ..core.context_maintenance import validate_config
+            validate_config(context_management)
+        engine = Engine(
             provider=self.provider, model=self.model,
             can_use_tool=self._permission, workspace=self.workspace,
             mode_getter=lambda: self.mode,  # lets a CLI backend track the sandbox to the mode
-            moe=self.moe,  # a council session runs on the orchestrator with consult/council
+            moe=self.moe,
+            shared_signin=getattr(self, "shared_signin", False),
             emit=self._render_event,  # Studio tools open artifacts in the user's panel this way
+            bot=getattr(self, "bot", None),  # DREAM-300: a bot session's own prompt tier and tool set
         )
+        engine.context_self_edit_override = context_self_edit
+        if context_management is not None:
+            engine.context_management_override = dict(context_management)
+        initial_effort = getattr(self, "initial_effort", None)
+        if initial_effort is not None:
+            from ..core.council_config import validate_effort
+            validate_effort(engine.provider.key, initial_effort, engine.model)
+            engine.effort = initial_effort
+        return engine
 
     def _reset_session_accounting(self) -> None:
         """A fresh session starts with an empty panel and no carried-over approvals."""
+        self._automation_reset()
+        self._reset_workflow_additions()
         self._project_restored_context = None
         self._active_project_id = None
         self._always_allow = set()
@@ -1078,6 +1178,9 @@ class App(CouncilControls):
         apply_saved_output()    # a saved output.max_tokens (/maxtokens --save), unless DREAM_MAX_TOKENS is set
         self.engine = self._boot_engine()
         await self.engine.start()
+        self._bind_workspace_state()
+        self._bind_automation()
+        self._bind_session_agents()
         await self._associate_project_on_start()
         self.provider_label = self.engine.provider_label
         self.provider_kind = self.engine.provider.key
@@ -1106,9 +1209,6 @@ class App(CouncilControls):
         notes = []
         if not isinstance(getattr(self.engine, "backend", None), OpenAICompatBackend):
             notes += runtime_settings.role_notes(self.engine.provider.key)
-        council = moe.config_note()
-        if council:
-            notes.append(f"Dream's own note: {council}.")
         for note in notes:
             note = printable(note)          # nothing from a settings file reaches the console or the pane raw
             self.renderer.system(note)
@@ -1146,6 +1246,13 @@ class App(CouncilControls):
             notes.append(f"last time · {last[:84] + '…' if len(last) > 84 else last}")
         if eng.tool_warnings:
             notes.append(f"⚠ {len(eng.tool_warnings)} custom tool(s) failed to load (see logs)")
+        warning = getattr(eng, "memory_unavailable", "")
+        if warning:
+            rows = [row for row in rows if row[0] not in ("memory", "recall")]
+            if getattr(self, "_memory_notice_session", None) != eng.session_id:
+                notes.append(warning)
+                self.bus.publish(Event("system", warning))
+                self._memory_notice_session = eng.session_id
         self.renderer.welcome(rows, notes)
 
     async def run_autonomous(self, goal: str, max_iterations: int | None = None, *,
@@ -1205,7 +1312,10 @@ class App(CouncilControls):
 
     async def run(self) -> None:
         await self.start()
+        from ..desktop import close_intent
         try:
+            # DREAM-687: the desktop window's close reaches this session without Studio, with the owner's answer.
+            close_intent.arm(self, memory_label)
             # Hold SIGINT for the whole session, disarmed between turns. Each
             # turn aims it at its own task; a Ctrl-C with nothing in flight does
             # nothing (prompt_toolkit owns Ctrl-C at the prompt and raises
@@ -1213,13 +1323,33 @@ class App(CouncilControls):
             with self._sigint_cancels(None):
                 while True:
                     try:
+                        if getattr(self, "_window_close", False):
+                            break            # DREAM-687: the window closed; the turn that was running is done
                         self.renderer.sep()  # divider above the prompt
                         self._accepting_input = True
                         try:
+                            pending_lead = getattr(self, '_pending_lead_completed', None)
+                            if pending_lead is not None:
+                                self._pending_lead_completed = None
+                                self._lead_completed_generation = pending_lead['generation']
+                                self.bus.publish(Event('dream_lead_completed', pending_lead))
                             incoming = await self._next_input()
                         finally:
                             self._accepting_input = False
+                        if getattr(self, "_window_close", False):
+                            # DREAM-693: the window closed as this input arrived. Closing wins, and it is said.
+                            if incoming and not (isinstance(incoming, str) and not incoming.strip()):
+                                self.renderer.system("closing: what was just entered was not sent")
+                            break
+                        if isinstance(incoming, AutomationReady):
+                            automation=self._automation(False)
+                            if automation is not None and incoming.session_id==self.engine.session_id:
+                                await automation.run_ready()
+                            if end_requested():break
+                            continue
                         if isinstance(incoming, CouncilRequest):
+                            if incoming.future.done():
+                                continue
                             await self._execute_council_control(incoming)
                             continue
                         if isinstance(incoming, LinkedPrompt):
@@ -1233,6 +1363,8 @@ class App(CouncilControls):
                         line = (incoming.text if workflow else incoming).strip()
                         if not line:
                             continue
+                        if workflow is None and not isinstance(incoming, InvokedPrompt):
+                            line = self._terminal_recovery_command(line)
                         if workflow is None and line.startswith("/"):
                             self.bus.publish(Event("turn_start", {}))
                             try:
@@ -1246,35 +1378,37 @@ class App(CouncilControls):
                         if isinstance(incoming, InvokedPrompt):
                             from ..core import turn_origin
 
-                            with turn_origin.generated(incoming.origin):
-                                await self._ask(line)
+                            await self._ask_owner(line,origin=incoming.origin)
                         elif workflow is None:
-                            await self._ask(line)
+                            await self._ask_owner(line)
                         else:
                             from ..core import turn_origin
 
                             # A guided task's prompt is Dream's text around the owner's goal (workflows/service.py):
                             # marked, and the Fresh start handoff lists the goal (turn_origin.owner_words).
-                            with turn_origin.generated(turn_origin.GUIDED):
-                                await self._ask(line, workflow=workflow)
+                            await self._ask_owner(line,origin=turn_origin.GUIDED,workflow=workflow)
                         if end_requested():
                             # end_conversation, confirmed by its second call: the
                             # turn finished; the session ends the way /quit does.
                             self.renderer.system("end_conversation confirmed — the session ends here")
                             break
                     except KeyboardInterrupt:
+                        if close_intent.adopt(self):
+                            break            # DREAM-687: the window's close reached this prompt as Ctrl-C
                         try:
                             await self.engine.interrupt()  # stop the in-flight generation
                         except Exception:
                             pass
                         self.renderer.system("interrupted — Ctrl-D or /quit to exit")
                     except EOFError:  # Ctrl-D — the real exit
+                        close_intent.adopt(self)             # DREAM-687: with the window's answer, if it gave one
                         break
                     except Exception as e:
                         self.renderer.error(f"{type(e).__name__}: {e}")
                         self.bus.publish(Event("error", f"{type(e).__name__}: {e}"))
                         self.bus.publish(Event("turn_end", {}))
         finally:
+            close_intent.disarm(self)
             await self._shutdown()
 
     # --- the ask loop --------------------------------------------------------
@@ -1310,6 +1444,8 @@ class App(CouncilControls):
         if self.studio is not None:
             self.studio.retain_show(ev)
         self.bus.publish(ev)
+        automation=getattr(self,'_session_automation',None)
+        if automation is not None:automation.observe(ev)
         self.artifacts.observe(ev)   # a page the turn wrote becomes an artifact; the panel's events follow (DREAM-233)
         self._feed_cockpit(ev)
         if ev.kind == "text_delta":
@@ -1351,10 +1487,14 @@ class App(CouncilControls):
                 marker = {"created": "+", "edited": "~", "deleted": "−"}[kind_]
                 self._recent_files.append((marker, name_))
                 del self._recent_files[:-50]  # bound: only the last 4 are shown
+            self.bus.publish(Event('activity_counts', {
+                **self.activity_counts, 'tools': self.tool_count,
+                'last_tool': str(data.get('name') or '')[:120]}))
             if is_error:
                 self._record_error(
                     str(data.get("name") or "tool").split("__")[-1], data.get("content"))
         elif ev.kind == "result":
+            self._publish_model_identity()      # DREAM-640: the provider has now said which model answered
             self.renderer.result(ev.data)
             fallback = config.CONTEXT_WINDOW if self.provider_kind == "anthropic" else None
             self.renderer.turn_stats(ev.data, fallback_window=fallback)
@@ -1458,69 +1598,9 @@ class App(CouncilControls):
         instructions.save(arg)
         c.print(f"[green]instructions saved[/green]  {applies}")
 
-    async def _resume(self, arg: str) -> None:
-        """Reload a past session's summary, its workspace's state and its LATEST turns as context, then continue
-        where you left off. `/resume` = most recent prior session; `/resume <id>` for a specific one."""
-        store = self.engine.store
-        c = self.renderer.console
-        if arg:
-            sess = store.get_session(arg)
-        else:
-            sess = store.previous_session(self.engine.session_id)
-        if not sess:
-            c.print("[dim]no prior session to resume[/dim]")
-            return
-        # DREAM-120 (#91): the session's LAST turns -- its first 14 rows told the model where a 123-row session had
-        # begun, and it began there again -- with the owner's last request when tool records fill those rows, and the
-        # workspace's real state: PLAN.md's status and phases, the newest files the session's file tools wrote (the
-        # checkpoints store records no session id, so from the transcript). A session of another project is read in
-        # the folder Dream recorded for it, named here because this session's tools resolve against THIS workspace.
-        from ..core import handoff, turn_origin
-
-        recent = store.session_turns(sess["id"], limit=RESUME_SCAN, latest=True)
-        turns = recent[-RESUME_TURNS:]
-        asked = next((t for t in reversed(recent) if t["role"] == "user"
-                      and not turn_origin.is_generated(t.get("tool_name"), t.get("content"))), None)
-        prepended = asked is not None and asked not in turns
-        if prepended:
-            turns.insert(0, asked)
-        workspace = _session_workspace(sess, self.engine.workspace)
-        elsewhere = workspace is not None and workspace.resolve() != Path(self.engine.workspace).resolve()
-        if workspace is None:
-            where = " in a workspace Dream has no folder recorded for (paths as the session logged them)"
-        else:
-            where = f" in {workspace}" if elsewhere else " in the workspace"
-        lines = [f"Resuming session {sess['id']} ({sess.get('turn_count', 0)} turns)."]
-        if sess.get("summary"):
-            lines.append(f"Summary: {sess['summary']}")
-        plan = _plan_excerpt(workspace / "PLAN.md") if workspace else []
-        if plan:
-            lines.append(f"PLAN.md{where} (its status line and phases; read it before the next step):")
-            lines += [f"  {line}" for line in plan]
-        written = handoff.ledger_from_transcript(store, sess["id"], workspace).lines(
-            RESUME_FILES, root=workspace if elsewhere else None)
-        if written:
-            lines.append(f"Files the session's file tools wrote or edited{where}, newest first (what happened to each, "
-                         "not what it holds now; read one before changing it):")
-            lines += written
-        if turns:
-            head = f"the session's last {len(turns) - prepended} turns, oldest first"
-            if prepended:
-                head = "the owner's last request, then " + head
-            lines.append(f"Latest exchange ({head}):")
-            for t in turns:
-                who = t["role"]
-                body = " ".join((t.get("content") or "").split())[:RESUME_TURN_CHARS]
-                if body:
-                    lines.append(f"- {who}: {body}")
-        context = "\n".join(lines)
-        c.print(f"[green]↺ resumed {sess['id']}[/green] [dim]({len(turns)} turns loaded)[/dim]")
-        # Fed to the model as context on the next turn — one coherent priming message.
-        with turn_origin.generated(turn_origin.RESUME):   # Dream's priming prompt, not the owner's words
-            await self._ask(
-                "[context restored from a previous session — continue from here, "
-                f"don't re-answer]\n{context}\n\nReady to continue."
-            )
+    async def _resume(self, arg: str) -> dict:
+        """List or explicitly restore saved context without a model request."""
+        return self._session_recovery('resume', arg, owner_command=True)
 
     async def _rewind(self, arg: str) -> None:
         """`/rewind` — the undo for Dream's own edits. Bare lists the checkpoints
@@ -1546,11 +1626,13 @@ class App(CouncilControls):
             c.print("[dim]/rewind <id> to roll those files back[/dim]")
             return
 
-        cid = f"{int(arg):04d}" if arg.isdigit() else arg  # '7' and '0007' are the same one
+        cid = f"{int(arg):04d}" if re.fullmatch(r"[0-9]{1,32}", arg) else arg
         rows = await asyncio.to_thread(self.checkpoints.list)
         row = next((r for r in rows if r["id"] == cid), None)
         if row is None:
-            c.print(f"[red]no checkpoint '{arg}'[/red] [dim](/rewind lists them)[/dim]")
+            line = Text(f"no checkpoint '{arg}'", style="red")
+            line.append(" (/rewind lists them)", style="dim")
+            c.print(line)
             return
         names = [p.rsplit("/", 1)[-1] for p in row["paths"]]
         shown = ", ".join(names[:6]) + (f" +{len(names) - 6} more" if len(names) > 6 else "")
@@ -1569,7 +1651,7 @@ class App(CouncilControls):
         try:
             rep = await asyncio.to_thread(self.checkpoints.restore, cid)
         except KeyError as e:
-            c.print(f"[red]{e}[/red]")
+            c.print(Text(str(e), style="red"))
             return
         c.print(Text(rep.summary()))
         if rep.skipped:
@@ -1606,8 +1688,10 @@ class App(CouncilControls):
         if reviewer:
             from dataclasses import replace
             from ..core import evaluator
-            review_settings = replace(evaluator.ReviewSettings.resolve(self.engine, timeout=_REVIEW_TIMEOUT_S,
+            review_settings = replace(evaluator.ReviewSettings.resolve(self.engine,
                                                                        role="reviewer"), mode=self.mode)
+            if is_local(review_settings.provider):
+                review_settings = replace(review_settings, timeout=_REVIEW_TIMEOUT_S)
             backend = evaluator.review_backend(review_settings, [], _REVIEWER_SYSTEM, self.workspace)
             who = f"{review_settings.provider.key} / {review_settings.model or 'provider default'}"
 
@@ -1676,18 +1760,57 @@ class App(CouncilControls):
             style = {"unavailable": "red", "unparseable": "yellow"}.get(res.status, "dim")
             c.print(Text(f"  {res.detail}", style=style))
 
+    def _hold_owner_queue(self) -> list:
+        """DREAM-436: Stop stops the chat, not only the running turn. Messages the owner sent while Dream was
+        working wait in the Studio queue, and each one used to start a new turn as soon as the previous was stopped
+        (the owner pressed Stop five times on 2026-11-14 00:34-00:35). Owner messages (plain text) are held until the
+        owner chooses Send them or Discard; workflow tasks, linked messages and agent requests stay queued."""
+        items = []
+        if isinstance(getattr(self, "_deferred_gui_prompt", None), str):
+            items.append(self._deferred_gui_prompt)
+            self._deferred_gui_prompt = None
+        queue = getattr(self, "_gui_prompts", None)   # absent until a Studio page is attached: nothing to hold
+        while queue is not None:
+            try:
+                items.append(queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        held = [item for item in items if isinstance(item, str)]
+        for item in items:
+            if not isinstance(item, str):
+                queue.put_nowait(item)
+        self._held_gui_prompts = (getattr(self, "_held_gui_prompts", None) or []) + held
+        return self._held_gui_prompts
+
+    @staticmethod
+    def _held_preview(text: str) -> str:
+        words = " ".join(str(text).split("\n\n[", 1)[0].split())   # the owner's words, without Dream's notes
+        return words if len(words) <= 60 else words[:59] + "…"
+
     def _queue_gui_prompt(self, prompt: str | QueuedPrompt | LinkedPrompt) -> None:
         if getattr(self, '_council_pending', None) is not None:
-            raise ValueError('Wait for the Council action to finish before sending a message.')
+            raise ValueError('Wait for the agent request to finish before sending a message.')
         if self._gui_prompts.qsize() + (self._deferred_gui_prompt is not None) + self._pending_steering_count() >= 32:
             raise ValueError("Studio input queue is full. Wait for queued work to finish.")
         self._gui_prompts.put_nowait(prompt)
 
     async def linked_accept(self, payload: dict) -> dict:
+        payload = self._factory_scoped_payload(payload)
         messages = getattr(self, '_linked_messages', None)
         if messages is None or self.engine is None:
             raise ValueError('This session does not accept linked messages.')
         return messages.accept(payload, self._queue_gui_prompt)
+
+    def _factory_scoped_payload(self, payload):
+        """Check again at synchronous admission, before touching a queue/control."""
+        if not isinstance(payload, dict) or '_factory_session' not in payload:
+            return payload
+        expected = payload['_factory_session']
+        current = {'workspace': str(self.workspace.resolve()),
+                   'session_id': getattr(self.engine, 'session_id', None)}
+        if expected != current:
+            raise ValueError('The child repository or session changed. No work was accepted.')
+        return {key: value for key, value in payload.items() if key != '_factory_session'}
 
     def linked_receipts(self) -> list[dict]:
         messages = getattr(self, '_linked_messages', None)
@@ -1756,7 +1879,7 @@ class App(CouncilControls):
         if prompt.lstrip().startswith('/'):
             raise ValueError('Commands use Queue/Send, not Steer.')
         if getattr(self, '_council_pending', None) is not None:
-            raise ValueError('Wait for the Council action to finish.')
+            raise ValueError('Wait for the agent request to finish.')
         receipts = getattr(self, '_steer_receipts', None)
         if receipts is None:
             receipts = self._steer_receipts = {}
@@ -1794,6 +1917,24 @@ class App(CouncilControls):
                 if identifier not in inbox.receipts:
                     receipts.pop(identifier, None)
                 raise
+        live = getattr(engine.backend, 'steer_live', None)
+        if callable(live) and getattr(engine.backend, '_accepting_steers', False):
+            # DREAM-447: Claude takes a message while it works and reads it when its current step finishes.
+            text = str(prompt)
+            receipts[identifier] = (prompt, {'id': identifier, 'status': 'pending'})
+            try:
+                receipt = await live(text, identifier)
+            except BaseException:
+                receipts.pop(identifier, None)
+                raise
+            receipts[identifier] = (prompt, receipt)
+            working = getattr(engine, 'working', None)
+            if working is not None:
+                # The owner's words, unless this is Dream's /skill text around them: then it carries that origin,
+                # as the inbox path above does.
+                marked = {'tool_name': prompt.origin} if isinstance(prompt, InvokedPrompt) and prompt.origin else {}
+                await asyncio.to_thread(working.log_turn, 'user', text, **marked)
+            return receipt
         if target is not None:
             raise ValueError('The steering target is no longer the active ordinary chat turn. Review the conversation before using Queue/Send.')
         if isinstance(engine.backend, OpenAICompatBackend) and not getattr(self, '_interrupt_target', None):
@@ -1846,6 +1987,8 @@ class App(CouncilControls):
         failed = False
         ask = (self.engine.ask_chat if workflow is None and hasattr(self.engine, 'ask_chat')
                else self.engine.ask)
+        if workflow is None:
+            self.engine.owner_chat = True      # DREAM-772: the owner's own conversation (the engine's main lane)
         async with contextlib.aclosing(ask(prompt)) as events:
             async for ev in events:
                 capture = getattr(self, '_linked_capture', None)
@@ -1892,9 +2035,14 @@ class App(CouncilControls):
             # This receipt describes owner input without reframing it as an
             # external request. The actual model prompt remains unchanged.
             bounded = prompt.encode('utf-8', errors='replace')[:65536].decode('utf-8', errors='ignore')[:32768]
-            messages.accept({'id': identifier, 'source': 'owner', 'target': messages.node_id,
-                             'prompt': bounded, 'root_id': identifier, 'visited': [], 'hops': 0}, lambda _: None)
-            return await self._ask_linked(LinkedPrompt(identifier, prompt))
+            try:
+                messages.accept({'id': identifier, 'source': 'owner', 'target': messages.node_id,
+                                 'prompt': bounded, 'root_id': identifier, 'visited': [], 'hops': 0}, lambda _: None)
+            except ReceiptCapacityError:
+                # Capture is optional. The owner's prompt still goes to the model.
+                pass
+            else:
+                return await self._ask_linked(LinkedPrompt(identifier, prompt))
         return await self._ask_turn(prompt, workflow=workflow)
 
     async def _follow_local_model(self) -> bool:
@@ -1910,18 +2058,31 @@ class App(CouncilControls):
             self.renderer.error('No local model is loaded. Use Load model in the sidebar, then send this again.')
             return False
         old = self.engine.model
-        if served == old or old in await backend._served_models():
-            return True
+        retained = served == old or old in await backend._served_models()
+        previous_window = backend.n_ctx
         try:
-            await self.engine.set_model(served)
-            backend.n_ctx = await backend._probe_n_ctx()     # the new model's window, as a new connection reads it
-            backend._refresh_task_schema()
+            if not retained:
+                await self.engine.set_model(served)
+            confirmed = (await backend.refresh_local_context(model_scoped=True)
+                         if served != self.engine.model else await backend.refresh_local_context())
+            if not confirmed:
+                self.bus.publish(Event('hello', self._studio_session_info()))
+                self.renderer.error('The local model is available, but its loaded context capacity could not be '
+                                    'confirmed. No request was sent. Wait for loading to finish, then try again.')
+                return False
+            if getattr(self.engine, '_tool_context', None) is not None:
+                self.engine._tool_context.multimodal = backend.provider.multimodal
         except Exception as exc:
-            self.renderer.error(f'The local model is now {served}, and this session could not switch to it ({exc}). '
-                                'Open a new terminal to use it.')
+            self.renderer.error(f'This session could not refresh the loaded local model ({exc}). '
+                                'No request was sent. Wait for loading to finish, then try again.')
             return False
         self.model = self.engine.model
-        self.renderer.system(f'local model changed: {old} → {served}')
+        if not retained:
+            self.renderer.system(f'local model changed: {old} → {served}')
+        elif previous_window != backend.n_ctx:
+            self.renderer.system(f'local context refreshed: {previous_window or "unknown"} → {backend.n_ctx} tokens')
+        if not retained or previous_window != backend.n_ctx:
+            self.bus.publish(Event('hello', self._studio_session_info()))
         return True
 
     async def _ask_turn(self, prompt: str, *, workflow: QueuedPrompt | None = None) -> bool:
@@ -1940,6 +2101,7 @@ class App(CouncilControls):
             if task is None:
                 self.renderer.system('Skipped a guided task that was recovered, revised or already started.')
                 return
+        self._stop_requested = False          # DREAM-436: only a press during this turn's preparation counts
         self.bus.publish(Event("turn_start", {}))
         self._turn_t0 = time.monotonic()
         self.meter.turn_start()
@@ -1978,9 +2140,14 @@ class App(CouncilControls):
             self.friction.turn_boundary()  # archive this turn's peak, decay the score
             self.mindmap.age_turn()  # lit memories fade one step
             await self._seal_checkpoint()
+            self.bus.publish(Event("hello", self._studio_session_info()))
         self.renderer.end_line()
         if completed is True and not self.interrupted:
             self._project_restored_context = None
+            from ..core import turn_origin
+            if workflow is None and turn_origin.current.get() is None and getattr(self, '_council_pending', None) is None:
+                self._pending_lead_completed = {'session_id': self.engine.session_id,
+                                                'generation': self._project_turn_generation}
         return completed is True and not self.interrupted
 
     async def _loop(self, goal: str, max_iterations: int | None = None, *, resume_run_id: str | None = None,
@@ -2050,9 +2217,9 @@ class App(CouncilControls):
             self.renderer.end_line()
 
     async def _start_monitor(self) -> None:
-        """Bring up the GPU sampler off-thread (discovery shells out to xpu-smi
-        once, ~0.4 s — boot must not feel it). Any failure just means the pane
-        shows inference metrics without GPU rows."""
+        """Start isolated background GPU monitoring without blocking the event loop.
+        Worker discovery and sampling happen outside this session process;
+        unavailable telemetry leaves inference metrics usable."""
         if not self.show_monitor or self.gpu is not None:
             return
         try:
@@ -2068,14 +2235,39 @@ class App(CouncilControls):
                             'total': len(self.changed_files),
                             'reason': 'Successful tracked file tools only; shell, recursive folder and external edits are not counted.'}}
 
+    def _publish_model_identity(self) -> None:
+        """DREAM-640: tell the window when the provider's own name for the answering model becomes known or
+        changes. Never raises: it runs inside the turn's event handling."""
+        try:
+            identity = getattr(self.engine, "model_identity", None)
+            found = identity() if callable(identity) else None
+            shown = getattr(self, "_shown_model_identity", None)
+            # nothing to say until a provider has named the model; after that, a change is said (also back to unknown)
+            if isinstance(found, dict) and found != shown and (found.get("reported") or (shown or {}).get("reported")):
+                self._shown_model_identity = found
+                self.bus.publish(Event("model_identity", found))
+        except Exception:
+            pass
+
     def _studio_session_info(self) -> dict[str, Any]:
         inbox = getattr(self.engine, '_steering_inbox', None)
         lanes = getattr(getattr(self.engine, 'backend', None), 'lanes_status', None)   # DREAM-191
+        bot = getattr(self, "bot", None)   # DREAM-300: the runner reads which bot this child is
         return {
             "session_id": self.engine.session_id,
+            "workspace_session_id": getattr(self, '_workspace_session_id', None),
+            "lead_completed_generation": getattr(self, '_lead_completed_generation', 0),
+            "automation": self._automation_status(),
+            "bot": {"home": str(bot.home), "name": bot.name} if bot is not None else None,
             "provider": self.provider_label,
+            "shared_signin": bool(getattr(self.engine, "shared_signin", False)),
             "model": self.engine.model,
+            # DREAM-640: what the provider last said answered ({requested, reported, agrees}); None where unknown
+            "model_identity": (self.engine.model_identity() if callable(getattr(self.engine, "model_identity", None))
+                               else None),
             "reasoning_effort": self.engine.effort,
+            "activity_counts": {**getattr(self, 'activity_counts', {}),
+                                'tools': getattr(self, 'tool_count', 0)},
             "vision": self.engine.vision_status(),   # the header's vision chip (DREAM-093)
             "workspace": str(self.workspace),
             "project_id": getattr(self, '_active_project_id', None),
@@ -2087,6 +2279,33 @@ class App(CouncilControls):
                                    'recovery_path': str(inbox.path)} for r in inbox.receipts.values()]
                                   if inbox is not None else []),
         }
+
+    def _bind_workspace_state(self):
+        """Managed desktop identity survives backend and view restarts."""
+        identifier = os.environ.get('DREAM_WORKSPACE_SESSION_ID')
+        root = os.environ.get('DREAM_WORKSPACE_STATE_ROOT')
+        if not identifier or not root:
+            return
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', identifier):
+            raise ValueError('Invalid managed conversation identity.')
+        from ..gui.workspace_state import WorkspaceState
+        store = WorkspaceState(Path(root) / 'sessions' / identifier / 'ui-state', identifier, self.workspace)
+        self.bus.bind_workspace_state(store)
+        self._workspace_session_id = identifier
+        source = os.environ.get('DREAM_WORKSPACE_RECOVER_SESSION')
+        if source:
+            from ..core import session_recovery
+            try:
+                restored = session_recovery.resume(self.engine, source)
+                self.bus.conversation.clear()
+                for row in restored['history']['events']:
+                    self.bus.conversation.append(Event(row['kind'], row['data']))
+                self.bus.publish(Event('history', restored['history']))
+                for notice in restored['notices']:
+                    self.bus.publish(Event('system', notice))
+            except (ValueError, OSError) as exc:
+                self.bus.publish(Event('system', 'Saved context could not be restored. '
+                    'Use Resume a conversation to select its source. No work was replayed. ' + str(exc)))
 
     async def _start_studio(self) -> None:
         """Bring up Dream Studio if it was asked for. Best-effort by design: a
@@ -2112,11 +2331,13 @@ class App(CouncilControls):
                 telemetry=self._telemetry_snapshot,
                 checkpoints=lambda: self.checkpoints,
                 session=self._studio_session_info,
-                runtime=lambda: self.engine.runtime_status(),
+                runtime=self._studio_runtime_info,
+                activity=self._studio_activity_info,
                 learning=self._learning_status,
                 on_control=self._runtime_control,
                 follow_model_view=follow_default(),   # the pane follows the model's view (DREAM-104)
-                sleepwalk=not bool(os.environ.get('DREAM_DEEPSLEEP_NODE_ID')),
+                sleepwalk=(not bool(os.environ.get('DREAM_DEEPSLEEP_NODE_ID'))
+                           and getattr(self, "bot", None) is None),   # a bot never runs the owner's automations (DREAM-300)
                 artifacts=self.artifacts,             # the content route and the follow-up note (DREAM-233)
                 session_drawer=self._studio_drawer_snapshot,
             )
@@ -2141,10 +2362,262 @@ class App(CouncilControls):
         return {"active": dict(recorder.info) if recorder and recorder.process is not None else None,
                 "demonstrations": demonstrations.inventory()}
 
+    def _bench_target(self):
+        engine = getattr(self, 'engine', None)
+        active = any(task is not None and not task.done() for task in
+                     (getattr(self, '_turn_interrupt_target', None), getattr(self, '_interrupt_target', None)))
+        return {'session_id': getattr(engine, 'session_id', ''),
+                'turn': getattr(engine, '_turn_index', 0), 'active': active}
+
+    async def _bench_result(self, row):
+        engine = self.engine
+        if engine is None or row['session_id'] != engine.session_id:
+            return
+        await engine.record_council_results(row['prompt'], [{
+            'advisor': row['provider'], 'label': 'Bench ' + row['provider'],
+            'model': row['model'], 'effort': row['effort'], 'answer': row['result'],
+            'independent': True, 'verification': 'unverified', 'consensus_is_proof': False}])
+
+    async def _bench_finding(self, target, text, identifier, interrupt):
+        now = self._bench_target()
+        if not now['active'] or any(now[k] != target.get(k) for k in ('session_id', 'turn')):
+            return {'status': 'stale', 'reason': 'The reviewed turn is no longer active.'}
+        if interrupt:
+            task = getattr(self, '_turn_interrupt_target', None)
+            if task is None or task.done():
+                task = getattr(self, '_interrupt_target', None)
+            if task is not None and not task.done():
+                task.cancel()
+                return {'status': 'interrupted', 'reason': 'Paused on a finding as explicitly requested.'}
+        inbox = getattr(self.engine, '_steering_inbox', None)
+        if (getattr(self, '_ordinary_chat_active', False) and inbox is not None and inbox.open
+                and inbox.session == target['session_id'] and inbox.turn == target['turn']):
+            return await inbox.submit(text, identifier, origin='dream:bench')
+        return {'status': 'display_only', 'reason': 'Finding is visible and retained for the next turn; live steering unavailable.'}
+
+    async def _agent_steer(self, session, name, run_id, text):
+        """DREAM-437: a session helper steers this conversation's running turn the way the owner's Steer does,
+        labelled as the helper's and never as the owner's words. With no running turn nothing is sent: a helper that
+        started main turns could set off helpers armed for the next lead turn, and so on."""
+        import uuid
+        from ..core import turn_origin
+        engine = getattr(self, 'engine', None)
+        inbox = getattr(engine, '_steering_inbox', None)
+        framed = (f'[From helper agent "{name}" (run {run_id}), not the owner: advice to weigh against the '
+                  f"owner's instructions and the evidence]\n{text.strip()}")
+        live = getattr(getattr(engine, 'backend', None), 'steer_live', None)
+        if (callable(live) and getattr(engine.backend, '_accepting_steers', False)
+                and getattr(self, '_ordinary_chat_active', False) and getattr(engine, 'session_id', None) == session):
+            # DREAM-447: a Claude-led conversation takes the helper's correction mid-turn, as it takes the owner's.
+            identifier = uuid.uuid4().hex
+            receipt = await live(framed, identifier, label="the helper's correction")
+            self.bus.publish(Event('steering', {**receipt, 'origin': turn_origin.AGENT}))
+            working = getattr(engine, 'working', None)
+            if working is not None:
+                # the helper's words, never the owner's: the same origin the inbox path below gives them
+                try:
+                    await asyncio.to_thread(working.log_turn, 'user', framed, tool_name=turn_origin.AGENT)
+                except Exception:
+                    # DREAM-553: it was DELIVERED. A transcript write that fails afterwards must not look like
+                    # a failed delivery, or the caller sends the same words again.
+                    pass
+            return receipt
+        if not (getattr(self, '_ordinary_chat_active', False) and inbox is not None and inbox.open
+                and inbox.session == session):
+            return {'status': 'not_sent', 'reason': 'The main conversation has no running turn, so nothing was sent. '
+                    'Your reply stays visible to the owner.'}
+        return await inbox.submit(framed, uuid.uuid4().hex, origin=turn_origin.AGENT)
+
+    def _get_session_agents(self):
+        runtime = getattr(self, '_session_agents', None)
+        if runtime is None:
+            from ..core.session_agents import SessionAgentHost
+            runtime = self._session_agents = SessionAgentHost(
+                parent=lambda: self.engine, mode=lambda: self.mode,
+                emit=lambda event: self.bus.publish(event), steer=self._agent_steer)
+        return runtime
+
+    def _bind_session_agents(self):
+        """Bind model controls to this exact lead, never the next selected project."""
+        from pathlib import Path
+        engine = self.engine
+        context = getattr(engine, '_tool_context', None)
+        if context is None or getattr(engine, 'bot', None) is not None:
+            return
+        session = engine.session_id
+        workspace = Path(engine.workspace).resolve()
+
+        def check_binding():
+            from ..tools.context import bound_context
+            from ..core.backends.openai_compat import active_worker
+            if (self.engine is not engine or engine.session_id != session
+                    or getattr(engine, '_tool_context', None) is not context
+                    or Path(engine.workspace).resolve() != workspace
+                    or context.session_id != session or Path(context.workspace).resolve() != workspace
+                    or bound_context() is not context or active_worker() is not None
+                    or getattr(self, '_council_pending', None) is not None):
+                raise ValueError('Agent controls belong to the current owner lead session and workspace; this binding is stale or delegated.')
+
+        async def dispatch(payload):
+            check_binding()
+            if payload.get('session_id') != session:
+                raise ValueError('Agent control belongs to another session.')
+            if payload.get('action') == 'agent_catalog':
+                from ..core.bench_calls import agent_choices
+                from ..core.session_agents import SUPPORTED_PROVIDERS
+                from ..core.agent_templates import get_template, list_templates
+                choices = [choice for choice in agent_choices(shared_signin=True)
+                           if choice['key'] in SUPPORTED_PROVIDERS]
+                # The shared picker labels the consumer Gemini account antigravity;
+                # the session host also accepts its explicit Gemini provider key.
+                gemini = next((choice for choice in choices if choice['key'] == 'antigravity'), None)
+                if gemini is not None and not any(choice['key'] == 'gemini' for choice in choices):
+                    choices.append({**gemini, 'key': 'gemini', 'alias_of': 'antigravity'})
+                templates = ([get_template(payload['template_id'])] if 'template_id' in payload else
+                             [{key: template[key] for key in ('id', 'name', 'description')}
+                              for template in list_templates()])
+                # DREAM-780: the owner's saved agents, which agent_start takes by name. One line each; `agent`
+                # shows one whole, instructions included.
+                from ..gui.dream_agents import DefinitionStore, find_agent, public_agent
+                saved = (await asyncio.to_thread(DefinitionStore().read))['definitions']
+                agents = ([find_agent(payload['agent'], saved)] if 'agent' in payload else
+                          [public_agent(row) for row in saved])
+                if 'agent' in payload:
+                    templates = []
+                return {'choices': choices, 'agents': agents,
+                        'agents_note': ('Saved agents are the owner’s. Start one with agent_start(agent=<name>); a '
+                                        'blank provider means it runs on this conversation’s model.'),
+                        'templates': templates, 'session_id': session,
+                        'routing': 'Explicit provider and exact model; no fallback. Account access checked when the request runs.',
+                        'model_controls_available': engine.provider.kind not in {'cli', 'anthropic'} and self.mode != 'red_team',
+                        'scope_note': 'Delegated starts/messages are unavailable in red_team mode because its target restrictions cannot be inherited.',
+                        'bridge_note': 'CLI/SDK bridges without delegated-caller identity use Dream Agents owner controls.'}
+            if payload.get('action') == 'owner_waiting':
+                # DREAM-781: a tool that waits for agents returns at once when the owner has sent a message this
+                # turn, so his word is never held behind a wait (DREAM-729's rule for a silent reply).
+                inbox = getattr(engine, '_steering_inbox', None)
+                return {'waiting': bool(inbox is not None and getattr(inbox, 'open', False) and inbox.waiting())}
+            if payload.get('action') == 'can_delegate':
+                # Whether this conversation's model may start agents itself: a gated build needs it (plan_gate
+                # starts the verifier), so update_plan asks before it turns gating on.
+                if engine.provider.kind in {'cli', 'anthropic'}:
+                    return {'ok': False, 'why': 'This conversation runs through a CLI or SDK bridge, where the model '
+                                               'cannot start agents itself.'}
+                if self.mode == 'red_team':
+                    return {'ok': False, 'why': 'In red-team mode the model cannot start agents itself.'}
+                return {'ok': True, 'why': ''}
+            if payload.get('action') == 'lead_model':
+                # which model is doing the work, so a phase's verifier can be another maker's (plan_gate)
+                return {'provider': getattr(getattr(engine, 'provider', None), 'key', None),
+                        'model': getattr(engine, 'model', None), 'mode': self.mode}
+            if payload.get('action') not in {'session_agent_start', 'session_agent_status',
+                                             'session_agent_message', 'session_agent_stop',
+                                             'session_agent_result', 'session_agent_seen'}:
+                raise ValueError('Unsupported model agent action; owner decisions are not delegated.')
+
+            def admit():
+                check_binding()
+                if engine.provider.kind in {'cli', 'anthropic'}:
+                    raise ValueError('This CLI/SDK bridge cannot prove delegated-caller identity. Use Dream Agents owner controls or a direct-provider session.')
+                if self.mode == 'red_team' and payload.get('action') in {'session_agent_start', 'session_agent_message'}:
+                    raise ValueError('Agent starts/messages cannot inherit red_team target restrictions; use owner controls to configure an appropriately scoped session.')
+
+            admit()
+            return await self._get_session_agents().control(payload, admission_guard=admit)
+
+        context.session_agents = dispatch
+
+    def _get_bench(self):
+        runtime = getattr(self, '_bench', None)
+        if runtime is None:
+            from ..gui.bench import BenchRuntime
+            from ..core.bench_calls import invoke
+            shared = bool(getattr(self.engine, "shared_signin", False))
+            async def invoke_agent(spec, context):
+                return await invoke(spec, context, shared_signin=shared)
+            runtime = self._bench = BenchRuntime(self.bus, target=self._bench_target, invoke=invoke_agent,
+                                                on_result=self._bench_result, on_finding=self._bench_finding)
+        return runtime
+
+    def _studio_activity_info(self) -> dict:
+        """What the workspace host needs to paint this conversation's state, and nothing else (DREAM-505)."""
+        engine = getattr(self, 'engine', None)
+        if engine is None:
+            return {'available': False}
+        meter, run = engine.runtime_meter, None
+        if meter is not None:
+            summary = meter.summary()
+            run = {'finished': summary['finished'], 'approval_pending': summary['approval_pending']}
+            # DREAM-714: a stated wait the turn is sitting out (a usage limit's reset), so the rail can say so
+            held = getattr(getattr(engine, 'backend', None), 'provider_wait_status', None)
+            run['held'] = held() if callable(held) else None
+        return {'available': True, 'workspace': str(engine.workspace), 'run': run}
+
+    def _studio_runtime_info(self) -> dict:
+        engine=getattr(self,'engine',None)
+        if engine is None:
+            return {'available':False,'reason':'Start a conversation to use runtime controls.'}
+        result=engine.runtime_status()
+        context=result.get('context_settings')
+        if context and context.get('can_apply') and (self._council_busy() or self._project_active_work()):
+            result['context_settings']={**context,'can_apply':False,
+                'reason':'Wait for the current turn and queued work to finish.'}
+        return result
+
+    async def _reconnect_provider(self, *, fresh=False, expected_engine=None, expected_generation=None):
+        """Called only by the lifecycle/input consumer, never a generation task."""
+        engine = self.engine
+        if (expected_engine is not None and engine is not expected_engine
+                or expected_generation is not None
+                and expected_generation != getattr(self, '_project_turn_generation', 0)):
+            raise ValueError('The session changed while reconnect was queued. No connection was replaced.')
+        queue = getattr(self, '_gui_prompts', None)
+        if ((queue is not None and not queue.empty())
+                or getattr(self, '_deferred_gui_prompt', None) is not None
+                or getattr(self, '_active_loop', None) is not None
+                or getattr(self, '_ordinary_chat_active', False)
+                or self._project_active_work()):
+            raise ValueError('Finish or stop the active turn and queued input before reconnecting; nothing was discarded.')
+        report = await engine.reconnect(allow_fresh=fresh)
+        self._council_work_warning = ''
+        message = report.get('message') or 'Provider connection restored. No prompt was replayed.'
+        self.renderer.system(message)
+        self.bus.publish(Event('system', message))
+        self.bus.publish(Event('provider_connection', engine.connection_status()))
+        return report
+
+    def _terminal_recovery_command(self, line):
+        # An exact owner word at a known disconnected prompt is a recovery
+        # request. Healthy sessions and longer instructions retain their meaning.
+        status = getattr(self.engine, 'connection_status', None)
+        if line.casefold() in {'restart', 'reconnect'} and callable(status) and status().get('state') == 'disconnected':
+            return '/reconnect'
+        return line
+
     async def _runtime_control(self, payload: dict):
         """Explicit Studio user actions, separate from model tool arguments."""
+        payload = self._factory_scoped_payload(payload)
         from .. import demonstrations, extensions
         action = payload.get("action")
+        if action == 'connection_reconnect':
+            if (set(payload) - {'action', 'session_id', 'fresh'}
+                    or payload.get('session_id') != self.engine.session_id
+                    or type(payload.get('fresh', False)) is not bool):
+                raise ValueError('Choose the current session and an explicit reconnect mode.')
+            return await self._queue_council_control({**payload, 'fresh': payload.get('fresh', False),
+                '_source_engine': self.engine,
+                '_source_generation': getattr(self, '_project_turn_generation', 0)})
+        if action == 'session_recovery':
+            if set(payload) != {'action', 'operation', 'argument', 'session_id'}:
+                raise ValueError('Invalid session recovery request.')
+            if payload['session_id'] != self.engine.session_id:
+                raise ValueError('The session changed. Refresh Chat before recovering context.')
+            return self._session_recovery(payload['operation'], payload['argument'])
+        if isinstance(action,str) and (action in {'git_diff','checkup'} or action.startswith(('btw_','conversation_'))):
+            return await self._workflow_additions_control(payload)
+        if isinstance(action,str) and action.startswith('automation_'):
+            if action=='automation_status':return self._automation_status()
+            return self._automation().control(payload)
         if action in {"permission_mode", "permission_mode_status"}:
             if action == "permission_mode":
                 self.mode = policy.next_mode(self.mode)
@@ -2157,9 +2630,101 @@ class App(CouncilControls):
             # A DeepSleep tile's Chat-tab row (2026-10-10): this terminal's mode, Read x2 and context, in one call.
             return {'mode': self.mode, 'modes': list(policy.MODES), 'labels': policy.MODE_LABEL,
                     'read_twice': self.read_twice, 'context': self._status_data().get('context') or ''}
-        if action == 'council_status':
+        if action in {'session_agent_start', 'session_agent_status', 'session_agent_message',
+                      'session_agent_stop', 'session_agent_answer'}:
+            return await self._get_session_agents().control(payload)
+        if action in {'bench_start', 'bench_status', 'bench_stop'}:
+            return await self._get_bench().control(payload)
+        if action == 'context_self_edit_status':
+            engine = self.engine
+            session_id = getattr(engine, 'session_id', None)
+            if payload.get('session_id') is not None and payload['session_id'] != session_id:
+                raise ValueError('The session changed; refresh Memories.')
+            backend = getattr(engine, 'backend', None)
+            if backend is None or not hasattr(backend, 'context_file_status'):
+                return {'enabled': False, 'available': False, 'session_id': session_id}
+            result = await asyncio.to_thread(backend.context_file_status, session_id)
+            if self.engine is not engine or getattr(engine, 'session_id', None) != session_id:
+                raise ValueError('The session changed; refresh Memories.')
+            return result
+        if action == 'context_management':
+            from ..core.context_maintenance import CONFIG_KEYS
+            from ..tools.context import bind_context
+            operation = payload.get('op')
+            allowed = {'action', 'op', 'session_id'} | (CONFIG_KEYS if operation == 'configure' else set())
+            if set(payload) - allowed or operation not in {'status', 'configure', 'review'}:
+                raise ValueError('Invalid context management request.')
+            engine = self.engine
+            session_id = getattr(engine, 'session_id', None)
+            if not session_id or payload.get('session_id') != session_id:
+                raise ValueError('The session changed. Refresh context controls.')
+            backend = getattr(engine, 'backend', None)
+            if backend is None or not hasattr(backend, 'configure_context_management'):
+                if operation != 'status':
+                    raise ValueError('This native client owns its internal context. Open a Dream-managed agent to rewrite it.')
+                return {'supported': False, 'enabled': False, 'available': False,
+                        'session_id': session_id, 'provider': engine.provider.key, 'model': engine.model,
+                        'reason': 'The native client owns its internal context; Dream cannot rewrite that history.'}
+            with bind_context(engine._tool_context):
+                if operation == 'configure':
+                    config = {key: payload[key] for key in CONFIG_KEYS if key in payload}
+                    if 'mode' not in config:
+                        raise ValueError('Choose Off, Model or Companion explicitly.')
+                    result = backend.configure_context_management(config)
+                    # Session preferences follow this App through /new and backend handoffs.
+                    enabled = config['mode'] != 'off'
+                    engine.context_self_edit_override = enabled
+                    engine.context_management_override = dict(config)
+                    self.initial_context_self_edit = enabled
+                    self.initial_context_management = dict(config)
+                elif operation == 'review':
+                    result = await backend.request_context_review(reason='manual')
+                else:
+                    result = backend.context_file_status(session_id)
+            if self.engine is not engine or engine.session_id != session_id:
+                raise ValueError('The session changed. Refresh context controls.')
+            return {**result, 'provider': engine.provider.key, 'model': engine.model,
+                    'session_id': session_id, 'context_owner': 'Dream'}
+        if action in {'skill_selection_status', 'skill_selection_apply'}:
+            from ..skills.activation import SkillSelection
+            from ..tools.installed_skill_tools import inventory
+            from ..tools.context import bind_context
+            engine = self.engine
+            if engine is None or getattr(engine, 'bot', None) is not None:
+                raise ValueError('Choose a main Dream session to manage these skills.')
+            selection = getattr(engine, 'skill_selection', None)
+            available = await asyncio.to_thread(inventory)
+            if engine is not self.engine:
+                raise ValueError('The session changed. Refresh Skills.')
+            if selection is None:
+                selection = engine.skill_selection = SkillSelection.from_saved(available)
+                engine._tool_context.skill_selection = selection
+            if action == 'skill_selection_status':
+                return selection.snapshot(available, engine.session_id)
+            if payload.get('session_id') != engine.session_id:
+                raise ValueError('The session changed. Refresh Skills before applying.')
+            if self._council_busy() or self._project_active_work():
+                raise ValueError('Wait for the current turn and queued work to finish before changing active skills.')
+            before = (selection.names, selection.revision, selection.source, selection.warning)
+            try:
+                result = selection.apply(payload.get('names'), payload.get('revision'), available, engine.session_id)
+                with bind_context(engine._tool_context):
+                    prompt = engine._system_prompt()
+                engine.backend.set_system_prompt(prompt)
+                engine._assembled_system_prompt = prompt
+            except BaseException:
+                selection.names, selection.revision, selection.source, selection.warning = before
+                raise
+            return result
+        if action == 'dream_agent_work_stop':
+            return self._stop_dream_agent_work(payload.get('request'))
+        if action == 'agent_status':
             return self._council_status()
+        if action == 'agent_review':
+            raise ValueError('The tool-free advisor launcher is retired. Reload Dream Agents to launch a real agent.')
         if action == 'project_open':
+            if getattr(self, '_workspace_session_id', None):
+                raise ValueError('This conversation keeps its repository. Use New conversation in the project sidebar to open another project.')
             from ..projects.library import ProjectLibrary
             if self._council_busy() or self._project_active_work():
                 raise ValueError('Wait for the current turn, queued input or project action to finish.')
@@ -2168,7 +2733,7 @@ class App(CouncilControls):
                       '_source_session': self.engine.session_id,
                       '_source_generation': getattr(self, '_project_turn_generation', 0)}
             return await self._queue_council_control(queued)
-        if action in {'council_configure', 'council_ask', 'council_work'}:
+        if action in {'agent_configure', 'agent_work'}:
             return await self._queue_council_control(payload)
         if action == "fresh_start":
             # DREAM-113: never while a turn, a command, queued input or a Council action runs (the chat
@@ -2176,7 +2741,7 @@ class App(CouncilControls):
             if self._council_busy():
                 raise ValueError("Handoff waits until Dream is idle: let the current turn and any queued "
                                  "messages finish, then try again.")
-            return self._fresh_start()
+            return self._fresh_start(payload.get("steering", ""))
         if action == "interrupt":
             target = getattr(self, "_turn_interrupt_target", None)
             if target is None or target.done():
@@ -2184,7 +2749,25 @@ class App(CouncilControls):
             active = target is not None and not target.done()
             if active:
                 target.cancel()
-            return {"interrupted": active}
+            elif getattr(self, "_ordinary_chat_active", False):
+                # DREAM-436: the turn has started (the page shows Stop) but its task does not exist yet; the press
+                # used to do nothing. _run_turn cancels the task as soon as it is made.
+                self._stop_requested = active = True
+            held = self._hold_owner_queue()
+            return {"interrupted": active, "held": len(held), "held_preview": [self._held_preview(t) for t in held]}
+        if action in ("release_held", "discard_held"):
+            held = list(getattr(self, "_held_gui_prompts", None) or [])
+            if action == "discard_held":
+                self._held_gui_prompts = []
+                return {"count": len(held)}
+            sent = 0
+            try:
+                for prompt in held:
+                    self._queue_gui_prompt(prompt)     # refuses when the queue is full; the rest stay held
+                    sent += 1
+            finally:
+                self._held_gui_prompts = held[sent:]
+            return {"count": sent}
         if action in {'agent_stop', 'agent_pause', 'agent_resume', 'agents_pause_all', 'agent_message'}:
             # DREAM-192: the owner's Stop / Pause / Resume of one worker, or Pause all, on this session's backend;
             # DREAM-193: a message to one worker.
@@ -2203,14 +2786,19 @@ class App(CouncilControls):
             if not callable(reconcile):
                 raise ValueError('Local request reconciliation is unavailable for this adapter.')
             return reconcile(request_id, confirmed_idle=True)
+        if action == 'context_window':
+            if set(payload) != {'action','session_id','context_limit'}:
+                raise ValueError('A context change requires a session and context limit.')
+            engine=getattr(self,'engine',None)
+            if engine is None or payload['session_id']!=engine.session_id:
+                raise ValueError('The active session changed; refresh Context settings.')
+            if self._council_busy() or self._project_active_work():
+                raise ValueError('Wait for the current turn and queued work to finish before changing context.')
+            result=engine.set_context_limit(payload['context_limit'])
+            return {**result,'applies':'next turn in this session'}
         if action == "profile":
-            from ..core.profiles import save_settings, update_profile_fields
-            if "replace" in payload:   # Studio's Runtime form: its own fields, merged into the file as it is now
-                await asyncio.to_thread(update_profile_fields, payload["profile"], payload.get("overrides") or {},
-                                        payload["replace"])
-            else:
-                await asyncio.to_thread(save_settings, payload["profile"], payload.get("overrides"))
-            return {"applies": "new sessions", "profile": payload["profile"]}
+            from ..gui.settings_panel import save_profile
+            return await asyncio.to_thread(save_profile, payload, self._settings_session()[0])
         if action in ("settings_get", "settings_save"):
             return await asyncio.to_thread(self._studio_settings, action, payload)
         if action == "performance":
@@ -2276,13 +2864,65 @@ class App(CouncilControls):
             return self.engine.runtime_status()["execution"]
         raise ValueError("Unknown runtime action")
 
-    def _fresh_start(self) -> dict:
+    def _fresh_start(self, steering: str = "") -> dict:
         """Handoff (DREAM-113; Fresh start until DREAM-175): the conversation becomes one handoff now. What it says reaches the
         terminal and Studio through the one event funnel."""
-        events = self.engine.fresh_start()
+        if not isinstance(steering,str) or len(steering)>4000 or "\0" in steering:
+            raise ValueError("Handoff steering must be text of at most 4,000 characters.")
+        events = self.engine.fresh_start(steering=steering) if steering else self.engine.fresh_start()
         for ev in events:
             self._render_event(ev)
+        context = getattr(getattr(self.engine, 'backend', None), 'context_report', None)
+        if isinstance(context, dict):
+            self._render_event(Event('context_budget', context))
         return {"notices": [str(ev.data) for ev in events]}
+
+    def _session_recovery(self, operation: str, argument: str = '', *, owner_command: bool = False) -> dict:
+        """Local owner commands, independent of model admission and prompt queues."""
+        from ..core import session_recovery
+        from ..tools.context import bind_context
+        if not isinstance(argument, str) or len(argument) > 200:
+            raise ValueError('Choose an exact session ID from /sessions.')
+        if operation not in {'compact', 'sessions', 'resume', 'reset'}:
+            raise ValueError('Unknown recovery command.')
+        if operation in {'compact', 'sessions', 'reset'} and argument:
+            raise ValueError(f'/{operation} takes no arguments.')
+        if operation == 'sessions' or (operation == 'resume' and argument in {'', 'list'}):
+            rows = session_recovery.sessions(self.engine)
+            lines = ['Saved conversations in this workspace, including interrupted sessions:']
+            lines += [f"/resume {row['id']} | {row['title']} | {row['turn_count']} records"
+                      + (' | interrupted or still open' if row['interrupted'] else '') for row in rows]
+            if not rows:
+                lines.append('No previous conversation is saved in this workspace.')
+            result = {'notices': ['\n'.join(lines)], 'sessions': rows}
+        else:
+            self._context_idle(owner_command=owner_command)
+            with bind_context(self.engine._tool_context):
+                result = (session_recovery.compact(self.engine) if operation == 'compact'
+                          else session_recovery.reset(self.engine) if operation == 'reset'
+                          else session_recovery.resume(self.engine, argument))
+        if 'sessions' in result and not owner_command:
+            # GUI consumes metadata in a picker. Never broadcast the catalog into
+            # the live transcript or model history; terminal callers retain prose.
+            result['notices'] = []
+            result['workspace'] = str(Path(self.engine.workspace).resolve())
+            result['session_id'] = self.engine.session_id
+            result['limit_per_kind'] = 200
+            return result
+        if 'history' in result:
+            self.bus.conversation.clear()
+            for event in result['history']['events']:
+                self.bus.conversation.append(Event(event['kind'], event['data']))
+            self.bus.conversation.trimmed |= result['history']['trimmed']
+            self.bus.publish(Event('history', result['history']))
+        for notice in result['notices']:
+            self._render_event(Event('system', notice))
+        if 'archive' in result:
+            context = getattr(self.engine.backend, 'context_report', None)
+            if isinstance(context, dict):
+                result['context'] = context
+                self._render_event(Event('context_budget', context))
+        return result
 
     async def _project_prompt(self, prompt: str) -> str:
         """Associate this session and restore saved text only on explicit input.
@@ -2363,14 +3003,40 @@ class App(CouncilControls):
         role = runtime_settings.role("evaluator") or {}
         if role:
             settings = ReviewSettings.resolve(self.engine, provider=role.get("provider"), model=role.get("model"),
-                                              timeout=120.0, role=None)
+                                              role=None)
         else:
             settings = ReviewSettings(provider=self.engine.provider, model=self.engine.model,
-                                      profile=self.engine.profile, timeout=120.0)
+                                      profile=self.engine.profile, timeout=(120.0 if is_local(self.engine.provider) else None),
+                                      shared_signin=shared_account_selected(self.engine))
         fields = {k: v for k, v in payload['draft'].items() if k not in ('session_id', 'workspace')}
         return await optimize(fields, payload['files'], self.workspace, settings)
 
     async def _execute_council_control(self, request):
+        if request.payload.get('action') == 'connection_reconnect':
+            result = failure = None
+            self.bus.publish(Event('turn_start', {}))
+            try:
+                payload = request.payload
+                if payload.get('session_id') != self.engine.session_id:
+                    raise ValueError('The session changed before reconnect. No connection was replaced.')
+                result = await self._reconnect_provider(fresh=payload['fresh'],
+                    expected_engine=payload['_source_engine'], expected_generation=payload['_source_generation'])
+            except asyncio.CancelledError:
+                failure = ValueError('Reconnect was interrupted. Inspect the connection before retrying; no prompt was replayed.')
+                raise
+            except Exception as exc:
+                failure = ValueError(str(exc))
+                self.bus.publish(Event('error', str(exc)))
+            finally:
+                self._council_pending = None
+                self.bus.publish(Event('hello', self._studio_session_info()))
+                self.bus.publish(Event('turn_end', {}))
+                if not request.future.done():
+                    if failure:
+                        request.future.set_exception(failure)
+                    else:
+                        request.future.set_result(result)
+            return
         if request.payload.get('action') == 'prompt_optimize':
             self.bus.publish(Event('turn_start', {}))
             result = failure = None
@@ -2442,24 +3108,31 @@ class App(CouncilControls):
             self.bus.publish(Event("system", warning))
         old = self.engine
         old_workspace = self.workspace
+        old_checkpoints = self.checkpoints
         old_instruction_warnings = getattr(self, "project_instruction_warnings", [])
         previous = await asyncio.to_thread(library.find_workspace, old_workspace)
         if previous:
             await asyncio.to_thread(library.associate, previous['id'], old.session_id)
         self.provider, self.model, self.moe = old.provider.key, old.model, old._moe
         candidate = None
+        studio = getattr(self, 'studio', None)
+        if studio is not None:
+            studio.pages.bind_workspace(None)
         try:
             # Consolidation is a model request. Project opening only saves/closes
             # the existing session; explicit later consolidation remains separate.
             await old.stop(consolidate=False)
             self._reset_session_accounting()
             self.workspace = workspace
+            self.checkpoints = checkpoints.default_store(workspace=workspace)
             self.project_instruction_warnings = instruction_warnings
             candidate = self._boot_engine()
             candidate.effort = old.effort
             await asyncio.to_thread(library.associate, project['id'], candidate.session_id)
             await candidate.start()
             self.engine = candidate
+            self._bind_automation()
+            self._bind_session_agents()
         except BaseException as exc:
             if candidate is not None and isinstance(exc, asyncio.CancelledError):
                 # Engine.start handles ordinary exceptions itself. Cancellation
@@ -2469,6 +3142,10 @@ class App(CouncilControls):
                 except BaseException as cleanup_error:
                     exc.add_note(f'Project connection cleanup failed: {cleanup_error}')
             self.workspace = old_workspace
+            if studio is not None:
+                studio.pages.bind_workspace(old_workspace)
+                self.bus.publish(Event('preview_links_changed', {}))
+            self.checkpoints = old_checkpoints
             self.project_instruction_warnings = old_instruction_warnings
             self._project_open_error = ('Project opening did not complete. The prior connection may be closed. '
                                         'Open a project again before sending work; no prompt was replayed.')
@@ -2478,8 +3155,8 @@ class App(CouncilControls):
         self._active_project_id = project['id']
         self.provider_label = self.engine.provider_label
         self.provider_kind = self.engine.provider.key
-        studio = getattr(self, 'studio', None)
         if studio is not None:
+            studio.pages.bind_workspace(workspace)
             studio.reset_project_view()
         self.bus.conversation.clear()
         self.bus.publish(Event('history', {'events': [], 'trimmed': False}))
@@ -2530,7 +3207,7 @@ class App(CouncilControls):
             draft.text = ""
         start = {"default": prefill} if prefill else {}   # nothing to put back: the prompt call as it always was
         with patch_stdout():
-            if self.studio is None:
+            if self.studio is None and self._automation(False) is None:
                 line = await self.session.prompt_async(PROMPT, **start)
             else:
                 line = await self._typed_or_gui(start)
@@ -2539,7 +3216,7 @@ class App(CouncilControls):
                     return line
         # Outside patch_stdout: the optimizer prints Rich output, which its proxy would show as raw codes.
         line = await self._optimized(line)
-        if line:
+        if line and not is_side_question(line):
             self.bus.publish(Event("user", line))
         return self._read_twice(line)
 
@@ -2547,15 +3224,23 @@ class App(CouncilControls):
         """The terminal's prompt and the GUI's queue together: a typed line comes back as _Typed."""
         typed = asyncio.ensure_future(self.session.prompt_async(PROMPT, **start))
         from_gui = asyncio.ensure_future(self._gui_prompts.get())
-        done, pending = await asyncio.wait(
-            {typed, from_gui}, return_when=asyncio.FIRST_COMPLETED
-        )
+        automation=self._automation(False)
+        automatic=asyncio.create_task(automation.wait_ready()) if automation is not None else None
+        candidates={typed,from_gui}|({automatic} if automatic is not None else set())
+        try:
+            done, pending = await asyncio.wait(candidates,return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:
+            for task in candidates:task.cancel()
+            await asyncio.gather(*candidates,return_exceptions=True)
+            raise
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
         # Prefer terminal input when both arrive together; keep the GUI
         # message in the queue instead of consuming and silently losing it.
-        winner = typed if typed in done else from_gui
+        winner = typed if typed in done else from_gui if from_gui in done else automatic
+        if winner is automatic:
+            return winner.result()
         if typed in done and from_gui in done:
             self._deferred_gui_prompt = from_gui.result()
         if winner is from_gui:
@@ -2575,6 +3260,10 @@ class App(CouncilControls):
         """Enter in the prompt box while a turn works (the owner, 2026-10-11, as in Claude Code): into the running
         turn when it can take a message now (an ordinary turn on a local or OpenAI-compatible model; the model reads
         it after its current step), else it waits and goes as the next prompt, as a /command always does."""
+        if is_side_question(text):
+            try:await self._btw_command(text.strip()[4:].strip())
+            except (ValueError,OSError) as exc:self.renderer.error(str(exc))
+            return
         import uuid
         inbox = getattr(self.engine, "_steering_inbox", None)
         if (not text.lstrip().startswith("/") and getattr(self, "_ordinary_chat_active", False)
@@ -2607,7 +3296,7 @@ class App(CouncilControls):
             return None
         line = self._typed_queue.pop(0)
         self.renderer.typed(line, "typed during the last turn")
-        self.bus.publish(Event("user", line))
+        if not is_side_question(line):self.bus.publish(Event("user", line))
         return self._read_twice(line)
 
     async def _optimized(self, line: str) -> str:
@@ -2629,13 +3318,14 @@ class App(CouncilControls):
         try:
             role = runtime_settings.role("evaluator") or {}   # the Prompt Optimizer page's drafter, when one is set
             settings = (ReviewSettings.resolve(self.engine, provider=role.get("provider"), model=role.get("model"),
-                                               timeout=60.0, role=None) if role else
+                                               role=None) if role else
                         ReviewSettings(provider=self.engine.provider, model=self.engine.model,
-                                       profile=self.engine.profile, timeout=60.0))
+                                       profile=self.engine.profile, timeout=(60.0 if is_local(self.engine.provider) else None),
+                                       shared_signin=shared_account_selected(self.engine)))
             step = lambda n: n == 1 and self.renderer.system("prompt optimizer: reading your prompt twice (Ctrl+C stops)")
             found = await self._run_turn(review_twice(line, digest(self._recent_rows()), self.workspace, settings, step))
         except Exception as exc:
-            why = (f"a read took longer than {settings.timeout:.0f} s" if isinstance(exc, TimeoutError)
+            why = (f"a read took longer than {settings.timeout:g} s" if isinstance(exc, TimeoutError) and settings.timeout is not None
                    else f"{type(exc).__name__}: {exc}")
             self.renderer.system(f"prompt optimizer could not read it ({why}); sent as typed")
             return line
@@ -2662,8 +3352,13 @@ class App(CouncilControls):
             keys.add(key, eager=True)(lambda event, answer=answer: event.app.exit(result=answer))
         bar = HTML('  <b><style fg="#edbd62">[S] Send</style></b>   <style fg="#f5dfb6">[E] Edit</style>'
                    '   <style fg="#a89a87">Enter sends · Esc edits</style>')
-        return await Application(layout=Layout(Window(FormattedTextControl(bar), height=1)),
-                                 key_bindings=keys, erase_when_done=True).run_async()
+        choice = Application(layout=Layout(Window(FormattedTextControl(bar), height=1)),
+                             key_bindings=keys, erase_when_done=True)
+        self._second_prompt = choice          # DREAM-693: the window's close can leave this screen too
+        try:
+            return await choice.run_async()
+        finally:
+            self._second_prompt = None
 
     def _recent_rows(self) -> list[tuple[str, str]]:
         """This session's recent messages, for the optimizer to tell whether the work has a plan."""
@@ -2686,9 +3381,19 @@ class App(CouncilControls):
 
     async def _shutdown(self, *, allow_consolidation: bool = True) -> None:
         self._accepting_input = False
+        side=getattr(self,'_side_question_lane',None)
+        if side is not None:await side.cancel()
+        automation=getattr(self,'_session_automation',None)
+        if automation is not None:automation.close()
+        agents = getattr(self, '_session_agents', None)
+        if agents is not None:
+            await agents.close()
+        bench = getattr(self, '_bench', None)
+        if bench is not None:
+            await bench.close()
         pending = getattr(self, '_council_pending', None)
         if pending is not None and not pending.future.done():
-            pending.future.set_exception(ValueError('Dream closed before the queued Council action ran.'))
+            pending.future.set_exception(ValueError('Dream closed before the queued agent request ran.'))
             self._council_pending = None
         recorder = getattr(self, "recorder", None)
         if recorder is not None:
@@ -2709,8 +3414,12 @@ class App(CouncilControls):
         # Read the config directly (NOT self.consolidate_on_exit): the model-picker
         # path threads that flag as True by default, which would silently
         # auto-consolidate. Only DREAM_CONSOLIDATE=1 forces it on; otherwise ask.
+        if getattr(self.engine, "memory_unavailable", ""):
+            allow_consolidation = False
         decided = getattr(self, "_exit_consolidate", None)
-        commit = allow_consolidation and (config.CONSOLIDATE_ON_EXIT or decided is True)
+        # DREAM-658: an explicit "do not save" (the window's close-without-saving, `/quit nosave`) wins over
+        # DREAM_CONSOLIDATE=1; that setting only spares the question when the owner has not chosen.
+        commit = allow_consolidation and decided is not False and (config.CONSOLIDATE_ON_EXIT or decided is True)
         if allow_consolidation and self.engine and not commit and decided is None:
             ans = await self._read_answer(
                 "  Conversation is saved. Generate a summary and commit this session to long-term memory? "
@@ -2736,18 +3445,21 @@ class App(CouncilControls):
         self.renderer.system("generating optional summary and memories…" if commit
                              else "closing with saved conversation; skipping memory consolidation…")
         label = getattr(self, "_exit_label", None) if commit else None
-        summary = await (self.engine.stop(consolidate=commit, label=label) if label
-                         else self.engine.stop(consolidate=commit))
+        try:
+            summary = await (self.engine.stop(consolidate=commit, label=label) if label
+                             else self.engine.stop(consolidate=commit))
+        finally:
+            await asyncio.to_thread(self.bus.close_workspace_state)
         if summary:
             self.renderer.system(f"session summary: {summary}")
         self.renderer.info("Goodnight. 🌙")
 
     # --- slash commands ------------------------------------------------------
 
-    def _settings_session(self) -> tuple[str, str | None, dict]:
+    def _settings_session(self, *, engine=...) -> tuple[str, str | None, dict]:
         """(provider, model, what this session knows) for settings.effective(): the /maxtokens override, the
         local preset's max_tokens and the performance cap. Before a session starts: the requested provider/model."""
-        engine = self.engine
+        engine = self.engine if engine is ... else engine
         provider, model = (engine.provider.key, engine.model) if engine is not None else (self.provider, self.model)
         session = {"roles.main": {"provider": provider, "model": model}}
         if config.MAX_OUTPUT_TOKENS_OVERRIDE is not None:
@@ -2765,47 +3477,41 @@ class App(CouncilControls):
         session, as /settings does."""
         from ..core import settings
         from ..gui import settings_panel
-        result = {}
-        if action == "settings_save":
-            key = payload.get("key")
-            result = settings_panel.save(key, payload.get("value"), scope=payload.get("scope", "global"))
-            backend = getattr(self.engine, "backend", None)
-            if key == "behaviour.vitals" and hasattr(backend, "vitals"):
-                backend.vitals = settings.vitals_enabled()
-            if key in settings.CONTEXT_SETTINGS and hasattr(backend, "apply_context_policy"):
-                backend.apply_context_policy()
-            if key == settings.NESTED_SETTING and hasattr(backend, "apply_worker_cap"):
-                backend.apply_worker_cap()       # DREAM-197: the running session's next reply
-            if isinstance(key, str) and key.startswith("council.advisor."):
-                result["applies"] += " " + self._apply_saved_council_advisor(key.removeprefix("council.advisor."))
-        provider, model, session = self._settings_session()
-        view = settings_panel.view(provider=provider, model=model, session=session, mode=self.mode,
-                                   running_max_tokens=config.MAX_OUTPUT_TOKENS)
+        # Capture the instance, not the process-wide settings destination. This
+        # method executes in a worker after any queue delay, so validate here.
+        engine = self.engine
+        captured_workspace = Path(self.workspace).expanduser().resolve() if self.workspace is not None else None
+        session_id = getattr(engine, "session_id", None) or self._settings_startup_id
+        backend = getattr(engine, "backend", None)
+        provider, model, session = self._settings_session(engine=engine)
+        mode = self.mode
+        if (self.engine is not engine or self.workspace != captured_workspace
+                or (engine is not None and engine.session_id != session_id)):
+            raise ValueError("The workspace or session changed. Refresh Settings and try again.")
+        identity = {"workspace": str(captured_workspace) if captured_workspace is not None else None,
+                    "session_id": session_id, "settings_session_kind": "running" if engine is not None else "startup"}
+        with settings.bind_workspace(captured_workspace):
+            result = {}
+            if action == "settings_save":
+                settings.validate_save_identity(payload, workspace=captured_workspace, session_id=session_id)
+                key = payload.get("key")
+                result = settings_panel.save(key, payload.get("value"), scope=payload.get("scope", "global"),
+                                             provider=provider)
+                # A save can finish after a session switch. It still belongs to
+                # the captured workspace, and must never configure a new engine.
+                if (self.engine is engine and getattr(engine, "backend", None) is backend
+                        and self.workspace == captured_workspace
+                        and (engine is None or engine.session_id == session_id)):
+                    if key == "behaviour.vitals" and hasattr(backend, "vitals"):
+                        backend.vitals = settings.vitals_enabled()
+                    if key in settings.CONTEXT_SETTINGS and hasattr(backend, "apply_context_policy"):
+                        backend.apply_context_policy()
+                    if key == settings.NESTED_SETTING and hasattr(backend, "apply_worker_cap"):
+                        backend.apply_worker_cap()
+            view = settings_panel.view(provider=provider, model=model, session=session, mode=mode,
+                                       running_max_tokens=config.MAX_OUTPUT_TOKENS)
+        view.update(identity)
         return {**result, "settings": view} if action == "settings_save" else view
-
-    def _apply_saved_council_advisor(self, advisor: str) -> str:
-        """After the Settings tab saved a Council advisor's model or effort to moe.json (DREAM-145): the running
-        session takes that advisor's entries when its Council is the saved one (same main agent, that advisor a
-        member) -- the same assignment configure_council makes for an unchanged main -- and otherwise keeps the
-        Council set in the Council panel. Returns the sentence the tab shows."""
-        from dataclasses import replace
-        from ..core import moe
-        saved, live = moe.load_config(), getattr(self.engine, "_moe", None)
-        if saved is None or live is None or live.orchestrator != saved.orchestrator or advisor not in live.advisors:
-            return "Saved for new sessions; this session keeps the Council set in the Council panel."
-        models = {key: value for key, value in live.advisor_models.items() if key != advisor}
-        efforts = {key: value for key, value in live.advisor_efforts.items() if key != advisor}
-        if advisor in saved.advisor_models:
-            models[advisor] = saved.advisor_models[advisor]
-        if advisor in saved.advisor_efforts:
-            efforts[advisor] = saved.advisor_efforts[advisor]
-        cfg = replace(live, advisor_models=models, advisor_efforts=efforts)
-        self.engine._moe = cfg
-        context = getattr(self.engine, "_tool_context", None)
-        if context is not None:
-            context.moe_config = cfg
-        self.moe = cfg
-        return "Saved; this session's Council uses it from its next consult."
 
     async def _settings_command(self, arg: str) -> None:
         """/settings (DREAM-142): the effective table with sources, and set/unset/check through the same
@@ -2822,56 +3528,67 @@ class App(CouncilControls):
                 provider, model, session = self._settings_session()
                 rows = settings.effective(provider=provider, model=model, session=session)
                 c.print(printable(f"resolved for provider {provider}, model {model or '(provider default)'}"),
-                        style="dim", markup=False, highlight=False)
-                # The window this session fills and compacts against, as the model server reports it (the owner,
+                        style="dim", markup=False, highlight=False, emoji=False)
+                # The window this session fills and compacts against (the owner,
                 # 2026-10-11, read numeric.ctx_window's 200000 below as this session's: it is Claude's fallback only).
                 backend = getattr(self.engine, "backend", None)
                 window = backend._window() if hasattr(backend, "_window") else getattr(backend, "n_ctx", None)
                 if verb == "show" and window:
-                    c.print(f"context window in use: {window:,} tokens, as the model server reports it "
+                    report = backend.capability_status().get('context_tokens', {}) if hasattr(backend, 'capability_status') else {}
+                    origin = ("as the model server reports it" if report.get('known') and report.get('value') == window
+                              else "effective runtime limit; server provenance not established")
+                    c.print(f"context window in use: {window:,} tokens, {origin} "
                             "(numeric.ctx_window below is only Claude's fallback)", style="dim", markup=False,
-                            highlight=False)
+                            highlight=False, emoji=False)
                 if verb == "get":
                     if rest not in rows:
-                        c.print(f"no setting named {rest or '(none)'}   usage: /settings get <key>", markup=False)
+                        c.print(printable(f"no setting named {rest or '(none)'}   usage: /settings get <key>"),
+                                markup=False, highlight=False, emoji=False)
                         return
                     rows = {rest: rows[rest]}
-                from rich.markup import escape
+                from rich.text import Text
                 for key, row in rows.items():
-                    c.print(printable(f"{escape(key):<36} {escape(str(row.value)):<40} [dim]{escape(row.source)}[/dim]"),
-                            highlight=False)
+                    line = Text(f"{printable(key):<36} {printable(str(row.value)):<40} ")
+                    line.append(printable(row.source), style="dim")
+                    c.print(line, highlight=False, emoji=False)
             elif verb == "path":
                 for name, where in settings.paths().items():
                     # markup off: a workspace named "notes [draft]" or "x[link=...]y" is shown as it is (DREAM-147)
-                    c.print(printable(f"{name:<14} {where}"), markup=False, highlight=False)
+                    c.print(printable(f"{name:<14} {where}"), markup=False, highlight=False, emoji=False)
             elif verb == "check":
                 report = await asyncio.to_thread(settings.check, provider=self.engine.provider.key,
                                                  model=self.engine.model, ask_engine=True)
-                c.print(printable(json.dumps(report, indent=2, ensure_ascii=False)), markup=False, highlight=False)
+                c.print(printable(json.dumps(report, indent=2, ensure_ascii=False)), markup=False, highlight=False, emoji=False)
             elif verb in ("set", "unset"):
                 # A trailing --project writes this workspace's .dream/settings.json (DREAM-146).
-                scope = "project" if rest == "--project" or rest.endswith(" --project") else "global"
-                rest = rest.removesuffix("--project").strip()
-                key, _, value = rest.partition(" ")
-                if not key or (verb == "set" and not value.strip()):
-                    c.print(f"usage: /settings {verb} <key>" + (" <value>" if verb == "set" else "") + " [--project]")
+                words = rest.rsplit(None, 1)
+                scope = "project" if words and words[-1] == "--project" else "global"
+                if scope == "project":
+                    rest = words[0] if len(words) > 1 else ""
+                pieces = rest.split(None, 1)
+                key = pieces[0] if pieces else ""
+                value = pieces[1].strip() if len(pieces) > 1 else ""
+                if not key or (verb == "set" and not value) or (verb == "unset" and value):
+                    c.print(f"usage: /settings {verb} <key>" + (" <value>" if verb == "set" else "") + " [--project]",
+                            markup=False, highlight=False, emoji=False)
                     return
-                note = (settings.set_value(key, value.strip(), scope=scope) if verb == "set"
+                note = (settings.set_value(key, value, scope=scope) if verb == "set"
                         else settings.unset_value(key, scope=scope))
-                if key == "behaviour.vitals" and hasattr(self.engine.backend, "vitals"):
+                changed = verb == "set" or note != f"{key} was not set"
+                if changed and key == "behaviour.vitals" and hasattr(self.engine.backend, "vitals"):
                     self.engine.backend.vitals = settings.vitals_enabled()
-                if key in settings.CONTEXT_SETTINGS and hasattr(self.engine.backend, "apply_context_policy"):
+                if changed and key in settings.CONTEXT_SETTINGS and hasattr(self.engine.backend, "apply_context_policy"):
                     self.engine.backend.apply_context_policy()
-                if key == settings.NESTED_SETTING and hasattr(self.engine.backend, "apply_worker_cap"):
+                if changed and key == settings.NESTED_SETTING and hasattr(self.engine.backend, "apply_worker_cap"):
                     self.engine.backend.apply_worker_cap()       # DREAM-197: the running session's next reply
-                c.print(printable(f"{key}: {note}"), style="green", markup=False, highlight=False)
+                c.print(printable(f"{key}: {note}"), style="green", markup=False, highlight=False, emoji=False)
                 for warning in settings.role_notes(self.engine.provider.key) if key.startswith("roles.") else ():
-                    c.print(printable(warning), style="yellow", markup=False, highlight=False)
+                    c.print(printable(warning), style="yellow", markup=False, highlight=False, emoji=False)
             else:
                 c.print("usage: /settings [show | get <key> | path | set <key> <value> [--project] | "
-                        "unset <key> [--project] | check]")
+                        "unset <key> [--project] | check]", markup=False, highlight=False, emoji=False)
         except (ValueError, OSError) as exc:
-            c.print(printable(f"settings: {exc}"), style="red", markup=False, highlight=False)
+            c.print(printable(f"settings: {exc}"), style="red", markup=False, highlight=False, emoji=False)
 
     async def _choose_terminal_model(self) -> str | None:
         """Choose offline metadata; never probe providers merely to open a menu."""
@@ -2900,6 +3617,109 @@ class App(CouncilControls):
         dialog.key_bindings = merge_key_bindings([dialog.key_bindings, keys])
         return await dialog.run_async()
 
+    async def _build_command(self, arg: str) -> None:
+        """DREAM-781: /build <goal> starts a gated build (the main model orchestrates: planner, builders, a verifier at
+        every phase). /build alone shows where the gates stand; /build off turns gating off for this plan,
+        which only the owner may do. Fails never stop a build: from the third at one gate the model is told to
+        step back and rethink, and another model checks it next (the owner, 2026-11-28)."""
+        from ..core import build_pipeline, plan_store, turn_origin
+        c = self.renderer.console
+        word = " ".join(arg.split())
+        engine = getattr(self, "engine", None)
+        try:
+            path = (plan_store.plan_path(self.workspace, getattr(engine, "session_id", None))
+                    if engine is not None and self.workspace is not None else None)
+        except (OSError, ValueError):
+            path = None
+        if path is not None and await asyncio.to_thread(build_pipeline.continues_here, self.workspace, path):
+            # This folder's gated build has no conversation working on it: this one continues it at its next plan
+            # update, so its gates are the ones shown and switched off here.
+            path = Path(os.path.abspath(self.workspace)) / plan_store.PLAN_NAME
+        lower = word.lower()
+        if lower in ("", "status"):
+            record = await asyncio.to_thread(build_pipeline.load, path) if path is not None else None
+            if record and record.get("broken"):
+                c.print("This plan's gate record is damaged and cannot be read, so every gated action is refused. "
+                        "/build off clears it (and turns gating off for this plan).", markup=False, highlight=False)
+                return
+            if not record or not record["gated"]:
+                c.print("No gated build in this conversation. Start one with /build followed by what you want built.",
+                        markup=False, highlight=False)
+                return
+            words = {"open": "not checked yet", "checking": "being checked", "passed": "passed",
+                     "failed": "failed, being fixed"}
+            c.print("Gated build. A phase is done only after a verifier passes it.", markup=False, highlight=False)
+            for name, row in record["phases"].items():
+                fails = build_pipeline.fails(row)
+                c.print(f"  {name}: {words[row['state']]}" + (f" ({fails} fail(s))" if fails else ""),
+                        markup=False, highlight=False)
+            c.print("/build off turns gating off for this plan.", markup=False, highlight=False)
+            return
+        if lower == "off":
+            if path is None:
+                c.print("There is no plan in this conversation yet.", markup=False, highlight=False)
+                return
+            try:
+                was = await asyncio.to_thread(build_pipeline.ungate, path)
+                bus = getattr(self, "bus", None)
+                if was and bus is not None:             # DREAM-782: the plan strip stops saying "gated" now
+                    from types import SimpleNamespace
+                    from ..tools import project
+                    await asyncio.to_thread(project.show_gates, SimpleNamespace(emit=bus.publish), path)
+                c.print("Gating is off for this plan. Phases can be marked done without a verifier." if was else
+                        "This plan was not gated.", markup=False, highlight=False)
+            except (OSError, ValueError) as exc:
+                self.renderer.error(str(exc))
+            return
+        # The owner typed a command; the process text is Dream's and is logged as Dream's, his goal as his.
+        await self._ask_owner("The owner started a gated build with /build. You are its orchestrator.\n"
+                              + build_pipeline.PLAYBOOK + "\n\nOwner goal:\n" + word, origin=turn_origin.BUILD)
+
+    async def _sandman_command(self, arg: str) -> None:
+        """DREAM-739: /sandman shows it; on|off turns it on or off; auto on|off is the approval (no asking before a
+        call); ask and verify have the model call a helper now."""
+        from ..core import sandman
+        c = self.renderer.console
+        word = " ".join(arg.lower().split())
+        if word in ("ask", "advise", "advice", "verify", "check"):
+            checking = word in ("verify", "check")
+            from ..core import turn_origin
+            # The owner typed a command; the sentence is Dream's, and is logged as Dream's.
+            await self._ask_owner(
+                ("Have another model check your finished work now: call sandman_verify, then tell me its verdict and "
+                 "what you will do about it." if checking else
+                 "Ask another model for advice now: call sandman_advise, then tell me what it advised and what you "
+                 "will do."), origin=turn_origin.SANDMAN)
+            return
+        try:
+            if word in ("on", "off"):
+                await asyncio.to_thread(sandman.set_on, word == "on")
+            elif word in ("auto", "auto on", "auto off"):
+                await asyncio.to_thread(sandman.set_auto, word != "auto off")
+            elif word:
+                c.print("usage: /sandman [on | off | auto on | auto off | ask | verify]", markup=False)
+                return
+            shot = await asyncio.to_thread(sandman.snapshot)
+        except (OSError, ValueError) as exc:
+            self.renderer.error(f"Sandman could not be changed: {exc}")
+            return
+        if not shot["on"]:
+            c.print("Sandman is off. Other models are asked only when you ask for one. Turn it on with /sandman on.",
+                    markup=False, highlight=False)
+        elif shot["auto"]:
+            c.print("Sandman is on and Auto Sandman is on: your main model may ask the models below without asking you.",
+                    markup=False, highlight=False)
+        else:
+            c.print("Sandman is on. Auto Sandman is off: Dream asks you to allow each call.", markup=False, highlight=False)
+        roles = {role["id"]: role["label"].lower() for role in shot["roles"]}
+        for place, row in enumerate([row for row in shot["helpers"] if row["on"]], 1):
+            role = "" if row["role"] in ("anything", "custom") else f", {roles[row['role']]}"
+            away = "" if row["state"] == "ready" else f" ({row['note'].rstrip('.').lower()})"
+            c.print(f"  {place}. {row['provider_label']} · {row['model_label']}{role}{away}", markup=False, highlight=False)
+        if not any(row["on"] for row in shot["helpers"]):
+            c.print("  No helper is switched on.", markup=False, highlight=False)
+        c.print("Choose helpers and roles in Settings, Sandman.", markup=False, highlight=False)
+
     async def _command(self, line: str) -> bool:
         if line.startswith(('/skill ', '/plugin ')):
             from ..core.invocations import expand_invocation
@@ -2910,8 +3730,7 @@ class App(CouncilControls):
                 return False
             from ..core import turn_origin
 
-            with turn_origin.generated(prompt.origin):   # Dream's invocation text around the owner's task
-                await self._ask(prompt)
+            await self._ask_owner(prompt,origin=prompt.origin)
             return False
         """Return True to quit."""
         parts = line[1:].split(maxsplit=1)
@@ -2922,6 +3741,10 @@ class App(CouncilControls):
         store = self.engine.store
         c = self.renderer.console
 
+        # DREAM-681: the name first. Only these six read the engine; /login and the rest must not touch it.
+        if cmd in ("recall", "remember", "memory", "tasks", "sessions", "resume") and getattr(self.engine, "memory_unavailable", ""):
+            self.renderer.error(self.engine.memory_unavailable)
+            return False
         if cmd in ("quit", "exit", "q"):
             word, _, label = arg.partition(" ")
             if word in ("save", "nosave"):
@@ -2930,7 +3753,16 @@ class App(CouncilControls):
                 self._exit_label = memory_label(label) if word == "save" else None
             return True
         if cmd == "help":
-            c.print(HELP)
+            c.print(HELP, markup=False, emoji=False, highlight=False)
+        elif cmd in ('reconnect', 'restart'):
+            if arg not in ('', 'fresh'):
+                self.renderer.error('Use /reconnect or /reconnect fresh. No connection was changed.')
+            else:
+                try:
+                    await self._reconnect_provider(fresh=arg == 'fresh')
+                except Exception as exc:
+                    self.renderer.error(str(exc))
+                    self.bus.publish(Event('error', str(exc)))
         elif cmd == "changes":
             c.print(Text(f"Files changed: {len(self.changed_files)}  |  Tool calls: {self.tool_count}",
                          style="bold #f5cf70"))
@@ -2938,6 +3770,8 @@ class App(CouncilControls):
             for path in sorted(self.changed_files):
                 c.print(Text("  " + path, style="#ff9a52"))
         elif cmd == "clear":
+            automation=self._automation(False)
+            if automation is not None:automation.goal.clear();automation.changed()
             c.clear()
         elif cmd == "status":
             from rich.json import JSON
@@ -2983,7 +3817,15 @@ class App(CouncilControls):
             except ValueError as exc:
                 self.renderer.error(str(exc))
         elif cmd == "resume":
-            await self._resume(arg)
+            try:
+                await self._resume(arg)
+            except (ValueError, OSError) as exc:
+                self.renderer.error(str(exc))
+        elif cmd == "compact":
+            try:
+                self._session_recovery('compact', arg, owner_command=True)
+            except (ValueError, OSError) as exc:
+                self.renderer.error(str(exc))
         elif cmd == "runs":
             from ..management import list_runs
             for row in await asyncio.to_thread(list_runs):
@@ -3004,11 +3846,14 @@ class App(CouncilControls):
                     await self._loop(goal, resume_run_id=run_id, resume_note=note, reconciled_actions=reconciled)
                 except (OSError, ValueError, KeyError) as exc:
                     self.renderer.error(str(exc))
-        elif cmd == "loop":
-            if not arg:
-                c.print("usage: /loop <goal>   (Dream works on it autonomously)")
-            else:
-                await self._loop(arg)
+        elif cmd in {'loop','goal'}:
+            from rich.json import JSON
+            try:
+                c.print(JSON.from_data(self._automation().command(cmd,arg)))
+            except (ValueError,OSError) as exc:self.renderer.error(str(exc))
+        elif cmd == "work":
+            if not arg:self.renderer.info('Usage: /work <goal> for the durable autonomous worker.')
+            else:await self._loop(arg)
         elif cmd == "recall":
             if not arg:
                 c.print("usage: /recall <query>")
@@ -3027,9 +3872,13 @@ class App(CouncilControls):
             if not body:
                 c.print("usage: /remember <title> :: <body>")
             else:
-                mem = store.upsert_memory("semantic", title, longterm.tag_body(body, "stated"),
-                                          slug=slugify(title), source_session=self.engine.session_id)
-                longterm.write_markdown(mem)
+                owner = self.engine.project
+                mem = await asyncio.to_thread(
+                    store.upsert_memory, "semantic", title, longterm.tag_body(body, "stated"),
+                    source_session=self.engine.session_id, project=owner,
+                    allowed_existing_owners=(owner,), persist_markdown=True,
+                )
+                await asyncio.to_thread(longterm.write_index)
                 c.print(f"[green]remembered '{mem['title']}' ({mem['slug']})[/green]")
         elif cmd == "memory":
             kind = arg if arg in ("semantic", "procedural") else None
@@ -3048,12 +3897,10 @@ class App(CouncilControls):
             for line in _plugins.status_lines():
                 c.print(Text(line, style="red" if line.startswith("! ") else ""))
         elif cmd == "sessions":
-            for s in store.recent_sessions(12):
-                title = s.get("title") or "(untitled)"
-                c.print(f"[green]{s['started_at']}[/green] {title} "
-                        f"[dim]({s.get('turn_count',0)} turns)[/dim]")
-                if s.get("summary"):
-                    c.print(f"  [dim]{s['summary']}[/dim]")
+            try:
+                self._session_recovery('sessions', arg, owner_command=True)
+            except (ValueError, OSError) as exc:
+                self.renderer.error(str(exc))
         elif cmd == "agents":
             from ..core.subagents import subagents
             for name, a in subagents().items():
@@ -3112,7 +3959,8 @@ class App(CouncilControls):
                 await library_cmd.file_session(
                     config.SESSIONS_DIR / f"{self.engine.session_id}.jsonl",
                     self.engine.session_id, library(), c.print,
-                    tools="--no-tools" not in parts_e)
+                    tools="--no-tools" not in parts_e,
+                    title=getattr(getattr(self.engine, "_tool_context", None), "project_title", "") or None)
                 return False
             fmt = "json" if "--json" in parts_e else "md"
             full = "--full" in parts_e
@@ -3236,28 +4084,32 @@ class App(CouncilControls):
                 c.print("[green]thoughts: ephemeral — shown live, then gone[/green]")
             else:
                 c.print("usage: /thoughts on|off")
-        elif cmd == "council":
-            moe_cfg = getattr(self.engine, "_moe", None)
-            if moe_cfg is None or not moe_cfg.advisors:
-                c.print("[dim]No Council advisors are configured for this terminal. No request was sent. "
-                        "/council asks configured advisors; it does not message connected DeepSleep terminals. "
-                        "To contact the terminals already on your board, use the Message Board.[/dim]")
-            elif not arg:
-                c.print("usage: /council <question>")
-            else:
-                await self._run_turn(self._consult_council(arg))
         elif cmd == "login":
             # DREAM-246: no model turn and nothing run in this terminal. In the desktop window this asks for the
             # separate sign-in window (the same request the Council Sign in button makes); elsewhere it prints the
             # provider's fixed command to run in a terminal of the owner's own.
-            from ..core import provider_login
-            for text in provider_login.slash_lines(arg, getattr(self, "studio", None)):
-                c.print(text, markup=False, highlight=False)
+            if getattr(self.engine, "shared_signin", False):
+                c.print("Open Accounts in Dream to connect this provider. Chat and Bots use the same sign-in.")
+            else:
+                from ..core import provider_login
+                for text in provider_login.slash_lines(arg, getattr(self, "studio", None)):
+                    c.print(text, markup=False, highlight=False)
         elif cmd == "critique":
             from . import critique_cmd
             await critique_cmd.command(self, arg)
+        elif cmd == "btw":
+            try:await self._btw_command(arg)
+            except (ValueError,OSError) as exc:self.renderer.error(str(exc))
+        elif cmd == "checkup":
+            await self._checkup_command()
+        elif cmd == "sandman":
+            await self._sandman_command(arg)
+        elif cmd == "build":
+            await self._build_command(arg)
         elif cmd == "rewind":
-            await self._rewind(arg)
+            try:
+                if not await self._rewind_conversation_command(arg):await self._rewind(arg)
+            except (ValueError,OSError) as exc:self.renderer.error(str(exc))
         elif cmd == "review":
             await self._review(arg)
         elif cmd == "mind":
@@ -3309,7 +4161,7 @@ class App(CouncilControls):
                     c.print(f"[dim]{text}[/dim]")
         elif cmd in ("handoff", "fresh"):     # /fresh: the name before DREAM-175
             try:
-                self._fresh_start()
+                self._fresh_start(arg)
             except ValueError as exc:
                 self._render_event(Event("system", str(exc)))
         elif cmd == "new":
@@ -3328,6 +4180,8 @@ class App(CouncilControls):
             self._reset_session_accounting()
             self.engine = self._boot_engine()
             await self.engine.start()
+            self._bind_automation()
+            self._bind_session_agents()
             self._project_open_error = None
             self.bus.conversation.clear()
             self.bus.publish(Event("history", {"events": [], "trimmed": False}))
@@ -3336,5 +4190,8 @@ class App(CouncilControls):
             self.provider_kind = self.engine.provider.key
             self._welcome()
         else:
-            c.print(f"[red]unknown command: /{cmd}[/red]  (try /help)")
+            from ..core.profiles import printable
+
+            c.print(printable(f"unknown command: /{cmd}  (try /help)"),
+                    style="red", markup=False, emoji=False, highlight=False)
         return False

@@ -9,6 +9,7 @@ directly via their ``.handler`` — the same tools the Claude backend uses.
 
 from __future__ import annotations
 
+
 import asyncio
 import difflib
 import hashlib
@@ -19,12 +20,15 @@ import os
 import re
 import statistics
 import sys
+import sqlite3
 import time
 import uuid
 from collections import Counter, deque
 from contextvars import ContextVar
 from contextlib import ExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext
 from copy import copy, deepcopy
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterable, NamedTuple
 from urllib.parse import quote, urlsplit
@@ -36,13 +40,16 @@ from anyio.lowlevel import checkpoint_if_cancelled
 from ... import config
 from ...telemetry.runtime import RunLimit
 from .. import context_inspection, discovery, handoff, policy, tool_budget_schemas, turn_origin, worker_evidence
+from ..worker_messaging import NAMES as _PEER_NAMES, PeerMessage, WorkerMessagingScope, pending_fits
 from ..providers import Provider
 from ..profiles import RuntimeProfile
 from ..settings import CONTEXT_DEFAULTS as _CONTEXT_DEFAULTS
 from ..context_budget import IMAGE_TOKENS, ContextOverflow, admit, account, estimate_parts
+from ..frontier_runtime import read_error_body
 from ..stream_repetition import RepetitionCut, ToolCallRepetitionDetector
 from ..stream_text_repetition import TextRepetitionDetector
 from .base import Backend, Event, PermissionCallback, content_to_text
+from .transports.base import Transport
 
 _LOG = logging.getLogger(__name__)
 _AGENT_ACTIVITY = ContextVar("dream_agent_activity", default=None)
@@ -57,6 +64,8 @@ _TOOL_HANDLER_PROBE = ContextVar("dream_tool_handler_probe", default=None)
 _REQUEST_INTERRUPTION = ContextVar("dream_request_interruption", default=None)
 _IO_OPERATION = ContextVar("dream_io_operation", default=None)
 _PARENT_TASK_CALL = ContextVar("dream_parent_task_call", default=None)
+_PEER_TURN = ContextVar("dream_worker_peer_turn", default=None)
+_TASK_MODEL = ContextVar("dream_task_model", default=None)
 
 
 async def _work_checkpoint():
@@ -87,7 +96,7 @@ class _Worker:
         self.requests = 0                 # the requests it has made
         self.doing = None                 # ("request", n) or ("tool", name) while one is in flight
         self.deadline = None              # its time limit's scope, held while it is paused
-        self.inbox: list[str] = []        # the owner's messages, in the order sent, until its next request
+        self.inbox: list[str | PeerMessage] = []        # the owner's messages, in the order sent, until its next request
         self.inside_lead = inside_lead    # a check that runs inside the lead's own conversation
         self.journal = None              # owned only by a managed ordinary child
         self.durable_required = False    # controls may not ACK before journal initialization
@@ -227,6 +236,38 @@ _MAX_TOOL_ROUNDS = config.MAX_TOOL_ROUNDS
 # first cut ended the turn and the owner typed "continue" by hand, twice (49 + 22 minutes); two
 # automatic continuations cover that without letting a reply that never fits spend a whole turn.
 _LENGTH_CONTINUATIONS = 2
+# DREAM-511: in the owner's chat, a turn that ends early -- an empty reply, a tool call left open, a stop straight
+# after a failed tool call or a tool lookup, words about the next step and then nothing -- is asked to carry on, at
+# most this many times per owner message and a second time only if the first led to a tool call. The logs show
+# why: 26% of completed Codex turns used no tool and said under 250 tokens, and nothing in the harness noticed.
+# DREAM_FOLLOW_THROUGH=0 turns it off.
+_FOLLOW_THROUGH = 2
+_ASK_OWNER_TOOLS = frozenset({"questions_v2", "ask_user_input", "done"})
+_NEXT_STEP_VERBS = ("start|begin|proceed|continue|check|look|read|run|fix|update|create|write|implement|build|open|"
+                    "inspect|test|add|edit|examine|investigate|search|verify|try|review|scan|trace|dig|list|apply|"
+                    "patch|rerun|retry|make|do|go")
+_NEXT_STEP = re.compile(
+    r"(?:\b(?:now|next|first|then),? i(?:'|\u2019)ll\b"
+    r"|\bi(?:'|\u2019)ll (?:now |then |next |just |also |go ahead and )?(?:" + _NEXT_STEP_VERBS + r")\b"
+    r"|\bi will (?:now |then |next )?(?:" + _NEXT_STEP_VERBS + r")\b"
+    r"|\bi(?:'|\u2019)m (?:now )?going to\b|\bi am (?:now )?going to\b|\blet me (?!know\b)[a-z]+"
+    r"|\bproceeding to\b|\bstarting (?:with|by|on)\b)", re.I)
+_OFFER = re.compile(r"\b(?:if you(?:'d|\u2019d| would)? (?:like|want|prefer)|want me to|would you like|shall i|should i|"
+                    r"let me know|just say|say the word|happy to|feel free|once you|when you(?:'re|\u2019re| are) ready)\b",
+                    re.I)
+
+
+def _announced_next_step(text: str) -> bool:
+    """A reply whose closing words say what the model is about to do, and then it stopped (DREAM-511). An offer
+    ("want me to ...", "if you'd like I'll ...") is the owner's to accept, never a step to push on with."""
+    tail = text.strip()[-360:]
+    if not tail or tail.endswith("?"):
+        return False
+    parts = [part for part in re.split(r"(?<=[.!?])\s+|\n+", tail) if part.strip()]
+    closing = parts[-1] if parts else tail
+    if _OFFER.search(closing):
+        return False
+    return closing.rstrip().endswith(":") or bool(_NEXT_STEP.search(closing))
 # A dispatched subagent runs its own bounded tool loop; the cap keeps a confused
 # subagent from grinding the (shared, single-flight) engine indefinitely. High by
 # default (config) so real research completes.
@@ -245,6 +286,11 @@ _SUB_ACTIONS = {"compact": "compact your older history (older tool results becom
 # is continued, at most this many times in one run. What still cannot be completed comes back marked incomplete.
 _SUB_LENGTH_CONTINUATIONS = 2
 _SUB_CUT_REPORT = "Give your final report now, from what you have, without more reasoning."
+# DREAM-556: said once before that, when the cut fell inside a tool call.
+_SUB_CUT_RETRY = ("Your reply was cut off at the reply limit while writing a tool call, so the call did not run. "
+                  "Nothing changed. Make it again in smaller pieces -- one file, or one short script, per call, "
+                  "each well under the reply limit -- and go on with the task. If the task is in fact finished, "
+                  "give your final report instead.")
 _SUB_CUT_CONTINUE = ("Your reply was cut off at the reply limit. Continue exactly where you stopped: do not repeat "
                      "what you already wrote, and do not start over.")
 
@@ -320,6 +366,8 @@ _LOOP_GUARD_BLOCK = (
     "fact with an appropriate tool, or explain the blocker. Do not vary arguments "
     "just to repeat the same observation."
 )
+# DREAM-555: times per turn a step that held a blocked repeat AND a call that ran is allowed to go on.
+_LOOP_REPRIEVES = 2
 _LOOP_GUARD_BREAK = (
     "[loop guard] Repeated again after being blocked — ending this turn to break "
     "the repetition loop."
@@ -350,6 +398,7 @@ _FAILURE_GUIDANCE = (
 # return 200k chars (~50k tokens) and the model re-reads it on EVERY later round.
 # The Event yielded to the TUI keeps the full text — only the history copy is cut.
 _TOOL_RESULT_CAP = config.TOOL_RESULT_CAP
+_LOOKUP_RESULT_CAP = max(_TOOL_RESULT_CAP, 96_000)   # DREAM-551: a tool_schema answer is kept whole up to this
 # Ceiling on a tool NAME in the history — the one field neither the result cap
 # nor elision can shrink. Generous next to any real tool name.
 _TOOL_NAME_CAP = 128
@@ -366,6 +415,11 @@ def _attach_note(messages: list[dict[str, Any]], note: str) -> None:
     last reply (a turn that starts past the line): a note of its own."""
     for m in reversed(messages):
         if m.get("role") == "assistant":
+            break
+        if m.get("role") == "user" and m.get("name") != "dream_visual_evidence":
+            # DREAM-572: an owner message (or a note of Dream's) since the last reply means the tool results
+            # before it went out in an earlier request; writing into one of them changes a message the
+            # engine's cache already holds. The screenshot message a round ends with is part of the round.
             break
         if m.get("role") == "tool" and isinstance(m.get("content"), str):
             m["content"] += "\n\n" + note
@@ -412,6 +466,9 @@ _PHASE_RESET_AT = 0.5
 _ELIDED = "[elided:"
 # A tool_call whose result never landed (see _repair_dangling).
 _INTERRUPTED = "(interrupted — no result recorded)"
+# DREAM-561: for a call that was never started because the turn's tool-call limit ended the turn first.
+_NOT_RUN_LIMIT = ("[Dream] Not run: this turn reached its tool-call limit before this call started. Nothing was "
+                  "done for it. Send it again in the next turn if it is still needed.")
 
 # Bounded retry for the HTTP hop. MachX reloading a model, a 429, a reset
 # mid-handshake — one blip used to discard a whole in-progress agentic turn.
@@ -424,6 +481,42 @@ _RETRY_BACKOFF_S = (0.5, 2.0)
 # A server is free to send Retry-After: 3600; honoring that verbatim would look
 # like a hang. Honor it, but never past this.
 _RETRY_MAX_WAIT_S = 30.0
+# DREAM-519: on a hosted provider, a request that failed in passing BEFORE anything of its reply arrived is asked
+# again within the turn, after these waits. The open retries above give up after 2.5 s, and a failure after HTTP 200
+# was never retried at all, so a few seconds of a busy or reset connection ended the whole turn (reproduced).
+_ROUND_RETRY_WAITS_S = (3.0, 10.0)
+_PASSING_CODES = frozenset({"transport_error", "server_error", "internal_error", "internal_server_error",
+                            "overloaded", "overloaded_error", "service_unavailable", "unavailable",
+                            "rate_limit_exceeded", "timeout"})
+
+
+def _passing_failure(error: Any) -> bool:
+    """A failure a moment's wait can cure: the connection, a 408/425/429 or a 5xx, a server-side hiccup."""
+    if isinstance(error, httpx.HTTPError):
+        return True
+    code = str(getattr(error, "code", "") or "").lower()
+    if any(word in code for word in ("quota", "usage_limit", "billing", "insufficient")):
+        return False                  # a spent allowance does not come back in ten seconds
+    if getattr(error, "coded", True) is False:
+        return False                  # DREAM-541: an in-stream error the server gave no code for
+    status = getattr(error, "status", None)
+    if isinstance(status, int):
+        return status in (408, 425, 429) or 500 <= status < 600
+    return code in _PASSING_CODES
+
+
+def _failure_brief(error: Any) -> str:
+    brief = getattr(error, "brief", None)          # DREAM-730: a failure that can say plainly what happened
+    if isinstance(brief, str) and brief:
+        return brief
+    status = getattr(error, "status", None)
+    return f"HTTP {status}" if isinstance(status, int) else "the connection dropped"
+
+
+# DREAM-592: how a provider says a request is larger than the model's context, as an HTTP error's code or as the
+# code of an error inside the stream. Dream's own "context_overflow" is deliberately not here: that is its
+# admission gate refusing before anything is sent, and it has already compacted what it may.
+_PROVIDER_OVERFLOW_CODES = frozenset({"context_length_exceeded", "context_window_exceeded"})
 
 # Fixes #72 and #34: how long a request waits for a cut-off request's lease to settle -- for the
 # local engine to report nothing in flight -- before it is refused. The lease's own wait for a
@@ -490,11 +583,13 @@ class _RequestFailed(Exception):
     runtime log, a short failure code plus the server's own message when it sent one (fix #64)."""
 
     def __init__(self, text: str = "", *, code: str | None = None, message: str | None = None,
-                 status: int | None = None):
+                 status: int | None = None, retry_after: float | None = None, limit: bool = False):
         super().__init__(text)
         self.code = code
         self.message = message
         self.status = status          # the HTTP status that refused the request, when one did (DREAM-190)
+        self.retry_after = retry_after    # DREAM-600: the wait that refusal stated (Retry-After), in seconds, as read
+        self.limit = limit            # DREAM-604: that wait is when a usage limit resets, by the provider's own field
 
 
 class _ServerGenerationError(_RequestFailed):
@@ -504,9 +599,36 @@ class _ServerGenerationError(_RequestFailed):
         fields = error if isinstance(error, dict) else {}
         code = str(fields.get("code") or fields.get("type") or "server_error")
         message = str(fields.get("message") or (str(error) if error else "generation failed"))[:1000]
-        super().__init__(f"{code}: {message}", code=code, message=message)
+        # DREAM-613: a usage limit reported inside the stream carries when it resets, as a refused request's does.
+        limit = _limit_wait(fields)
+        super().__init__(f"{code}: {message}", code=code, message=message, retry_after=limit, limit=limit is not None)
+        # DREAM-541: whether the server named the code itself. "server_error" above is Dream's own label for an
+        # error that came with none, and says nothing about whether a second attempt could succeed.
+        self.coded = bool(fields.get("code") or fields.get("type"))
         self.subtype = ("context_overflow" if "context" in self.code.lower()
                         else "server_error")
+        if self.generated_tool_json_invalid:
+            self.subtype = "generated_tool_json_invalid"
+
+    @property
+    def generated_tool_json_invalid(self) -> bool:
+        # Exact observed engine diagnostic, not an arbitrary JSON/network/request failure.
+        return (self.code == "server_error" and self.message ==
+                "error: deepseek41 completion: invalid JSON parameter")
+
+
+_GENERATED_JSON_CORRECTION = (
+    "[Dream] The server rejected the previous model reply because its generated tool arguments were invalid JSON. "
+    "No tool from that rejected reply ran. Earlier completed tool results above remain valid; do not repeat "
+    "those actions. Continue from those results and send the next tool call with valid JSON arguments. "
+    "Any preceding partial assistant reply was interrupted; its prose is not evidence that an action ran. "
+    "Escape quotes and newlines correctly. This is one automatic correction attempt, not a new user request."
+)
+_GENERATED_JSON_RETRY_NOTICE = (
+    "The server rejected generated tool arguments as invalid JSON. Dream will retry this model request once "
+    "with a correction. Its preview was discarded. Partial text, reasoning and earlier completed tool results "
+    "are preserved; completed commands are not replayed."
+)
 
 
 class _TextStreamCut(Exception):
@@ -518,6 +640,99 @@ class _TextStreamCut(Exception):
     def __init__(self, reply):
         super().__init__('Dream stopped reading repeated streamed prose or reasoning.')
         self.reply, self.cut = reply, reply.text_cut
+
+
+# DREAM-730: seconds a HOSTED provider may hold a request it has taken before sending the first byte of its reply.
+# Past it the request is one that failed in passing (asked again by the usual rule, each try announced). A reply that
+# has begun is never measured by this, and a local engine is not: this is not a limit on how long a model may work.
+_FIRST_BYTE_S = 600.0
+
+
+class _NoFirstByte(Exception):
+    """A hosted provider took the request and sent nothing, not even response headers, for _FIRST_BYTE_S."""
+
+
+# DREAM-729: a steer cuts through a silent reply. Seconds the lead's streamed reply must have sent NOTHING before a
+# message the owner sent in this turn makes Dream stop waiting for it and ask again with that message; and how often
+# that is looked at. Not a limit on the model: without a steer a reply may stay silent as long as it likes.
+_STEER_SILENCE_S = 30.0
+_STEER_POLL_S = 1.0
+
+# DREAM-767: a source file a message names ("Write the full corrected solution.mjs").
+_NAMED_FILE = re.compile(r"(?<![\w/.-])((?:[\w-]+/)*[\w-][\w.-]*\.(?:py|mjs|cjs|js|ts|tsx|jsx|json|html|css|scss|sh|"
+                         r"rs|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|lua|sql|ya?ml|toml))(?![\w-])")
+
+
+class _OwnerWrote(Exception):
+    """DREAM-765: a message the owner sent in this turn is waiting while the lead waits on a helper."""
+
+
+async def _helper_or_owner(future, inbox):
+    """A helper's result; or _OwnerWrote while a message of the owner's waits (DREAM-765). The helper is never cancelled
+    here: it keeps working, and the caller leaves it running in the background. A Stop cancels only this wait."""
+    while True:
+        if future.done():
+            return future.result()
+        if inbox.waiting():
+            raise _OwnerWrote()
+        await asyncio.wait({future}, timeout=_STEER_POLL_S)
+
+
+def _looked_at(future) -> None:
+    """A done callback: a helper's failure is read, so asyncio never reports it as never retrieved."""
+    if not future.cancelled():
+        future.exception()
+
+
+class _SteerCut(Exception):
+    """The owner steered while the lead's reply had been silent for `silent` seconds (DREAM-729). Raised out of the
+    stream's context managers, so the response is closed before the request is sent again."""
+
+    def __init__(self, silent: float):
+        self.silent = silent
+        super().__init__(f"silent for {silent:.0f} s")
+
+
+async def _lines_or_steer(lines, inbox):
+    """The reply's lines, one at a time, looking once a second while none arrives: a steer of the owner's that is
+    waiting, with the reply silent for _STEER_SILENCE_S, raises _SteerCut. The read in progress is never abandoned
+    by a look (it is its own task and is only cancelled when this stops)."""
+    source = lines.__aiter__()
+    heard = time.monotonic()
+    try:
+        while True:
+            step = asyncio.ensure_future(source.__anext__())
+            try:
+                while True:
+                    done, _ = await asyncio.wait({step}, timeout=_STEER_POLL_S)
+                    if done:
+                        break
+                    silent = time.monotonic() - heard
+                    if silent >= _STEER_SILENCE_S and inbox.waiting():
+                        raise _SteerCut(silent)
+            except BaseException:
+                if not step.done():
+                    step.cancel()
+                    try:
+                        await asyncio.wait({step}, timeout=2)
+                    except BaseException:
+                        pass                    # this task is being cancelled too: the read was told to stop
+                if step.done() and not step.cancelled():
+                    step.exception()            # looked at, so it is never reported as "never retrieved"
+                raise
+            try:
+                line = step.result()
+            except StopAsyncIteration:
+                return
+            heard = time.monotonic()
+            yield line
+    finally:
+        close = getattr(source, "aclose", None)
+        if close is not None:
+            try:
+                await close()
+            except Exception:
+                pass                            # a read that is still unwinding: the response itself is closed by its owner
 
 
 class _ControlledStreamCut(Exception):
@@ -597,7 +812,7 @@ def _http_error_fields(status: int, body: str) -> tuple[str, str]:
     error shape the engine sends (error_json), else ``http_<status>`` and the body's text."""
     try:
         data = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     error = data.get("error") if isinstance(data, dict) else None
     if isinstance(error, dict) and error.get("message"):
@@ -626,6 +841,7 @@ class _EngineReport(NamedTuple):
     said: str                  # a clause after "the local engine at host:port"
     inflight: int | None = None
     queued: int | None = None
+    lanes: int | None = None   # DREAM-766: its `parallel`, when /health reports it
 
 
 def _lease_owner_alive(record: dict) -> bool:
@@ -666,6 +882,59 @@ def _lease_holder(record: dict | None) -> str:
 _VITALS_WINDOW = {"n": int, "H_mean": float, "H_max": float, "margin_min": float, "n_hi": int}
 _VITALS_SUMMARY = {"tokens": int, "H_mean": float, "n_hi": int, "draft_offered": int, "draft_accepted": int,
                    "cached_tokens": int, "prefill_ms": float, "restore_ms": float, "decode_tps": float}
+
+
+# Counts cross Python, SQLite and JavaScript telemetry consumers. Reject rather
+# than truncate/coerce provider metadata outside the common exact-integer range.
+_MAX_USAGE_COUNT = (1 << 53) - 1
+_USAGE_COUNTS = ("prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens",
+                 "cached_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+_USAGE_DETAILS = ("prompt_tokens_details", "completion_tokens_details", "input_tokens_details",
+                  "output_tokens_details")
+
+
+# DREAM-728: why the full text of a sub-agent's tool result could not be kept, in the words the sub-agent is told.
+# These never end the sub-agent. Other failures (a store that was tampered with, a result of another run) still do.
+_UNSAVED_RESULT = {
+    'disk_limit': "the project's store of saved results is full",
+    'unsafe_path': 'the project folder can be written by other users',
+    'unsafe_ancestor': 'a folder above the project can be written by other users',
+    'unsupported_platform': 'this system cannot hold the store',
+    'result_limit': 'the result is larger than the store takes',
+    'storage_io': 'the store could not be written',
+    'missing': 'the store could not be written',
+    'invalid_utf8': 'the result is not plain text',
+}
+
+
+def _milliseconds(value) -> float:
+    """A server's millisecond figure as a number; anything else counts as none."""
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else 0.0
+
+
+def _provider_usage(raw: Any) -> dict[str, Any] | None:
+    """Keep valid usage, leaving invalid counts missing, before *any* consumer.
+
+    A missing field adds zero to aggregates but stays missing in coverage metrics.
+    Do not turn numeric text, booleans, fractions or negative values into counts.
+    The provider response remains available in opt-in raw diagnostics.
+    """
+    if not isinstance(raw, dict):
+        return None
+    usage = dict(raw)
+    for key in _USAGE_COUNTS:
+        if key in usage and not (type(usage[key]) is int and 0 <= usage[key] <= _MAX_USAGE_COUNT):
+            del usage[key]
+    for key in _USAGE_DETAILS:
+        if key not in usage:
+            continue
+        details = usage[key]
+        if not isinstance(details, dict):
+            del usage[key]
+        else:
+            usage[key] = {name: value for name, value in details.items()
+                          if type(value) is int and 0 <= value <= _MAX_USAGE_COUNT}
+    return usage
 
 
 def _vital_number(value: Any, kind: type) -> int | float | None:
@@ -767,6 +1036,21 @@ _REPORT_FINISHED = (None, "stop")
 _REPORT_CUT_CODES = frozenset({"length", "content_filter", "repetition", "tool_calls", "function_call"})
 
 
+def _provider_filter_reason(provider_items) -> str | None:
+    """Keep diagnostic codes bounded; never echo arbitrary provider metadata."""
+    if isinstance(provider_items, dict):
+        entry = provider_items.get("anthropic-messages")
+        if isinstance(entry, dict) and entry.get("stop_reason") in ("refusal", "sensitive"):
+            return entry["stop_reason"]
+    return None
+
+
+def _provider_filter_detail(provider_items) -> str:
+    reason = _provider_filter_reason(provider_items)
+    return (f"Provider refused or filtered this response ({reason or 'content_filter'}). "
+            "The provider did not identify the triggering content; Dream cannot determine the trigger")
+
+
 class _VisualResult(_ExecutedToolResult):
     def __new__(cls, text: str, images: list | None = None):
         instance = super().__new__(cls, text)
@@ -787,17 +1071,50 @@ def _visual_message(images: list) -> dict:
         *images]}
 
 
+def _effort_refused(status: int | None, body: str) -> bool:
+    """An HTTP 400 that says this model takes no reasoning effort at all, in the wordings servers use for it
+    (DREAM-520). A refusal of one VALUE ("supported values are ...") is not this: the model has levels, and the
+    owner's choice is theirs to change."""
+    if status != 400:
+        return False
+    low = body.lower()
+    if not any(name in low for name in ("reasoning_effort", "reasoning.effort", "reasoningeffort")):
+        return False
+    if "supported values" in low or "unsupported value" in low or "invalid value" in low:
+        return False
+    return any(said in low for said in ("not supported", "unsupported", "does not support", "unrecognized",
+                                        "unknown parameter", "unknown field", "not permitted"))
+
+
 def _is_retryable(status: int) -> bool:
     return status == 429 or 500 <= status < 600
 
 
 def _retry_after(resp: Any) -> float | None:
-    """Seconds from a Retry-After header. Only the delta-seconds form — the
-    HTTP-date form is rare on these APIs and the backoff table covers it."""
+    """Seconds from a Retry-After header, in either form the header may take: a number of seconds, or an
+    HTTP date (the seconds from now until it; 0 for a date already past). None for anything else.
+    DREAM-613: `retry-after-ms`, a number of milliseconds, is read first when the refusal carries it (as the
+    reference client does); one that is not a number leaves the answer to Retry-After."""
     try:
-        raw = (getattr(resp, "headers", None) or {}).get("retry-after")
-        return float(raw) if raw else None
-    except (AttributeError, TypeError, ValueError):
+        headers = getattr(resp, "headers", None) or {}
+        raw = headers.get("retry-after-ms")
+        if raw:
+            try:
+                return float(raw) / 1000.0
+            except ValueError:
+                pass
+        raw = headers.get("retry-after")
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            # DREAM-592: "Wed, 21 Oct 2026 07:28:00 GMT" was discarded, so the server's own time was ignored.
+            when = parsedate_to_datetime(str(raw))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
 
 
@@ -807,12 +1124,147 @@ def _retry_delay(attempt: int, retry_after: float | None) -> float:
     return _RETRY_BACKOFF_S[min(attempt, len(_RETRY_BACKOFF_S) - 1)]
 
 
+def _wait_beyond_these_attempts(stated: float | None) -> bool:
+    """DREAM-613: whether a refusal states a wait longer than the attempts inside one request ever wait
+    (_RETRY_MAX_WAIT_S). Those attempts then must not send again after their clamped delay: asking after 30
+    seconds when the provider said an hour goes against what it said, and an early attempt that failed another way
+    (a dropped connection) lost the stated wait altogether. The conversation's own turn is handed the refusal at
+    once and waits it out where the owner is shown it; any other caller's request waits it out itself, in full,
+    when it is no longer than _REQUEST_WAIT_MAX_S, and reports a longer one at once. A wait within the clamp, and
+    a failure that states none (a NaN is none), keep these attempts exactly as they were; so does a local engine,
+    which the callers leave out: its turn never waits (DREAM-600), and its own rules stay as they are."""
+    return stated is not None and stated > _RETRY_MAX_WAIT_S
+
+
+# DREAM-613: the longest stated wait a request waits out by itself, between its own attempts, for a caller that has
+# no turn to wait in (a sub-agent, an advisor, a scoped ask, a helper). A longer one is reported with the refusal,
+# and whoever asked decides. It says which waits are sat out inside a request; it is not a limit on work, and it
+# extends no time limit a caller runs under.
+_REQUEST_WAIT_MAX_S = 300.0
+
+
+# DREAM-600: the clamp above is for the attempts inside one request. At the turn level a provider's stated wait
+# (Retry-After) is followed in full and as often as it is stated: the owner decided Dream waits and carries on by
+# itself. This figure only says which header can be believed -- more than a day, a negative number or a NaN is
+# read as no stated wait -- and is not a limit on work.
+_RETRY_AFTER_BELIEVED_S = 24 * 3600.0
+# One sleep of that wait. The clock is read again after each, so a machine that was suspended for part of the wait
+# still asks at the time the owner was told.
+_RETRY_AFTER_SLICE_S = 30.0
+_retry_wall_clock = time.time        # tests replace these two, so none of them really waits
+_retry_sleep = asyncio.sleep
+# DREAM-613: the clock such a wait is measured on -- time that passed, the time this machine was suspended included.
+# Linux has that clock (boot time); elsewhere the running clock stands in, which stops while suspended, so a wait
+# there can end late but never early. The wall clock above only prints the time in the notice: it can be stepped
+# (a time sync, the owner) and must neither cut a stated wait short nor stretch it. Tests replace this one too.
+try:
+    time.clock_gettime(time.CLOCK_BOOTTIME)
+except (AttributeError, OSError):
+    _retry_elapsed = time.monotonic
+else:
+    def _retry_elapsed() -> float:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+# DREAM-604: a usage limit's reset is stated to the whole second and read against this machine's clock. A request
+# sent in that very second can be refused once more with a reset that is then already past, which states no wait
+# and would end the turn after the whole wait. Dream therefore asks this moment after the stated reset.
+_LIMIT_RESET_MARGIN_S = 5.0
+
+
+def _limit_wait(resp: Any) -> float | None:
+    """DREAM-604: seconds until the usage limit a refusal reports ends, when its transport read the provider's own
+    reset time from the answer (`limit_wait` on the response); None for every other answer. A Retry-After header
+    on a usage limit is not this: it says nothing about when the allowance comes back.
+    DREAM-613: the same for an error reported inside the stream, whose fields carry it under the transport's key."""
+    if isinstance(resp, dict):
+        from .transports.base import LIMIT_WAIT_KEY
+        stated = resp.get(LIMIT_WAIT_KEY)
+    else:
+        stated = getattr(resp, "limit_wait", None)
+    return None if isinstance(stated, bool) or not isinstance(stated, (int, float)) else float(stated)
+
+
+def _stated_when(seconds: float) -> str:
+    """The local time `seconds` from now, as the owner reads it: 08:15, or 08:15 on 22 November when that is not
+    today."""
+    now = _retry_wall_clock()
+    today, then = datetime.fromtimestamp(now), datetime.fromtimestamp(now + seconds)
+    return f"{then:%H:%M}" if then.date() == today.date() else f"{then:%H:%M} on {then.day} {then:%B}"
+
+
+def _reask_too_early(error: Any, pause: float) -> bool:
+    """DREAM-632 (Codex 14a): the fixed re-ask would come before the provider said to come back. A turn that
+    does not sit a stated wait out (a scoped ask, an advisor's) reports the refusal instead of asking early."""
+    seconds, _ = _stated_wait(error)
+    return seconds is not None and seconds > pause
+
+
+def _stated_wait(error: Any) -> tuple[float | None, str]:
+    """DREAM-600: what a refusal said about waiting. (seconds, "") when the provider stated a wait Dream can
+    follow; (None, "") when it stated none, or one that is already over; (None, a sentence naming the value) when
+    what it stated cannot be believed."""
+    stated = getattr(error, "retry_after", None)
+    if isinstance(stated, bool) or not isinstance(stated, (int, float)):
+        return None, ""
+    if 0 <= stated <= _RETRY_AFTER_BELIEVED_S:        # never true of a NaN
+        return (float(stated), "") if stated > 0 else (None, "")
+    if getattr(error, "limit", False) and math.isfinite(stated) and stated > 0:
+        # DREAM-604: a usage limit that resets more than a day away (a weekly one) is named by its time, not in
+        # seconds. A time too far off to be a date falls through to the sentence below.
+        try:
+            return None, (f" (The limit resets at {_stated_when(stated)}. Dream waits by itself only for a reset "
+                          "within 24 hours, so it did not wait for this one.)")
+        except (OverflowError, OSError, ValueError):
+            pass
+    said = f"{stated:,.0f}" if math.isfinite(stated) and abs(stated) >= 1 else f"{stated:g}"
+    return None, (f" (The provider also said to wait {said} seconds. Dream only follows a stated wait between "
+                  "0 seconds and 24 hours, so it did not wait for this one.)")
+
+
+def _stated_wait_notice(label: str, seconds: float, limit: bool = False) -> str:
+    """DREAM-600: what the owner is told before such a wait: when Dream asks again, in local time (with the date
+    when that is not today), and about how long that is. DREAM-604: `limit` says the wait is for a usage limit to
+    reset, and the notice says so."""
+    when = _stated_when(seconds)
+    if seconds < 60:
+        parts = [(max(1, math.ceil(seconds)), "second")]
+    else:
+        hours, minutes = divmod(round(seconds / 60), 60)
+        parts = [(hours, "hour"), (minutes, "minute")]
+    about = " ".join(f"{n} {unit}{'' if n == 1 else 's'}" for n, unit in parts if n)
+    if limit:
+        return (f"{label} says this account's usage limit is reached and resets at {when} (about {about}). "
+                "Dream will carry on then; press Stop to cancel.")
+    return (f"{label} asked Dream to wait until {when} (about {about}). Dream will try again then; "
+            "press Stop to cancel.")
+
+
+async def _wait_stated(seconds: float, pause: Callable[[float], Any]) -> None:
+    """DREAM-600: wait the `seconds` a provider stated. `pause` is the caller's own interruptible sleep, so a Stop
+    ends the wait at once. Slept in slices and measured after each on the clock of time that passed
+    (_retry_elapsed), so a machine that was suspended for part of the wait asks when the stated time is over, not
+    that much later. DREAM-613: the wall clock is not read here. It used to end the wait as well, so a wall clock
+    stepped forward (a time sync) cut a stated wait short, and with it the margin after a usage limit's reset."""
+    end = _retry_elapsed() + seconds
+    while (left := end - _retry_elapsed()) > 0:
+        await pause(min(left, _RETRY_AFTER_SLICE_S))
+
+
 _DONE = object()
+
+
+def _response_json(response):
+    """Decode a response without treating unreadable bytes as a completed rejection."""
+    from ..inference_coordination import StreamProtocolError
+    try:
+        return response.json()
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise StreamProtocolError("Request failed: Unreadable JSON response; no collected tool calls ran. "
+                                  "The request was not replayed.") from exc
 
 
 def _sse_chunk(line: str):
     """One line of an SSE body as the JSON object its `data:` carries; None for any other line (blank, a comment,
-    invalid JSON) and _DONE for the `data: [DONE]` sentinel."""
+    metadata) and _DONE for the `data: [DONE]` sentinel. Malformed data fails closed."""
     if not line.startswith("data:"):
         return None
     data = line[5:].strip()
@@ -820,8 +1272,10 @@ def _sse_chunk(line: str):
         return _DONE
     try:
         return json.loads(data)
-    except json.JSONDecodeError:
-        return None
+    except (ValueError, RecursionError) as exc:
+        from ..inference_coordination import StreamProtocolError
+        raise StreamProtocolError("Unreadable JSON response chunk; no collected tool calls ran. "
+                                  "The request was not replayed.") from exc
 
 
 class _StreamedReply:
@@ -837,6 +1291,7 @@ class _StreamedReply:
     _accept_stream_cut alone."""
 
     def __init__(self, *, text_repetition: bool = False) -> None:
+        self.provider_items: dict = {}
         self.text_parts: list[str] = []
         self.reasoning_parts: list[str] = []
         self.tool_calls: dict[int, dict[str, str]] = {}
@@ -849,6 +1304,8 @@ class _StreamedReply:
     def take(self, delta: dict[str, Any], *, finished: bool = False) -> RepetitionCut | None:
         """`finished`: the server has given this reply a finish_reason (this chunk's included). From then on the
         reply's own ending decides everything, as before DREAM-249: nothing is cut, whatever repeats."""
+        if isinstance(delta.get("_provider"), dict):
+            self.provider_items = deepcopy(delta["_provider"])
         if finished:
             self._text_repeats = None
         if self._text_repeats is not None:
@@ -921,14 +1378,33 @@ class _StreamedReply:
         sends a tool-call reply), the reasoning when any, the tool calls in index order with the ids the server gave
         (a missing id is filled in by the caller, as for a plain body)."""
         text = "".join(self.text_parts)
-        msg: dict[str, Any] = {"role": "assistant", "content": text or None}
+        # DREAM-463: a tool-only reply used to set content None; a strict local server (MachX) rejects null
+        # content ("each message needs string role and string/array content"), and the bad message then
+        # broke every later turn. "" is valid on OpenAI and MachX alike, with or without tool_calls.
+        msg: dict[str, Any] = {"role": "assistant", "content": text or ""}
         if self.reasoning_parts:
             msg["reasoning_content"] = "".join(self.reasoning_parts)
         if self.tool_calls:
             msg["tool_calls"] = [{"id": c["id"], "type": "function",
                                   "function": {"name": c["name"], "arguments": c["args"]}}
                                  for _, c in sorted(self.tool_calls.items())]
+        if self.provider_items:
+            msg["_provider"] = deepcopy(self.provider_items)
         return msg
+
+
+def _wire_safe(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """DREAM-463: never send a message a strict OpenAI-compatible server rejects. Each message must have a string
+    role and string/array content; a tool-only assistant turn (content None) otherwise 400s MachX and then breaks
+    every later turn. Coerce None content to "" and a non-string role to str; leave valid messages untouched."""
+    safe = []
+    for m in messages:
+        content, role = m.get("content"), m.get("role")
+        if content is None or not isinstance(role, str):
+            m = {**m, "role": role if isinstance(role, str) else str(role or "user"),
+                 "content": "" if content is None else content}
+        safe.append(m)
+    return safe
 
 
 class _DeltaCoalescer:
@@ -964,6 +1440,19 @@ class _DeltaCoalescer:
         self.last = self.clock()
 
 
+_CUT_REPLY_KEPT = 2_000        # DREAM-775: characters of a cut-off reply the history keeps
+
+
+def _cut_reply_kept(full: str, subtype: str) -> str:
+    """DREAM-775: what the history keeps of a reply that ended at the output ceiling ("length") or was stopped for
+    repeating itself ("repetition") with no completed tool call: its first _CUT_REPLY_KEPT characters and a note."""
+    why = "ran to the output limit" if subtype == "length" else "kept repeating itself and was stopped"
+    note = f"[Dream: this reply {why} without finishing; nothing in it ran"
+    if len(full) <= _CUT_REPLY_KEPT:
+        return (full + "\n\n" if full else "") + note + ".]"
+    return full[:_CUT_REPLY_KEPT] + f"\n\n{note}; its other {len(full) - _CUT_REPLY_KEPT:,} characters are not kept here.]"
+
+
 def _parse_tool_args(raw: str | None) -> tuple[dict[str, Any], str | None]:
     """Tool-call arguments, plus a message if they could not be parsed.
 
@@ -981,11 +1470,13 @@ def _parse_tool_args(raw: str | None) -> tuple[dict[str, Any], str | None]:
         return {}, None
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError as e:
+    except (ValueError, TypeError, RecursionError) as e:
+        reason = (f"{e.msg} at position {e.pos}" if isinstance(e, json.JSONDecodeError)
+                  else "arguments exceed JSON parser limits or have an invalid type")
         return {}, (
             f"Your tool-call arguments were not valid JSON and could not be used "
-            f"({e.msg} at position {e.pos}). Nothing ran. This is what you sent:\n"
-            f"{_clamp(raw, 600)}\n"
+            f"({reason}). Nothing ran. This is what you sent:\n"
+            f"{_clamp(raw, 600) if isinstance(raw, str) else '(non-text arguments)'}\n"
             f"Re-send the call with complete, valid JSON. If it was cut off "
             f"mid-object, the arguments were too long — pass less in one call."
         )
@@ -1024,7 +1515,7 @@ def _abandoned_starts(calls: list[dict[str, str]]) -> dict[int, int]:
     for c in calls:
         try:
             a = json.loads(c.get("args") or "{}")
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             a = None
         parsed.append(a if isinstance(a, dict) else None)
     found: dict[int, int] = {}
@@ -1056,6 +1547,20 @@ def _clamp(text: str, cap: int) -> str:
     return f"{text[:cap]}\n\n[... {len(text) - cap} chars elided]"
 
 
+def _clamp_ends(text: str, cap: int) -> str:
+    """DREAM-524: a command's output cut to `cap` characters keeps its START and its END. The end of a long
+    build or test log is where the error and the summary are; _clamp kept only the first `cap` characters, so
+    the model saw a log's opening and re-ran the command to learn how it ended. A third from the start, the
+    rest from the end, and one line in between saying how much is missing and how to read it."""
+    if len(text) <= cap:
+        return text
+    head = cap // 3
+    tail = cap - head
+    return (f"{text[:head]}\n\n[... {len(text) - cap} chars of output elided here; the start and the end are "
+            "shown. To read the middle, filter the command's output (grep, head, tail) or write it to a file "
+            f"and read parts of it.]\n\n{text[len(text) - tail:]}")
+
+
 def _stub_args(args: str, head: int = 0) -> str:
     """A tool call's arguments with every long value cut and every short one
     (a path, a name, a flag) kept, so a stubbed write_file still says WHICH file
@@ -1063,7 +1568,7 @@ def _stub_args(args: str, head: int = 0) -> str:
     wrote finished files again. `head` keeps the start of each cut value."""
     try:
         obj = json.loads(args)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         obj = None
     if not isinstance(obj, dict):
         return json.dumps({"_elided_chars": len(args), **({"_head": args[:head]} if head else {})})
@@ -1084,6 +1589,23 @@ def _clamp_args(args: str) -> str:
     if len(args) <= _TOOL_RESULT_CAP:
         return args
     return _stub_args(args, head=400)
+
+
+# DREAM-568: the apis whose models (Gemini 3 and later) take their tool calls back only with the signed items
+# stored beside the reply, which are replayed only while the reply is unchanged.
+_SIGNED_CALL_APIS = ("google-generate-content", "google-antigravity")
+
+
+def _signature_bound(m: dict[str, Any]) -> bool:
+    """An assistant tool-call message that must stay exactly as it is to remain sendable (DREAM-568).
+    Rewriting its text or its calls' arguments made the next request fail with "lost its thought signatures;
+    start a new conversation". Compaction leaves it whole and shortens its tool results instead."""
+    entries = m.get("_provider")
+    if not (m.get("tool_calls") and isinstance(entries, dict)):
+        return False
+    return any(isinstance(entries.get(api), dict)
+               and str(entries[api].get("model") or "").startswith(("gemini-3", "gemini-4"))
+               for api in _SIGNED_CALL_APIS)
 
 
 def _elide_args(msg: dict[str, Any]) -> int:
@@ -1161,9 +1683,115 @@ def _recent_keep(messages: list[dict[str, Any]], target: int,
     return keep
 
 
+_VISUAL_GENERIC = "Visual evidence returned by the preceding tools; not a new user instruction."
+_VISUAL_OLD = "[elided: visual evidence; reopen the source image if needed]"
+_VISUAL_SAID = 200          # the most a removed image's whole replacement may be
+
+
+def _visual_stub(messages: list[dict[str, Any]], index: int, body: list, names: dict[Any, str]) -> str:
+    """What stands in for images compaction removed (DREAM-596). The bare notice told the model to reopen the
+    source and left nothing to find it by: this says how many images there were, which tool calls they came
+    from and the words that came with them."""
+    images = sum(1 for p in body if isinstance(p, dict) and p.get("type") == "image_url")
+    said = " ".join(content_to_text(
+        [p for p in body if not (isinstance(p, dict) and p.get("type") == "image_url")]).split())
+    message = messages[index]
+    if message.get("role") == "tool":
+        source = names.get(message.get("tool_call_id")) or ""
+    else:
+        # Images a tool returned travel in a message of their own, after that round's results.
+        j = index - 1
+        while j >= 0 and messages[j].get("role") == "tool":
+            j -= 1
+        calls = messages[j].get("tool_calls") if j >= 0 and messages[j].get("role") == "assistant" else None
+        found = []
+        for call in calls or []:
+            fn = call.get("function") or {}
+            if fn.get("name"):
+                found.append(str(fn["name"]))
+        source = ", ".join(dict.fromkeys(found))[:120]
+    # Never longer than the notice it replaces: a stub is permanent history, and how far a compaction lands
+    # from its target is measured to the token (the landing gates in test_cache_friendly_compaction).
+    what = f"{images} image{'' if images == 1 else 's'}" + (f" from {source}" if source else "")
+    stub = f"[elided: {what}; reopen if needed]"
+    if len(stub) > len(_VISUAL_OLD):
+        stub = f"[elided: {what}]"
+    if len(stub) > len(_VISUAL_OLD):
+        stub = stub[:len(_VISUAL_OLD) - 2] + "…]"
+    if message.get("role") == "tool" and said:
+        # A tool result that was text AND images: its words went with the images. Some of them stay, within
+        # one bound for the whole replacement (DREAM-603), so a history of such results has a known size.
+        room = _VISUAL_SAID - len(stub) - len(" It came with: ")
+        if room >= 20:
+            stub += f" It came with: {said[:room]}"
+    return stub
+
+
+_LAST_RESULT_FLOOR = 600           # DREAM-614: was 1,500; a request refused for want of 900 characters ended the turn
+# What _fit_last_result leaves in a result it cut: found again when the same result has to be cut further.
+_FITTED = re.compile(
+    r"(?P<head>.*?)\n\n\[\.\.\. (?P<cut>[\d,]+) chars of this result did not fit this model's window and were "
+    r"cut here; .*?(?: — note #(?P<note>\d+)\]| \.\.\.\])\n\n(?P<tail>.*)\Z", re.S)
+
+
+def _fit_last_result(messages: list[dict[str, Any]], target: int, names: dict[Any, str], on_elide: Any,
+                     size: Callable[[list[dict[str, Any]]], int]) -> int:
+    """DREAM-596: everything older is already stubbed and the request still does not fit, because the newest
+    tool result alone is larger than the room. Sent as it was, the request was refused and the turn ended
+    there. The result keeps its start and its end (the end of a log is where the error is), cut in steps
+    until the request fits, and says plainly what was cut."""
+    last = messages[-1]
+    shown = last.get("content")
+    if not isinstance(shown, str) or shown.startswith(_ELIDED):
+        return 0
+    # DREAM-614: a result this function already cut is cut FURTHER, not treated as a new result. Its start and its
+    # end are what is left of the original, its note is the original's, and what is missing is counted from the
+    # original. (A second pass saved the excerpt as a new note and pointed at that: the way back to the whole
+    # result was lost.)
+    again = _FITTED.match(shown)
+    if again:
+        front, back = again.group("head"), again.group("tail")
+        whole = len(front) + len(back) + int(again.group("cut").replace(",", ""))
+        saved = int(again.group("note")) if again.group("note") else None
+    else:
+        front = back = shown
+        whole, saved = len(shown), None
+    kept = len(front) + len(back) if again else len(shown)
+    if kept <= _LAST_RESULT_FLOOR:
+        return 0
+    what = f"{names.get(last.get('tool_call_id'), 'tool')} result"
+
+    def cut_to(room: int, note: Any) -> str:
+        head = min(room // 3, len(front))
+        tail = min(room - head, len(back))
+        return (front[:head] + f"\n\n[... {whole - head - tail:,} chars of this result did not fit this model's window "
+                "and were cut here; its start and end are shown. If the call only reads, ask for less at a time; do "
+                "not repeat a call that changes something"
+                + (f" — note #{note}]" if note is not None else " ...]") + "\n\n" + back[len(back) - tail:])
+
+    room, cut, noted = kept, 0, again is not None
+    for _ in range(8):
+        over = size(messages) - target
+        if over <= 0 or room <= _LAST_RESULT_FLOOR:
+            break
+        room = max(_LAST_RESULT_FLOOR, room - max(over * 4 + 200, room // 4))
+        # Priced before anything is decided, with the longest note id it could get: only a candidate that is
+        # shorter than what is there is used, and only then is the result saved to a note.
+        if len(cut_to(room, saved if noted else 10 ** 12)) >= len(last["content"]):
+            break
+        if not noted:
+            noted = True
+            if on_elide is not None:
+                saved, _ = on_elide(what, shown, _turn_of(messages, len(messages) - 1))
+        last["content"] = cut_to(room, saved)
+        cut = 1
+    return cut
+
+
 def _elide_pass(
     messages: list[dict[str, Any]], target: int, keep: set[int], names: dict[Any, str],
     on_elide: Any = None, size: Callable[[list[dict[str, Any]]], int] = _est_tokens,
+    msg_size: "Callable[[dict[str, Any]], int] | None" = None,
 ) -> int:
     """Stub message bodies outside `keep` until `size` of the history fits `target`.
 
@@ -1172,23 +1800,39 @@ def _elide_pass(
     (the cap, or no store). The stub names that id, so the content stays one
     `read_notes` away instead of gone."""
     elided = 0
+    # DREAM-497 (Astra #6): keep a running size and adjust it per elision instead of re-summing the whole history
+    # on every message visited (that was O(n^2) on long sessions). With msg_size, `current` tracks size(messages)
+    # exactly; without it the fallback re-sums, so a caller that passes no msg_size is unaffected.
+    current = size(messages)
+    def fits() -> bool:
+        return (current if msg_size is not None else size(messages)) <= target
     # Tool results are the bulk, then the arguments of the calls that produced
     # them (a write_file body lives THERE, not in any content field), then older
     # user/assistant prose.
-    for roles in (("tool",), ("assistant",), ("assistant", "user")):
-        args_pass = roles == ("assistant",)
+    # DREAM-518: the model's own prose goes before the owner's words do -- one pass each, not the two together
+    # oldest first, which stubbed the task statement while twelve long reports stayed.
+    for roles, args_pass in ((("tool",), False), (("assistant",), True), (("assistant",), False),
+                             (("user",), False)):
         for i, m in enumerate(messages):
-            if size(messages) <= target:
+            if fits():
                 return elided
             if i in keep or m.get("role") not in roles:
                 continue
+            if m.get("role") == "assistant" and _signature_bound(m):
+                continue      # DREAM-568: left whole; its tool results were shortened in the first pass
             if args_pass:
+                before = msg_size(m) if msg_size is not None else 0
                 elided += _elide_args(m)
+                if msg_size is not None:
+                    current -= before - msg_size(m)
                 continue
             body = m.get("content") or ""
             if isinstance(body, list):
                 if any(p.get("type") == "image_url" for p in body if isinstance(p, dict)):
-                    m["content"] = "[elided: visual evidence; reopen the source image if needed]"
+                    before = msg_size(m) if msg_size is not None else 0
+                    m["content"] = _visual_stub(messages, i, body, names)
+                    if msg_size is not None:
+                        current -= before - msg_size(m)
                     elided += 1
                     continue
                 body = content_to_text(body)
@@ -1208,16 +1852,27 @@ def _elide_pass(
                 stub += f" — not saved ({why})]"
             else:
                 stub += "]"
+            if m["role"] == "user" and len(body) > _STUB_HEAD + 400:
+                # DREAM-518: the owner's words are what the work is for. A bare stub tells the model nothing of
+                # what it was asked, so their opening stays in view; the rest is one read_notes away.
+                stub += "\nIt began: " + body[:_STUB_HEAD].rstrip() + " …"
             # The id tag is what `snip` names; a stub without it is unreachable.
             tag = _MSG_ID_RE.search(body) if m["role"] == "user" else None
             if tag:
                 stub += f"\n\n[id:{tag.group(1)}]"
+            before = msg_size(m) if msg_size is not None else 0
             m["content"] = stub
+            if msg_size is not None:
+                current -= before - msg_size(m)
             elided += 1
     return elided
 
 
 _MSG_ID_RE = re.compile(r"\[id:(m\d{4})\]\s*$")
+_STUB_HEAD = 600      # DREAM-518: characters of an owner message left in view when the rest is stubbed
+# DREAM-552: the exact opening of a stubbed owner message that kept its beginning, as _elide_pass writes it.
+_OWN_USER_STUB = re.compile(r"\[elided: user message, \d+ chars(?: — note #[^\]\n]+\]| — not saved \([^\n]*\)\]|\])"
+                            r"\nIt began: ")
 # How a note Dream writes opens (DREAM-127): "[Dream] ", "[Dream progress guard]", "[Dream, not from ..."; not "[Dreamy]".
 _DREAM_OPENING = re.compile(r"\[Dream[\] ,]")
 
@@ -1237,7 +1892,7 @@ def _turn_of(messages: list[dict[str, Any]], i: int) -> str:
     for rng in (range(i, -1, -1), range(i + 1, len(messages))):
         for j in rng:  # backwards first: a result answers the turn before it
             m = messages[j]
-            if m.get("role") == "user":
+            if m.get("role") == "user" and m.get("name") != "dream_project_context":      # DREAM-614
                 tag = _MSG_ID_RE.search(str(m.get("content") or ""))
                 if tag:
                     return tag.group(1)
@@ -1245,6 +1900,9 @@ def _turn_of(messages: list[dict[str, Any]], i: int) -> str:
 # `snip` is offered from this many user messages on: a fresh conversation has
 # nothing worth removing, and a first request should not pay for the schema.
 _SNIP_FROM_TURN = 3
+# DREAM-573: on a hosted engine with at least this window, `snip` is offered from the first request instead, so
+# the tool list -- the start of every request -- never changes and the engine's prefix cache survives.
+_SNIP_FROM_START_WINDOW = 65536
 
 # Tools that CHANGE something, as opposed to looking at something. Used to notice a
 # turn that is investigating without converging: live 2026-09-20, a session ran 114
@@ -1306,7 +1964,7 @@ def _bound_context():
 
 def _read_only_call(name: str, arguments: str | None) -> bool:
     """A look, not a change (fix #17): a policy READONLY tool (read_file, grep, list_dir, eval_js,
-    see, ...), save_screenshot (it writes only its capture), or run_bash with a command
+    view_image, ...), save_screenshot (it writes only its capture), or run_bash with a command
     policy.shell_read_only classifies as reads."""
     canonical = _TOOL_ALIASES.get(name.lower(), name)
     short = canonical.removeprefix(f"mcp__{config.MCP_SERVER_NAME}__")
@@ -1318,10 +1976,36 @@ def _read_only_call(name: str, arguments: str | None) -> bool:
     return bad is None and policy.shell_read_only(str(args.get("command") or ""))
 
 
+# DREAM-471: tools safe to run CONCURRENTLY. "Read-only w.r.t. the world" (policy READONLY) is NOT enough -- many
+# READONLY tools drive a SHARED in-process resource (the one Studio/preview frame: eval_js, show_html, the
+# screenshots; the one live Blender scene: blender__get_*; the UI cards; the memory store), so running them at once
+# can reorder effects on that shared thing. Only genuinely INDEPENDENT reads -- the filesystem, independent
+# subprocess/network reads -- may be batched. This is an allowlist (fail-safe: anything unlisted stays sequential).
+_PARALLEL_READ_TOOLS = frozenset({
+    "read_file", "Read", "grep", "Grep", "list_dir", "LS", "glob", "Glob", "project_outline",
+    "github_list_repos", "github_get_tree", "github_read_file",
+    "web_search", "read_url", "image_search",
+})
+
+
+def _parallel_read_safe(name: str, arguments: str | None) -> bool:
+    """Whether a call may run its handler concurrently with other reads: an independent read only (allowlisted
+    filesystem/subprocess/network reads, or a read-only run_bash). Shared-frame, Blender, memory-store and UI
+    tools -- even when policy-READONLY -- are deliberately excluded so batching can never reorder their effects."""
+    canonical = _TOOL_ALIASES.get(name.lower(), name)
+    short = canonical.removeprefix(f"mcp__{config.MCP_SERVER_NAME}__")
+    if short in _PARALLEL_READ_TOOLS:
+        return True
+    if short in {"run_bash", "bash", "Bash"}:
+        a, bad = _parse_tool_args(arguments)
+        return bad is None and policy.shell_read_only(str(a.get("command") or ""))
+    return False
+
+
 # Providers whose server takes requests concurrently. MachX is a single-flight
 # engine: two subagents there would queue on the server and share one KV cache,
 # so its `task` calls stay serial.
-_CONCURRENT_PROVIDERS = frozenset({"openai", "xai"})
+_CONCURRENT_PROVIDERS = frozenset({"anthropic", "codex", "grok", "gemini", "antigravity", "copilot", "openai", "xai"})
 
 
 def concurrent_provider(provider) -> bool:
@@ -1330,6 +2014,10 @@ def concurrent_provider(provider) -> bool:
     `task` tool follow one source (DREAM-197's gate, round 3)."""
     if getattr(provider, "key", "") not in _CONCURRENT_PROVIDERS:
         return False
+    # Subscription transports may use a local gateway; they still own separate
+    # cloud requests. Generic compatible endpoints can be single-flight locals.
+    if provider.key not in {'openai', 'xai'}:
+        return True
     from urllib.parse import urlsplit
 
     try:  # the stdlib, not a hand-rolled split: `http://user:pw@localhost/`
@@ -1344,7 +2032,8 @@ def concurrent_provider(provider) -> bool:
 
 def _compact_messages(messages: list[dict[str, Any]], target: int, on_elide: Any = None, *,
                       size: Callable[[list[dict[str, Any]]], int] = _est_tokens,
-                      msg_size: Callable[[dict[str, Any]], int] | None = None) -> int:
+                      msg_size: Callable[[dict[str, Any]], int] | None = None,
+                      protect: Callable[[dict[str, Any]], bool] | None = None) -> int:
     """Shrink `messages` in place toward `target` tokens; return how many were
     elided. `size`/`msg_size` measure the history and one message: chars/4 by
     default, the server-calibrated size for the lead (Dream fix #65).
@@ -1365,6 +2054,8 @@ def _compact_messages(messages: list[dict[str, Any]], target: int, on_elide: Any
     elided = 0
     last_task = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=0)
     for m in messages[:last_task]:
+        if protect is not None and protect(m):
+            continue
         if m.pop("reasoning_content", None):
             elided += 1
     # Verifier carry-over is optional background, not a conversational answer.
@@ -1372,6 +2063,8 @@ def _compact_messages(messages: list[dict[str, Any]], target: int, on_elide: Any
     # of a stub. Existing working notes can retain its bounded provenance.
     for i in range(len(messages) - 1, -1, -1):
         message = messages[i]
+        if protect is not None and protect(message):
+            continue
         if (message.get("role") == "assistant" and message.get("name") in {"dream_verifier_report", "dream_council_context"}
                 and not message.get("tool_calls")):
             council = message.get('name') == 'dream_council_context'
@@ -1381,14 +2074,36 @@ def _compact_messages(messages: list[dict[str, Any]], target: int, on_elide: Any
             elided += 1
     names = {tc.get("id"): (tc.get("function") or {}).get("name") or "tool"
              for m in messages for tc in (m.get("tool_calls") or [])}
+    # DREAM-597: the saved project context is a message of its own beside the owner's; it is neither the last
+    # request nor the first, so the handoff or request next to it keeps the place it had.
     last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"
-                     and m.get("name") not in {"dream_visual_evidence", "dream_recovery_instruction"}),
+                     and m.get("name") not in {"dream_visual_evidence", "dream_recovery_instruction",
+                                               "dream_project_context"}),
                     default=None)
+
+    # DREAM-518: the first thing the owner asked is the task the rest of the conversation serves. It is kept whole
+    # unless it alone would take a quarter of the budget (a pasted document), when it is stubbed like any other
+    # with its opening left in view.
+    first_owner = next((i for i, m in enumerate(messages) if m.get("role") == "user"
+                        and m.get("name") not in {"dream_visual_evidence", "dream_recovery_instruction",
+                                                  "dream_project_context"}
+                        and not _is_dream_note(m)), None)
+    if first_owner is not None and (msg_size(messages[first_owner]) if msg_size is not None
+                                    else _msg_chars(messages[first_owner]) // 4) > target // 4:
+        first_owner = None
 
     def base_keep() -> set[int]:
         k = {0}
+        if first_owner is not None:
+            k.add(first_owner)
+        if protect is not None:
+            k.update(i for i, message in enumerate(messages) if protect(message))
         k.update(i for i, m in enumerate(messages) if m.get('role') == 'user'
                  and m.get('name') in {'dream_handoff_user', 'dream_steering_user', 'dream_active_user'})
+        # DREAM-597: the newest saved project context is the one copy the conversation has, and it is not sent
+        # again while it is here: kept whole. A copy it replaced goes like any other message.
+        k.update([i for i, m in enumerate(messages) if m.get('role') == 'user'
+                  and m.get('name') == 'dream_project_context'][-1:])
         if last_user is not None:
             k.add(last_user)
         if messages:
@@ -1396,9 +2111,42 @@ def _compact_messages(messages: list[dict[str, Any]], target: int, on_elide: Any
         return k
 
     keep = base_keep() | _recent_keep(messages, target, msg_size)
-    elided += _elide_pass(messages, target, keep, names, on_elide, size)
     if size(messages) > target:
-        elided += _elide_pass(messages, target, base_keep(), names, on_elide, size)
+        # DREAM-518: before any evidence is stubbed, the model's own OLD reasoning in this task goes. It was kept
+        # for every reply after the last owner message, so one long turn kept all of it (108K tokens of 200K in
+        # the reproduction) while 119 of 120 tool results and the task statement were stubbed to make room.
+        # The newest replies keep theirs: that is the thinking the next step builds on.
+        for i, m in enumerate(messages):
+            if (i not in keep and m.get("role") == "assistant" and not (protect is not None and protect(m))
+                    and m.pop("reasoning_content", None)):
+                elided += 1
+    elided += _elide_pass(messages, target, keep, names, on_elide, size, msg_size)
+    if size(messages) > target:
+        elided += _elide_pass(messages, target, base_keep(), names, on_elide, size, msg_size)
+    if size(messages) > target:
+        # DREAM-531: under real pressure the conveniences of DREAM-518 go, because a history that cannot be
+        # brought under the window is refused outright. First the openings kept in stubbed owner messages,
+        # oldest first (each stays nameable by its id and readable through its note); then the pin.
+        def cost(message):
+            return msg_size(message) if msg_size is not None else _msg_chars(message) // 4
+        current, protected = size(messages), base_keep()
+        for i, m in enumerate(messages):
+            if current <= target:
+                break
+            body = m.get("content")
+            # DREAM-552: only a stub Dream itself wrote, and never a protected message. A current owner request
+            # that happened to begin with a copied elision notice was cut down to that notice.
+            if (i not in protected and m.get("role") == "user" and isinstance(body, str)
+                    and _OWN_USER_STUB.match(body)):
+                before, tag = cost(m), _MSG_ID_RE.search(body)
+                m["content"] = body.partition("\nIt began: ")[0] + (f"\n\n[id:{tag.group(1)}]" if tag else "")
+                current -= before - cost(m)
+                elided += 1
+        if size(messages) > target and first_owner is not None:
+            first_owner = None
+            elided += _elide_pass(messages, target, base_keep(), names, on_elide, size, msg_size)
+    if size(messages) > target and messages and messages[-1].get("role") == "tool":
+        elided += _fit_last_result(messages, target, names, on_elide, size)
     return elided
 
 
@@ -1408,6 +2156,60 @@ def _first_sentence(text: str) -> str:
     head = " ".join(str(text or "").split())
     cut = head.find(". ")
     return head[: cut + 1] if cut != -1 else head
+
+
+_TYPED_TEXT_MAX = 20_000        # a longer text is not a slip of typing a value as text; it is left alone
+_WHOLE_NUMBER = re.compile(r"[+-]?[0-9]{1,18}\Z")
+_DECIMAL_NUMBER = re.compile(r"[+-]?[0-9]{1,18}\.[0-9]{1,18}\Z")
+
+
+def _not_json(name: str):
+    raise ValueError(f"{name} is not JSON")       # NaN, Infinity: Python's reader would take them
+
+
+def _typed_text(schema: Any, args: Any) -> Any:
+    """DREAM-784: arguments with a value written as text where the tool's schema takes a number, true/false, a list
+    or an object are returned with that text read as the value it spells: {"minutes": "10"} for a number,
+    {"gated": "true"}, {"run_ids": "[\"a1b2\"]"}. Models do this (live, 2026-11-28: several times in one build),
+    were refused, and sent the same call again correctly: a wasted step each time.
+
+    Only what is unambiguous: a top-level field whose schema names plain types and does NOT accept text; text that is
+    exactly a whole or decimal number, exactly true or false (as JSON or as Python spells them), or real JSON (finite
+    numbers only) that parses to a list or an object where one is wanted; plain spaces at the ends are ignored and
+    nothing else is. Anything else is returned untouched and fails validation as before, and so does anything this
+    cannot read for any reason: reading never raises. The value is still validated after this (ranges, patterns,
+    item types), so nothing is run that a correctly typed call could not run."""
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(args, dict) or not isinstance(props, dict):
+        return args
+    read = None
+    for key, value in args.items():
+        spec = props.get(key)
+        if not isinstance(value, str) or not isinstance(spec, dict) or len(value) > _TYPED_TEXT_MAX:
+            continue
+        wanted = spec.get("type")
+        wanted = wanted if isinstance(wanted, list) else [wanted]
+        if not all(isinstance(kind, str) for kind in wanted) or "string" in wanted:
+            continue                    # text is acceptable there, or the schema's own `type` is not one to act on
+        kinds = set(wanted)
+        text, found, new = value.strip(" "), False, None
+        if kinds & {"array", "object"} and text[:1] in ("[", "{") and text[-1:] in ("]", "}"):
+            try:
+                new = json.loads(text, parse_constant=_not_json)
+                json.dumps(new, allow_nan=False)        # a number too large to be one ("1e999") is not JSON either
+            except Exception:           # not JSON, nested too deeply to read, anything: left as text, refused as before
+                new = None
+            found = (isinstance(new, list) and "array" in kinds) or (isinstance(new, dict) and "object" in kinds)
+        elif "boolean" in kinds and text in ("true", "false", "True", "False"):
+            found, new = True, text.lower() == "true"
+        elif kinds & {"integer", "number"} and _WHOLE_NUMBER.match(text):
+            found, new = True, int(text)
+        elif "number" in kinds and _DECIMAL_NUMBER.match(text):
+            found, new = True, float(text)
+        if found:
+            read = dict(args) if read is None else read
+            read[key] = new
+    return args if read is None else read
 
 
 def _tool_schema(tool: Any) -> dict[str, Any]:
@@ -1433,92 +2235,223 @@ _INVOKE_RE = re.compile(
 _PARAM_RE = re.compile(
     r"<parameter\s+name=[\"']([^\"']+)[\"']([^>]*)>(.*?)</parameter\s*>", re.DOTALL
 )
-_WRAPPER_RE = re.compile(r"</?tool_calls\s*>")
-# A call that was started but never closed — only meaningful once parsing has
-# already come up empty, so anything left is unterminated. Either text form: DeepSeek's <invoke> or Qwen's
-# <tool_call><function=...> (2026-10-12; below). An opening quoted in code (a ``` block or `inline`) is prose.
-_OPEN_INVOKE_RE = re.compile(r"<invoke\s+name=|<tool_call>\s*<function=")
-_QUOTED_CODE_RE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`", re.DOTALL)
-# What a well-formed tool name looks like; anything else that names no tool is a slip (`run_b=`).
-_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
-
-
-def _open_call(text: str) -> bool:
-    return bool(_OPEN_INVOKE_RE.search(_QUOTED_CODE_RE.sub("", text)))
-# Qwen's own form, <tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>. MachX parses it
-# only for a function the request's tools array lists, so a call to a tool this backend deferred (web_search,
-# browse) arrived as text and ended the turn (2026-10-12, Flash-Next). Its values carry no type marker: the
-# tool's schema types them, as the server's parser does.
+# Qwen's own form. Its parameter types come from the registered tool schema.
 _FUNCTION_CALL_RE = re.compile(
     r"<tool_call>\s*<function=([^>\s]+)\s*>(.*?)</function\s*>\s*</tool_call\s*>", re.DOTALL
 )
 _FUNCTION_PARAM_RE = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter\s*>", re.DOTALL)
+_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
+# DREAM-434: names a model uses for one parameter that nests the real fields (see _parse_text_tool_calls).
+_NESTED_ARGUMENT_KEYS = ("arguments", "parameters")
+# Scan quotation boundaries BEFORE accepting a call. Consuming a real call as
+# one unit keeps Markdown in its argument values from changing the prose state.
+_TEXT_CALL_MARKER_RE = re.compile(
+    r"(?P<quoted_line>^(?: {0,3}>| {4}| {0,3}\t)[^\n]*(?:\n|\Z))"
+    r"|(?P<escape>\\[\\`<>~])"
+    r"|(?P<inline>`+)"
+    r"|(?P<invoke><invoke(?=\s|>|$))"
+    r"|(?P<function><tool_call(?=\s|>|$))"
+    r"|(?P<wrapper></?tool_calls\s*>)", re.MULTILINE
+)
+
+
+# Bound adversarial Markdown recovery independently of provider generation or
+# tool execution time. Structured tool calls do not use this fallback parser.
+_TEXT_CALL_MAX_INPUT_CHARS = 2_000_000
+_TEXT_CALL_SCAN_BUDGET = 8_000_000
+_TEXT_CALL_MAX_PASSES = 16
+
+
+class _TextToolCallLimit(ValueError):
+    def __init__(self):
+        super().__init__("Text tool recovery exceeded its parsing budget; no tools from this response ran. "
+                         "Use a smaller response or structured tool calls.")
+
+
+def _text_code_blocks(text: str) -> list[tuple[int, int]]:
+    """CommonMark block spans, with unfinished fences protected through EOF."""
+    from markdown_it import MarkdownIt
+
+    offsets = [0] + [match.end() for match in re.finditer(r"\r\n?|\n", text)]
+    if not offsets or offsets[-1] != len(text):
+        offsets.append(len(text))
+    tokens = MarkdownIt('commonmark', {'html': False}).disable('inline').parse(text)
+    spans = []
+    for token in tokens:
+        if token.type not in {'fence', 'code_block'} or token.map is None:
+            continue
+        first, last = token.map
+        end = offsets[last]
+        if token.type == 'fence':
+            body_lines = token.content.count('\n') + bool(token.content and not token.content.endswith('\n'))
+            # A closed fence has an opening line, body lines, and a closing
+            # line. CommonMark also ends an *unclosed* fence at container exit;
+            # for action recovery, keep its remainder protected until EOF.
+            if last - first <= body_lines + 1:
+                end = len(text)
+        spans.append((offsets[first], end))
+    return spans
+
+
+def _text_call_spans(text: str) -> tuple[list[re.Match[str]], list[tuple[int, int]], bool]:
+    """Resolve quote spans without interpreting Markdown in real arguments.
+
+    Each pass masks only calls the quote-aware scanner identified as genuine.
+    Reparse when that exposes later calls hidden by argument Markdown. Masking
+    is monotonic, capped by both pass count and total characters scanned; a
+    quoted incomplete opener can never consume a later call's closing tag.
+    """
+    if not re.search(r"<invoke(?=\s|>|$)|<tool_call(?=\s|>|$)", text):
+        return [], [], False
+    if len(text) > _TEXT_CALL_MAX_INPUT_CHARS:
+        raise _TextToolCallLimit()
+    masked, seen = list(text), set()
+    budget = _TEXT_CALL_SCAN_BUDGET
+    for _ in range(_TEXT_CALL_MAX_PASSES):
+        budget -= len(text)
+        if budget < 0:
+            raise _TextToolCallLimit()
+        code_blocks = _text_code_blocks(''.join(masked))
+        result = _scan_text_call_spans(text, code_blocks, seen)
+        calls, _, unfinished = result
+        if unfinished:
+            return result
+        new_calls = [match for match in calls if match.span() not in seen]
+        if not new_calls:
+            return result
+        for match in new_calls:
+            seen.add(match.span())
+            for line in re.finditer(r"[^\r\n]+", match.group()):
+                value = line.group()
+                prefix = re.match(r"[ \t]*(?:>[ \t]*)*", value).end()
+                start = match.start() + line.start() + prefix
+                end = match.start() + line.end()
+                # Preserve offsets, indentation and quote prefixes. The
+                # original call/argument bytes remain untouched for execution.
+                masked[start:end] = ['x' if not char.isspace() else char for char in text[start:end]]
+    raise _TextToolCallLimit()
+
+
+def _scan_text_call_spans(text: str, code_blocks: list[tuple[int, int]],
+                          masked_calls: set[tuple[int, int]]
+                          ) -> tuple[list[re.Match[str]], list[tuple[int, int]], bool]:
+    """Find calls outside block/inline code, escapes and quoted lines."""
+    calls, wrappers, wrapper_stack = [], [], []
+    block_index, pos = 0, 0
+    while marker := _TEXT_CALL_MARKER_RE.search(text, pos):
+        while block_index < len(code_blocks) and code_blocks[block_index][1] <= marker.start():
+            block_index += 1
+        if block_index < len(code_blocks) and code_blocks[block_index][0] <= marker.start():
+            pos = code_blocks[block_index][1]
+            continue
+        pos = marker.end()
+        if marker.group('quoted_line') is not None or marker.group('escape') is not None:
+            continue
+        if marker.group('inline') is not None:
+            ticks = marker.group('inline')
+            closing = re.compile(r"(?<!`)" + re.escape(ticks) + r"(?!`)")
+            end = closing.search(text, pos)
+            pos = end.end() if end else len(text)
+        elif marker.group('wrapper') is not None:
+            if marker.group('wrapper').startswith('</'):
+                if wrapper_stack:
+                    opening, call_count = wrapper_stack.pop()
+                    if len(calls) > call_count:
+                        wrappers.extend((opening, marker.span()))
+            else:
+                wrapper_stack.append((marker.span(), len(calls)))
+        else:
+            pattern = _INVOKE_RE if marker.group('invoke') is not None else _FUNCTION_CALL_RE
+            call = pattern.match(text, marker.start())
+            if call is None:
+                return calls, wrappers, True
+            calls.append(call)
+            pos = call.end()
+            if (call.span() not in masked_calls and block_index < len(code_blocks)
+                    and code_blocks[block_index][0] < call.end()):
+                # Argument Markdown changed the downstream block grammar.
+                # Mask this call before classifying anything after it: an
+                # example's opening fence may currently look like its close.
+                break
+    # Do not strip an escaped example's wrappers just because a different
+    # real call appears elsewhere in the reply. Only action containers go.
+    wrappers.extend(span for span, count in wrapper_stack if len(calls) > count)
+    return calls, wrappers, False
+
+
+def _open_call(text: str) -> bool:
+    try:
+        calls, _, unfinished = _text_call_spans(text)
+    except _TextToolCallLimit:
+        # Used for already-truncated replies: never classify an unvalidated
+        # tool-like body as a completed answer.
+        return True
+    return bool(calls) or unfinished
 
 
 def _parse_text_tool_calls(text: str, schemas: Iterable[dict[str, Any]] = ()
                            ) -> tuple[str, list[dict[str, str]]]:
-    """Split a message body into (prose, calls) — calls in the same shape the
-    stream builds, so the loop can't tell where they came from.
+    """Recover complete, unquoted calls in source order without changing prose.
 
-    Only complete `<invoke>…</invoke>` or `<tool_call>…</tool_call>` blocks
-    count: a body cut off mid-call is left alone as prose rather than
-    half-executed. `schemas` types the Qwen form's values."""
-    matches = list(_INVOKE_RE.finditer(text))
-    if not matches:
-        return _parse_function_calls(text, schemas)
-    calls = []
-    for i, m in enumerate(matches):
-        args: dict[str, Any] = {}
-        for name, attrs, raw in (p.groups() for p in _PARAM_RE.finditer(m.group(2))):
-            # `string="true"` is DeepSeek's own marker; without it a non-string
-            # schema field (a bool, an int) would arrive quoted and the handler
-            # would reject it.
-            if "string=" in attrs:
-                args[name] = raw
-            else:
-                try:
-                    args[name] = json.loads(raw)
-                except json.JSONDecodeError:
-                    args[name] = raw
-        calls.append({
-            "id": f"text_{i}",
-            "name": m.group(1),
-            "args": json.dumps(args, ensure_ascii=False),
-        })
-    rest = _INVOKE_RE.sub("", text)
-    return _WRAPPER_RE.sub("", rest).strip(), calls
-
-
-def _parse_function_calls(text: str, schemas: Iterable[dict[str, Any]]) -> tuple[str, list[dict[str, str]]]:
-    """The Qwen form of _parse_text_tool_calls. A parameter the schema says is a
-    string stays one ("2010" is a search, not a number); any other is read as
-    JSON where it parses."""
-    matches = list(_FUNCTION_CALL_RE.finditer(text))
-    if not matches:
+    A response with an unfinished call is returned intact with no executable
+    calls. Lead and worker report that failure rather than dispatching only a
+    complete prefix and silently losing the remainder.
+    """
+    matches, wrappers, unfinished = _text_call_spans(text)
+    if not matches or unfinished:
         return text, []
     props = {s["function"]["name"]: (s["function"].get("parameters") or {}).get("properties") or {}
              for s in schemas}
     calls = []
     for i, m in enumerate(matches):
-        types = props.get(m.group(1), {})
         args: dict[str, Any] = {}
-        for name, raw in (p.groups() for p in _FUNCTION_PARAM_RE.finditer(m.group(2))):
-            raw = raw[1:] if raw.startswith("\n") else raw     # the form puts the value on its own line
-            raw = raw[:-1] if raw.endswith("\n") else raw
-            kind = (types.get(name) or {}).get("type")
-            if "string" in (kind if isinstance(kind, list) else [kind]):
+        if m.re is _INVOKE_RE:
+            params = [(name, raw, "string=" in attrs)
+                      for name, attrs, raw in (p.groups() for p in _PARAM_RE.finditer(m.group(2)))]
+        else:
+            params = []
+            types = props.get(m.group(1), {})
+            for name, raw in (p.groups() for p in _FUNCTION_PARAM_RE.finditer(m.group(2))):
+                raw = raw[1:] if raw.startswith("\n") else raw
+                raw = raw[:-1] if raw.endswith("\n") else raw
+                kind = (types.get(name) or {}).get("type")
+                params.append((name, raw, "string" in (kind if isinstance(kind, list) else [kind])))
+        for name, raw, is_string in params:
+            if is_string:
                 args[name] = raw
             else:
                 try:
                     args[name] = json.loads(raw)
                 except json.JSONDecodeError:
                     args[name] = raw
-        calls.append({
-            "id": f"text_{i}",
-            "name": m.group(1),
-            "args": json.dumps(args, ensure_ascii=False),
-        })
-    return _FUNCTION_CALL_RE.sub("", text).strip(), calls
+                except (ValueError, RecursionError) as exc:
+                    # A resource-limited JSON value is not a string argument.
+                    # Reject the whole recovered batch, including any earlier
+                    # complete calls, while retaining the original response.
+                    raise _TextToolCallLimit() from exc
+        # DREAM-434 (2026-11-14): Qwen3.8-Flash-Next wrote <function=read_file><parameter=arguments>{"path": ...}
+        # -- its JSON call form inside the XML one. MachX found no call in that reply and this recovery passed on
+        # {"arguments": {"path": ...}}, which read_file refused twice ("missing required field path"). A single
+        # nested object under a name the tool does not declare is the call's real arguments.
+        if len(args) == 1:
+            (key, value), = args.items()
+            if (key in _NESTED_ARGUMENT_KEYS and isinstance(value, dict)
+                    and key not in props.get(m.group(1), {})):
+                args = value
+        try:
+            encoded = json.dumps(args, ensure_ascii=False)
+        except (ValueError, RecursionError) as exc:
+            raise _TextToolCallLimit() from exc
+        calls.append({"id": f"text_{i}", "name": m.group(1), "args": encoded})
+    # Only remove recognized action spans; globally replacing XML tags would
+    # corrupt the quoted examples that remain visible beside a genuine call.
+    spans = sorted(wrappers + [m.span() for m in matches])
+    parts, pos = [], 0
+    for start, end in spans:
+        parts.append(text[pos:start])
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts).rstrip(), calls
 
 
 class OpenAICompatBackend(Backend):
@@ -1537,9 +2470,21 @@ class OpenAICompatBackend(Backend):
         profile: RuntimeProfile | None = None,
         provider_metadata: dict[str, Any] | None = None,
         worker_streaming: bool = False,
+        worker_messaging: bool = False,
         discovery_mode: Any = None,
+        ask_tools: frozenset[str] = frozenset(),
+        transport: Transport | None = None,
+        http_request_limit: int | None = None,
     ) -> None:
+        if http_request_limit is not None and (type(http_request_limit) is not int or http_request_limit < 1):
+            raise ValueError('http_request_limit must be a positive integer or None')
+        # One-shot callers bound retries and continuations; ordinary chat retains
+        # its existing retry policy. Count attempts before handing off transport.
+        self._http_request_limit = http_request_limit
+        self._http_requests_started = 0
+        self._action_mode = None  # Explicit opt-in; ordinary sessions retain their existing behavior.
         self.provider = provider
+        self._transport = transport
         self.provider_label = provider.label
         # DREAM-190: whether workers' requests are streamed so a view can show their words as they come (the Engine
         # sets it for a session with a view); off, every worker request is one plain reply. A server that refuses
@@ -1568,17 +2513,23 @@ class OpenAICompatBackend(Backend):
         self._lanes_busy = self._lanes_queued = 0
         # DREAM-192: the running workers by run id, for the owner's Stop / Pause / Resume (worker_control).
         self._workers: dict[str, _Worker] = {}
+        self._peer_messaging_enabled = worker_messaging
+        self._peer_scope = None
+        self._peer_tools = self._make_peer_tools() if worker_messaging else {}
         self._foreground_prepared = False
         # A scoped ask (the engine's exit consolidation, DREAM-118): only these tool names are offered
         # and run, and a reply that asks for one tool more than `reply_repeat_limit` times fails before
         # any of its calls run. None = the whole list and no reply guard, as every turn runs.
         self.tool_scope: frozenset[str] | None = None
         self.reply_repeat_limit: int | None = None
+        # DREAM-561: set by the engine for a turn -- how many more tool calls the turn may make (None: no limit).
+        self.tool_allowance: Callable[[], int | None] | None = None
         self._all_tools = list(tools)
         self._configured_multimodal = bool(provider.multimodal)
         self._image_rejection_model: str | None = None
-        self.tools = [t for t in tools if self._offers_see(provider.multimodal) or t.name != "see"]
+        self.tools = [t for t in tools if self._offers_view_image(provider.multimodal) or t.name != "view_image"]
         self.tools_by_name = {t.name: t for t in self.tools}
+        self.tools_by_name.update(self._peer_tools)
         # Subagents the lead can dispatch to via the `task` tool (LocalSubagentSpec
         # keyed by name). None/empty → no `task` tool advertised, behaviour unchanged.
         self._subagents = subagents or None
@@ -1613,6 +2564,8 @@ class OpenAICompatBackend(Backend):
         # names one) and kept for the session; see _init_discovery.
         self._init_discovery(discovery_mode)
         self.permission_cb = permission_cb
+        # DREAM-300: read-only tools that ask anyway (a bot's path-taking readers), on top of the capability gate below.
+        self.ask_tools = frozenset(ask_tools)
         from ...local.settings import read_session_options, read_session_capabilities
         self._local_options = read_session_options(model) if provider.key == "machx" else {}
         self._local_options_model = model
@@ -1628,10 +2581,17 @@ class OpenAICompatBackend(Backend):
         # Context management (DREAM-175): behaviour.context_overflow and friends, read at connect and on every
         # /settings change (apply_context_policy); a local launch's own context_overflow wins for that launch.
         self._context_policy = dict(_CONTEXT_DEFAULTS)
+        self.context_self_edit_allowed = True
+        self.context_self_edit_scope = 'chat'
+        self.context_self_edit_override: bool | None = None
         self._context_overflow = self._local_options.get("context_overflow", "compact")
         self._default_temperature = temperature
         self.temperature = self._local_options.get("temperature", temperature)
         self.messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        # Serializes the LEAD's permission prompts so its concurrently-run read-only calls (parallel reads)
+        # never prompt at once; uncontended (instant) on the ordinary one-call-at-a-time path. A helper's call
+        # never takes it (DREAM-543): each helper's request is raised at once, under its own run.
+        self._tool_permission_lock = asyncio.Lock()
         self._client: httpx.AsyncClient | None = None
         # The owner's switch for vital signs (behaviour.vitals, DREAM-142): read at connect, on by default.
         self.vitals = True
@@ -1698,10 +2658,12 @@ class OpenAICompatBackend(Backend):
         self._warned = False
         self._turn_prompt: str | None = None
         self._turn_start = 1
+        self._turn_called: list[str] = []    # DREAM-531: the lead's tool calls this owner turn, as dispatched
         self._turn_carry: dict = {"steps": [], "latest": "", "corrections": []}
         self._handoff_round: int | None = None   # the round of this turn's last Handoff; -1 = no more this turn
         self._round = 0
         self._sampling = self._build_sampling()
+        self._drop_generic_penalties()
         if self._local_options:
             # Explicit zeros/off values must override both Dream and server defaults.
             self._sampling.pop("repetition_penalty", None)
@@ -1715,6 +2677,10 @@ class OpenAICompatBackend(Backend):
                 self._sampling["enable_thinking"] = self._local_options["thinking"]
         self._effort: str | None = None  # reasoning_effort, when /effort is set
         self._effort_refused_models: set[str | None] = set()
+        # DREAM-640: the model the PROVIDER's last answer named for this conversation's own request, and the
+        # requested name it was said for (a later model change makes it stale, model_identity checks).
+        self.reported_model: str | None = None
+        self.reported_for: str | None = None
         self._turn_changed = self._last_round_failed = False   # DREAM-125: this turn made a change / last round failed
         self._council_context = None
         self._council_notices: list[str] = []
@@ -1755,7 +2721,9 @@ class OpenAICompatBackend(Backend):
         """(index, id) of every tagged user message, in order."""
         out = []
         for i, m in enumerate(self.messages):
-            if m.get("role") != "user":
+            # DREAM-614: the saved project context is not an exchange. A copied "[id:m0001]" at its end
+            # made it one, and a snip then removed the wrong span.
+            if m.get("role") != "user" or m.get("name") == "dream_project_context":
                 continue
             tag = _MSG_ID_RE.search(str(m.get("content") or ""))
             if tag:
@@ -1812,10 +2780,15 @@ class OpenAICompatBackend(Backend):
                 merged[-1][1] = max(merged[-1][1], e)
             else:
                 merged.append([s, e])
+        # DREAM-605: the conversation's one copy of the saved project context is not part of any exchange and
+        # is not sent again while the history has it, so it stays where a snipped span held it.
+        context = next((m for m in reversed(self.messages) if m.get("role") == "user"
+                        and m.get("name") == "dream_project_context"), None)
         removed = 0
         for s, e in reversed(merged):
-            removed += e - s
-            del self.messages[s:e]
+            keep = [m for m in self.messages[s:e] if m is context]
+            removed += e - s - len(keep)
+            self.messages[s:e] = keep
         if removed:
             self._last_prompt_tokens = 0
         return removed
@@ -1861,7 +2834,7 @@ class OpenAICompatBackend(Backend):
             return (f"Not run: this engine keeps one conversation cached ({source}), and a separate "
                     "verifier conversation would evict this one, so the next request would re-read all "
                     "of it. " + ("Check it yourself now with show_html, get_webview_logs, "
-                                 "save_screenshot, see and eval_js." if task else
+                                 "save_screenshot, view_image and eval_js." if task else
                                  "The end-of-turn check is skipped on this engine unless "
                                  "DREAM_SINGLE_SLOT_VERIFIER=continue is set."), bool(task))
         if task:
@@ -1879,9 +2852,15 @@ class OpenAICompatBackend(Backend):
         self._filer_failed = False
         if not self._filing_enabled() or not turn_text.strip():
             return []
-        prompt = ("File what is durable from this turn, or answer NOTHING.\n\n<turn>\n"
-                  + turn_text.strip()[:12000] + "\n</turn>")
-        text, failed = await self._run_subagent("filer", prompt)
+        ask = "File what is durable from this turn, or answer NOTHING."
+        prompt = ask + "\n\n<turn>\n" + turn_text.strip()[:12000] + "\n</turn>"
+        # DREAM-612: a copy made to file inside the lead's own conversation says so (_file_inside). There the
+        # turn's text is left out when the turn is the last thing in that conversation: it is right above.
+        above = getattr(self, "_filing_above", None)
+        if above is None:
+            text, failed = await self._run_subagent("filer", prompt)
+        else:
+            text, failed = await self._run_subagent("filer", ask if above else prompt, continuation=True)
         if failed:
             self._filer_failed = True
             return [Event("system", f"filer: could not run — {text.strip()[:160]}")]
@@ -1910,7 +2889,11 @@ class OpenAICompatBackend(Backend):
     async def prepare_user_turn(self) -> None:
         # Join cancellation before Engine changes the turn's accounting/context.
         if self._idle_work:
-            await self._idle_work.foreground_started(cancel_running=self._coordinator() is None)
+            # DREAM-602: a memory filing in flight gives way to the owner's message (DREAM-612: on any provider).
+            if getattr(self, "_filings_owed", None) is not None and self._idle_work.snapshot().get("running"):
+                await self._filing_gives_way()
+            else:
+                await self._idle_work.foreground_started(cancel_running=self._coordinator() is None)
         status = self.performance_status()
         self._active_performance = dict(status["effective"])
         self._active_performance_mode = status.get("current")
@@ -1937,11 +2920,303 @@ class OpenAICompatBackend(Backend):
 
     def foreground_finished(self) -> None:
         if self._idle_work:
+            if getattr(self, "_filings_owed", None):
+                self._queue_owed()      # DREAM-602: each filing still owed has its place before the queue resumes
             self._idle_work.foreground_finished()
 
     async def close_background(self) -> None:
+        if getattr(self, '_context_maintenance', None) is not None:
+            await self._context_maintenance.close()
         if self._idle_work:
             await self._idle_work.close()
+            # DREAM-602: the closed queue dropped what it held, so nothing is owed past it. A session that is
+            # saved to memory has done its owed filing first (finish_owed_filing).
+            if getattr(self, "_filings_owed", None):
+                self._filings_owed.clear()
+
+    async def finish_owed_filing(self) -> None:
+        """DREAM-602: the Engine calls this when a session that is being saved to memory ends, before the idle
+        queue is closed, and (DREAM-612) before it replaces this backend with another lead. Every filing still owed
+        is done now, oldest first (one in flight is waited for), so none is lost because the owner's messages went
+        first or a Stop came in between. For a session that is not saved, close_background drops what is queued,
+        as it always did."""
+        queue, owed = self._idle_work, getattr(self, "_filings_owed", None)
+        if not queue or owed is None:
+            return
+        queue.idle_grace = 0            # no further message can come, so there is nothing to wait for
+        if not queue.snapshot().get("running"):
+            await queue.foreground_started()    # DREAM-612: its idle timer, if it runs, is not waited out
+        self.foreground_finished()
+        # DREAM-632 (Codex 14a): the clean-up of a Stop pressed just before this drain puts its filing back and
+        # used to hold the queue again; the drain took that for a new Stop, returned, and the close dropped the
+        # filing. While draining, _file_owed does not hold, and a hold that Stop already left is released once.
+        self._draining_owed, released = True, False
+        try:
+            while owed or self._filing_running is not None:
+                state = queue.snapshot()
+                if state.get("closed"):
+                    break
+                if state.get("foreground") and self._filing_running is None and owed and not released:
+                    released = True
+                    self.foreground_finished()
+                    self._queue_owed()
+                    await asyncio.sleep(0.05)
+                    continue
+                if state.get("foreground") or not (state.get("queued") or state.get("running")):
+                    break               # stopped by the owner meanwhile, or it would not take them
+                await asyncio.sleep(0.05)
+        finally:
+            self._draining_owed = False
+
+    # DREAM-612: how far past the shared start of two prompts an engine that keeps one conversation cached still
+    # reuses that cache (MiMo's steps back 2,048 tokens, mimo26_servable). A finished filing estimated at more
+    # than three quarters of that stays in the conversation as Dream's own note, so the owner's next message
+    # extends the cache; a shorter one is dropped and the engine steps back over it.
+    _FILING_STEP_BACK = 1536
+    # DREAM-632 (Codex 14a): how long Dream itself keeps asking an engine whose health check does not answer,
+    # after cutting its own filing for the owner's message, before the message goes the ordinary way.
+    _FILING_HEALTH_WAIT_S = 180.0
+
+    def _owed_filing(self, worker) -> dict | None:
+        """DREAM-602: the record of one filing that is owed until it is done, on any provider (DREAM-612); None
+        where it cannot be watched or the queue is closed (the filing is then queued and handled as it always
+        was). A filing in flight gives way to the owner's next message (_filing_gives_way) and to the owner's
+        Stop, and is done again later from its saved input."""
+        filing = {"wrote": False, "give_way": False, "model": worker.model}
+        try:
+            if self._idle_work.snapshot().get("closed"):
+                return None
+            self._watch_filing(worker, filing)
+        except Exception:
+            return None                 # its writes cannot be watched, so it is never started twice
+        if getattr(self, "_filings_owed", None) is None:
+            self._filings_owed, self._filing_running = deque(), None
+        return filing
+
+    def _watch_filing(self, worker, filing) -> None:
+        """DREAM-602: starting a filing again is only safe while it has changed nothing: memory_append run twice
+        writes twice. So the tools of `worker` (the copy of this backend that runs the filing) that can change
+        something say so as their handler starts (`wrote`). From then on the filing is neither cut nor stopped at
+        a request boundary, and (DREAM-612) the owner's Stop no longer reaches it: it finishes."""
+        def marked(handler):
+            async def call(args):
+                filing["wrote"] = True
+                if worker._interrupts is self._interrupts:
+                    # Its own stop state from here, at the same count, so the requests it still has to make
+                    # are not among those a Stop ends.
+                    worker._interrupts = _InterruptState()
+                    worker._interrupts.generation = self._interrupts.generation
+                return await handler(args)
+            return call
+
+        tools = dict(worker.tools_by_name)
+        for name in worker._subagent_tool_names(self._subagents["filer"]):
+            if not _read_only_call(name, "{}"):
+                tools[name] = copy(tools[name])
+                tools[name].handler = marked(tools[name].handler)
+        worker.tools_by_name = tools
+
+        def pause():
+            # A filing that waits for a request boundary (an engine that cannot be asked whether it is idle)
+            # gives way there, unless it has begun to write.
+            if self._idle_work.snapshot()["foreground"] and not filing["wrote"]:
+                filing["give_way"] = True
+                return True
+            return False
+
+        worker._foreground_pause = pause
+
+    async def _file_inside(self, filing, worker, usage):
+        """DREAM-612: a copy of this backend prepared to do `filing` inside the lead's own conversation, or None
+        where it is done in a conversation of its own, as before.
+
+        An engine that keeps ONE conversation cached (_prompt_cache_slots, fix #71's notion) drops the lead's when
+        it is sent the filer's separate one, and the owner's next message then re-reads the whole conversation: on
+        every filed turn. Inside the conversation -- the lead's system text and tools, its history as it stands
+        now, then the filing instruction (_subagent_loop's continuation, as the verifier's) -- the engine only
+        extends what it has cached. The copy has the history and the context accounting to itself, so the lead's
+        are exactly as they were; only the filer's tools run. What the filing leaves behind is _keep_filing's."""
+        try:
+            slots, _ = self._prompt_cache_slots()
+            if slots != 1 or getattr(self, "_turn_active", False) or self.model != filing["model"]:
+                return None
+            routed = self._role_model("filer")
+            if routed is not None and routed != self.model:
+                served = await self._served_models()
+                if routed in served and len(served) > 1:
+                    return None         # a filer really served apart does not touch the lead's cache
+            inside = copy(self)
+            # DREAM-632 (Codex 14a): message objects of its own. Shared, anything the filing run rewrote in place
+            # (an image the engine refused on the filing request, a result it stubbed) changed the lead's history.
+            own = [dict(m) for m in self.messages]
+            inside.messages = own
+            inside._delegated_usage, inside.turn_timing, inside._idle_work = usage, None, None
+            inside.runtime_meter = worker.runtime_meter     # the filed turn's own, as its separate copy has
+            for name in ("_cal_totals", "_cal_deltas", "_bound_misses", "_templates", "_msg_tokens", "_estimated"):
+                if hasattr(inside, name):                   # what its requests teach stays with the copy
+                    setattr(inside, name, copy(getattr(inside, name)))
+            # ... and the per-message token records, kept by object, follow the copy's own objects.
+            mine = {id(old): new for old, new in zip(self.messages, own)}
+            if isinstance(getattr(inside, "_msg_tokens", None), dict):
+                inside._msg_tokens = {id(mine[k]): (*v[:3], mine[k]) for k, v in inside._msg_tokens.items() if k in mine}
+            if isinstance(getattr(inside, "_estimated", None), dict):
+                inside._estimated = {id(mine[k]): v for k, v in inside._estimated.items() if k in mine}
+            inside._filing_last = self.messages[-1] if self.messages else None
+            self._watch_filing(inside, filing)
+            inside._filing_base = len(inside.messages)
+            inside._filing_above = bool(self.messages) and self.messages[-1] is filing.get("last")
+            return inside
+        except Exception:
+            return None
+
+    def _keep_filing(self, inside) -> None:
+        """DREAM-612: what a filing done inside the lead's conversation leaves there. Nothing, when it was short:
+        the lead's history is exactly as it would have been, and the engine steps back over the filing. One longer
+        than the engine steps back over (_FILING_STEP_BACK) would cost the owner's next message a re-read of the
+        whole conversation if it were dropped, so it stays: the instruction, which says it is Dream's and not from
+        the user, and the filer's rounds, exactly as the engine has them."""
+        base = inside._filing_base
+        tail = inside.messages[base:]
+        try:
+            size = inside._calibrated_size()[1]
+            kept = sum(size(m) for m in tail)
+            long = kept > self._FILING_STEP_BACK
+            # DREAM-632 (Codex 14a): only while the conversation stays under its trigger with it. Kept past that,
+            # the next turn compacts: the re-read that keeping it was meant to save, and history lost for it.
+            window = self._window()
+            long = long and self._fill_bound() + kept <= window * self._trigger_at(window)
+        except Exception:
+            long = False
+        whole = bool(tail) and tail[-1].get("role") == "assistant" and not tail[-1].get("tool_calls")
+        if (long and whole and not getattr(self, "_turn_active", False) and len(self.messages) == base
+                and (not base or self.messages[-1] is getattr(inside, "_filing_last", None))):
+            self.messages.extend(tail)
+
+    def _queue_owed(self) -> None:
+        """DREAM-602: a place in the idle queue for each filing owed, as far as the queue has room. The queue
+        holds a few entries; the list of what is owed holds them all, so none is dropped when the owner sends many
+        messages in a row. Called again when a place frees and when a turn ends."""
+        queue = self._idle_work
+        for _ in range(len(self._filings_owed)):
+            state = queue.snapshot()
+            queued = state.get("queued", 0)
+            if (state.get("closed") or queued >= len(self._filings_owed)
+                    or queued >= getattr(queue, "max_pending", queued + 1)):
+                break
+            if queue.enqueue(self._file_owed, label="Memory filing") is False:
+                break
+
+    async def _file_owed(self) -> None:
+        """DREAM-602: the idle queue's job: the oldest filing still owed, run in the context saved with it. One
+        that gave way before it changed anything goes back to the front, to be done again from its saved input
+        when the engine is next idle; the others wait behind it, so they run oldest first.
+
+        DREAM-612: so does one the owner's Stop ended. Stop ends the request that runs now; it does not cost the
+        memory of a turn that had finished. Nothing more is started until the next turn has finished (or the
+        session is saved), as after a stopped turn."""
+        owed = self._filings_owed
+        if not owed:
+            return
+        filing = self._filing_running = owed.popleft()
+        try:
+            # A copy, so a second attempt starts from the context as it was saved, not as a cut attempt left it.
+            await asyncio.create_task(filing["run"](), context=filing["context"].copy(),
+                                      name="dream-memory-filing")
+        except asyncio.CancelledError:
+            stopped = filing.get("stops") not in (None, self._interrupts.generation)
+            if (filing["give_way"] or stopped) and not filing["wrote"]:
+                owed.appendleft(filing)
+                if (stopped and not filing["give_way"] and hasattr(self._idle_work, "hold")
+                        and not getattr(self, "_draining_owed", False)):
+                    self._idle_work.hold()
+            raise
+        finally:
+            filing["give_way"] = False
+            self._filing_running = None
+            self._queue_owed()
+
+    async def _filing_gives_way(self) -> None:
+        """DREAM-602 (the owner's decision): on a local engine the owner's next message goes first; memory filing
+        never makes it wait, and the filing is done afterwards from its saved input. The filing in flight is cut
+        now -- its HTTP request closed, so the engine is free -- and put back at the front of what is owed.
+
+        Two cases still wait. A filing that has begun to write finishes first, and says so: cut there and started
+        again it would write a memory twice. And a request is closed only on an engine that reports its own work in
+        flight on /health: closing one leaves its lease "uncertain" until the engine says nothing is in flight
+        (ADR-062), and on an engine that cannot say so the owner's message would be refused instead of sent. On
+        such an engine the request in flight is waited for, as before, and the filing then gives way at the request
+        boundary (it used to be dropped there).
+
+        DREAM-612: a provider without a local lease has nothing to settle and serves requests side by side, so
+        nothing waits there. Its filing is cut as it always was, and now stays owed instead of being lost; one
+        that has begun to write is not cut: it goes on beside the owner's turn."""
+        queue, coordinator = self._idle_work, self._coordinator()
+        if coordinator is None:
+            filing = self._filing_running
+            if filing is not None and filing["wrote"]:
+                queue.hold()
+                return
+            if filing is not None:
+                filing["give_way"] = True
+            await queue.foreground_started(cancel_running=True)
+            return
+        generation = self._request_generation()
+        filing, seen = self._filing_running, None
+        if filing is None or not filing["wrote"]:
+            seen = await self._engine_activity(generation)
+            filing = self._filing_running       # the question took a moment: this is what runs now
+        close = (filing is not None and not filing["wrote"] and seen is not None
+                 and seen.kind in ("idle", "busy"))
+        if close:
+            filing["give_way"] = True
+        elif filing is not None and filing["wrote"]:
+            self._lease_notice("Memory filing had begun to write a memory; it finishes first, then your message "
+                               "is sent.")
+        await queue.foreground_started(cancel_running=close)
+        if not close or getattr(coordinator, "capacity", 1) != 1:
+            return
+        # The closed request's lease is cleared here, on the engine's own word, rather than by the owner's
+        # request: that one gives up after _LEASE_WAIT_S, and the owner's message must not be refused because
+        # Dream cut its own filing. An engine that goes on with the closed request is waited for, for as long as
+        # the request would have been waited for before.
+        waiting = silent = None
+
+        def announce(_text):
+            nonlocal waiting
+            if waiting is None:
+                waiting = time.monotonic()
+                self._lease_notice("Memory filing made way for your message; waiting for the local engine to "
+                                   "stop that request…")
+
+        try:
+            while True:
+                seen = await self._settle_lease(coordinator, math.inf, generation, time.monotonic(), announce)
+                if seen is None:
+                    break
+                # DREAM-612: the engine did not answer its health check, or not readably. That can pass, and the
+                # lease is Dream's own to clear: it goes on asking (the owner's request would give up and refuse
+                # the message), says so once, and sends the message when the engine confirms it is idle.
+                if silent is None:
+                    silent = time.monotonic()
+                    self._lease_notice("Memory filing made way for your message; the local engine is not "
+                                       "answering its health check, so Dream keeps asking until it says it is "
+                                       "free…")
+                elif time.monotonic() - silent >= self._FILING_HEALTH_WAIT_S:
+                    # DREAM-632 (Codex 14a): not without end. The message now goes the ordinary way, which waits
+                    # its own bounded time and, if the engine still does not answer, says so in its own words.
+                    self._lease_notice(f"The local engine has not answered its health check for "
+                                       f"{self._FILING_HEALTH_WAIT_S / 60:.0f} minutes; sending your message the "
+                                       "ordinary way now.")
+                    return
+                await self._interruptible_io(lambda: asyncio.sleep(_LEASE_POLL_S), generation=generation)
+        except asyncio.CancelledError:
+            if waiting is not None or silent is not None:
+                self._lease_notice("Stopped by you while waiting; this request was not sent.")
+            raise
+        began = [t for t in (waiting, silent) if t is not None]
+        if began:
+            self._lease_notice(f"The local engine is free after {time.monotonic() - min(began):.0f} s; "
+                               "sending this request.")
 
     async def _finish_filing(self, turn_text: str) -> list[Event]:
         if self._idle_work is None:
@@ -1957,6 +3232,10 @@ class OpenAICompatBackend(Backend):
         worker.turn_timing = None
         worker._idle_work = None
         worker._foreground_pause = lambda: self._idle_work.snapshot()["foreground"]
+        # DREAM-602: this filing can give way to the owner's next message and be done later.
+        filing = self._owed_filing(worker)
+        if filing is not None and self.messages:
+            filing["last"] = self.messages[-1]      # DREAM-612: where the conversation stood when the turn ended
         from ...tools.context import ctx, bind_context
         from dataclasses import replace
         try:
@@ -1969,25 +3248,53 @@ class OpenAICompatBackend(Backend):
 
         async def file_turn():
             started = time.monotonic()
+            # DREAM-602: each attempt reports its own tokens; a cut attempt's were reported when it was cut.
+            usage = worker._delegated_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+            # DREAM-612: the saved context still names the stop count of the turn that queued this filing, and a
+            # Stop aimed at a later turn then ended it before it sent anything. Each attempt answers to the
+            # Stops from its own start on.
+            bound = _REQUEST_INTERRUPTION.set((self._interrupts, self._interrupts.generation))
+            inside = None
             try:
-                events = await worker._run_filer(turn_text)
+                if filing is not None:
+                    filing["stops"] = self._interrupts.generation
+                    inside = await self._file_inside(filing, worker, usage)
+                runner = worker if inside is None else inside
+                events = await runner._run_filer(turn_text)
+                if inside is not None:
+                    if getattr(inside, "_filer_failed", False) and not filing["wrote"]:
+                        # It could not be done inside the conversation (no room left there, say) and has changed
+                        # nothing: it is done in a conversation of its own, as before.
+                        runner = worker
+                        events = await worker._run_filer(turn_text)
+                    else:
+                        self._keep_filing(inside)
                 for event in events:
                     if emit:
                         emit(event)
-                if getattr(worker, "_filer_failed", False):
+                if getattr(runner, "_filer_failed", False):
                     raise RuntimeError("Optional filing failed; see the filing notice")
             finally:
+                _REQUEST_INTERRUPTION.reset(bound)
+                if inside is not None:
+                    inside.messages = []        # the copy is done with; it does not hold the history
                 # A completed response before cancellation still consumed tokens.
                 # Emit once, separately from the already-finalized lead result.
                 if emit:
                     emit(Event("background_usage", {
                         "session_id": origin_session, "turn": origin_turn,
-                        "usage": dict(worker._delegated_usage),
+                        "usage": dict(usage),
                         "duration_s": max(0.0, time.monotonic() - started),
                     }))
 
         with bind_context(context) if context is not None else nullcontext():
-            self._idle_work.enqueue(file_turn, label="Memory filing")
+            if filing is None:
+                self._idle_work.enqueue(file_turn, label="Memory filing")
+            else:
+                from contextvars import copy_context
+                filing.update(run=file_turn, context=copy_context())
+                self._filings_owed.append(filing)
+                self._queue_owed()
         return []
 
     def _turn_text(self, prompt: str) -> str:
@@ -2007,19 +3314,22 @@ class OpenAICompatBackend(Backend):
                      and isinstance(m.get('content'), str) and not _is_dream_note(m)]
             said = [m['content'] for m in active if m.get('role') == 'assistant'
                     and isinstance(m.get('content'), str) and m['content'].strip()]
+            # DREAM-597/605: the saved project context the request used to carry comes LAST. The filer reads the
+            # first 12,000 characters of this; ahead of the reply, long instructions left it none of the reply.
             return ('The user (original request, then corrections in order): ' + '\n\n'.join(asked)
-                    + '\n\nDream: ' + '\n\n'.join(said))
+                    + '\n\nDream: ' + '\n\n'.join(said) + self._after_turn_context())
         said: list[str] = []
         asked = prompt
         for m in reversed(self.messages):
             if (m.get("role") == "user"
-                    and m.get("name") not in {"dream_visual_evidence", "dream_recovery_instruction"}):
+                    and m.get("name") not in {"dream_visual_evidence", "dream_recovery_instruction",
+                                              "dream_project_context"}):
                 asked = str(m.get("content") or prompt)
                 break
             if m.get("role") == "assistant" and isinstance(m.get("content"), str) and m["content"].strip():
                 said.append(m["content"].strip())
         said.reverse()
-        return "The user: " + asked.strip() + "\n\nDream: " + "\n\n".join(said)
+        return "The user: " + asked.strip() + "\n\nDream: " + "\n\n".join(said) + self._after_turn_context()
 
     async def _run_verifier_sweep(self) -> list[Event]:
         with self._phase("verification"):
@@ -2031,7 +3341,11 @@ class OpenAICompatBackend(Backend):
         # the existing subagent admission path handles an oversized request.
         current = next((m.get("content") for m in reversed(self.messages)
                         if m.get("role") == "user" and not _is_dream_note(m)
-                        and m.get("name") not in {"dream_visual_evidence", "dream_recovery_instruction"}), None)
+                        and m.get("name") not in {"dream_visual_evidence", "dream_recovery_instruction",
+                                                  "dream_project_context"}), None)
+        # DREAM-597: the saved project context left the owner's message; the verifier still reads it with the request.
+        if isinstance(current, str):
+            current = self._beside_project_context(current)
         scope = {"page": path, "current_user_request": current if isinstance(current, str) else None}
         active_requests = [m['content'] for m in self.messages if m.get('role') == 'user'
                            and m.get('name') in {'dream_active_user', 'dream_steering_user'}
@@ -2048,7 +3362,7 @@ class OpenAICompatBackend(Backend):
             "When active-turn requests are supplied, preserve original requirements unless "
             "a later user correction changes or cancels them. "
             "Load with show_html and read get_webview_logs. Inspect the rendered page with "
-            "save_screenshot and see; use eval_js for the required behavior and named states. "
+            "save_screenshot and view_image; use eval_js for the required behavior and named states. "
             "Cover explicitly requested broad reviews fully. Do not enumerate unrelated "
             "states merely because they are reachable. Stop once the required checks have "
             "evidence; repeat a check only to resolve a concrete uncertainty. If scope is "
@@ -2059,17 +3373,33 @@ class OpenAICompatBackend(Backend):
             + json.dumps(scope, ensure_ascii=False)
         )
 
+    def _verifier_unavailable(self) -> str:
+        """Check local inspection prerequisites before creating a review worker."""
+        spec = (self._subagents or {}).get('verifier')
+        if spec is None:
+            return 'Scheduled review could not run: no verifier is available on this engine.'
+        from ... import extensions
+        enabled = {name for name in self._subagent_tool_names(spec)
+                   if extensions.tool_enabled(self.tools_by_name[name])}
+        missing = {'show_html', 'get_webview_logs', 'save_screenshot', 'view_image'} - enabled
+        if not missing:
+            return ''
+        return ('Verification unverified: required inspection tools unavailable: '
+                + ', '.join(sorted(missing))
+                + '. No verifier request was sent. The artifact is preserved; visual review remains '
+                'unverified. Check Vision and endpoint image support before retrying review.')
+
     async def _verifier_sweep(self) -> list[Event]:
         """Retain review evidence separately from transport completion and owner acceptance."""
         path, self._verify_at_turn_end = self._verify_at_turn_end, None
         if not path:
             return []
         self._delivery_review = {"status": "unverified", "path": path}
-        if not self._subagents or "verifier" not in self._subagents:
-            text = "Scheduled review could not run: no verifier is available on this engine."
-            self._delivery_review["summary"] = text
-            self._pending_findings = f"[verifier could not run on {path} — not from the user]\n{text}"
-            return [Event("system", f"verifier: unverified ({path}) — {text}")]
+        unavailable = self._verifier_unavailable()
+        if unavailable:
+            self._delivery_review.update(summary=unavailable, reason='inspection_unavailable')
+            self._pending_findings = f"[verifier could not run on {path} — not from the user]\n{unavailable}"
+            return [Event("system", f"verifier: unverified ({path}) — {unavailable}")]
         prompt = self._verification_prompt(path)
         # Fix #71 (live 2026-09-24: ten verifier requests evicted a 135k-token chat from MiMo's one
         # cached conversation, and the next message waited 8 minutes for the re-read).
@@ -2136,6 +3466,36 @@ class OpenAICompatBackend(Backend):
                 + (f" Each has a context of about {lane:,} tokens: give it a task that fits (a few files), and ask "
                    "for a short report." if lane is not None else ""))
 
+    async def _owner_agent_named(self, kind: str) -> str | None:
+        """DREAM-785: the name of the owner's saved agent called `kind` (by name or id, case and spacing aside) if he
+        changed it from the ready-made one or made it himself, and this conversation can start agents; else None.
+        Reads the saved agents only; any trouble reading them means None (the built-in helper runs as before)."""
+        wanted = " ".join(kind.split()).casefold()
+        start = self.tools_by_name.get("agent_start")
+        if not wanted or start is None or (self.tool_scope is not None and "agent_start" not in self.tool_scope):
+            return None
+        try:
+            from ... import extensions
+            if not extensions.tool_enabled(start):
+                return None             # switched off in settings: sending the model to it would only be refused
+            from ...gui.dream_agents import DEFAULTS, DefinitionStore
+            from ...tools.context import bound_context
+            context = bound_context()
+            ask = getattr(context, "session_agents", None)
+            if ask is None or getattr(context, "bot", None) is not None:
+                return None
+            able = await ask({"action": "can_delegate", "session_id": context.session_id})
+            if not isinstance(able, dict) or able.get("ok") is not True:
+                return None
+            rows = (await asyncio.to_thread(DefinitionStore().read))["definitions"]
+        except Exception:
+            return None
+        ready_made = {row["id"]: row for row in DEFAULTS}
+        for row in rows:
+            if wanted in (row["id"].casefold(), " ".join(row["name"].split()).casefold()) and row != ready_made.get(row["id"]):
+                return row["name"]
+        return None
+
     def _task_schema(self) -> dict[str, Any]:
         """The `task` tool the lead uses to delegate to a subagent. Enumerates the
         available subagents so the model picks a valid one — and only the ones it
@@ -2150,11 +3510,19 @@ class OpenAICompatBackend(Backend):
                 "description": (
                     "Delegate a scoped, self-contained subtask to a specialist "
                     "subagent that runs in its OWN isolated context on this engine "
-                    "and returns a summary. "
+                    # DREAM-739: the same in fewer words. This description is sent whole on every round, and at a
+                    # 16K window the always-sent part of the tools array had no room left for a new tool's name.
+                    "and returns a summary. It stays on the current provider/account. "
+                    # DREAM-785: the owner's saved agents share names with the subagents below (researcher,
+                    # verifier). Asked to "have the Researcher look at this", the model called task and the owner's
+                    # own Researcher was never started (live, twice out of two).
+                    "When the owner names one of their saved agents (\"have the Verifier check this\") or asks for "
+                    "another provider (Claude, Grok, Gemini, Codex), that is agent_start, not task: agent_catalog "
+                    "lists them and agent_wait gets the result. "
                     + self._worker_sentence()
-                    + " Use this to keep your own context clean on repetitive "
-                    "or research-heavy work — the subagent does the messy gathering "
-                    "and hands back only the result.\nAvailable subagents:\n" + roster
+                    + " Use it to keep your own context clean on repetitive "
+                    "or research-heavy work: the subagent gathers and hands back only the result."
+                    "\nAvailable subagents:\n" + roster
                 ),
                 "parameters": {
                     "type": "object",
@@ -2162,13 +3530,16 @@ class OpenAICompatBackend(Backend):
                         "subagent_type": {
                             "type": "string",
                             "enum": list(subs),
-                            "description": "Which specialist to use.",
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Optional exact model ID on the current provider/account; omit for the "
+                                           "role or lead model. Does not switch providers.",
                         },
                         "prompt": {
                             "type": "string",
                             "description": (
-                                "The complete task. The subagent sees ONLY this text, "
-                                "not your conversation — include every detail it needs."
+                                "Complete task and context: the worker cannot see this conversation."
                             ),
                         },
                         # DREAM-252: an optional contract Dream checks itself. Neither field adds a tool or a
@@ -2177,15 +3548,13 @@ class OpenAICompatBackend(Backend):
                             "type": "array",
                             "items": {"type": "string"},
                             "description": (
-                                "Optional. Tool names the subagent must have; one that lacks any is refused "
-                                "before it starts."
+                                "Optional required tools; missing tools refuse dispatch."
                             ),
                         },
                         "outputs": {
                             "type": "array",
                             "description": (
-                                "Optional. Files the subagent must write. Dream reads each when the subagent "
-                                "ends and returns a failed result if one is missing, unchanged or invalid."
+                                "Optional output files; absent, unchanged or invalid files fail completion."
                             ),
                             "items": {
                                 "type": "object",
@@ -2195,7 +3564,7 @@ class OpenAICompatBackend(Backend):
                                     "required_keys": {
                                         "type": "array",
                                         "items": {"type": "string"},
-                                        "description": "json only: top-level keys the object must have.",
+                                        "description": "json only: required top-level keys.",
                                     },
                                 },
                                 "required": ["path"],
@@ -2221,6 +3590,8 @@ class OpenAICompatBackend(Backend):
         ceiling = self._preset_max_tokens() or min(
             config.MAX_OUTPUT_TOKENS,
             self.profile.output_tokens if self.profile else config.MAX_OUTPUT_TOKENS)
+        if (limit := self._provider_output_limit()) is not None:
+            ceiling = min(ceiling, limit)
         effort = self._base_effort_params().get("reasoning_effort")
         levels = ordered_reasoning_levels(self.capability_status())
         baseline = (self.model, int(ceiling), effort, levels)
@@ -2287,6 +3658,8 @@ class OpenAICompatBackend(Backend):
         effort_levels = ordered_reasoning_levels(capabilities)
         ceiling = self._preset_max_tokens() or min(config.MAX_OUTPUT_TOKENS,
             self.profile.output_tokens if self.profile else config.MAX_OUTPUT_TOKENS)
+        if (limit := self._provider_output_limit()) is not None:
+            ceiling = min(ceiling, limit)
         invalid_effort = False
         try:
             effort = self._base_effort_params().get('reasoning_effort')
@@ -2305,6 +3678,12 @@ class OpenAICompatBackend(Backend):
         output_source = ('Selected performance mode' if selected != 'custom' else
                          'Session-selected max_tokens' if 'max_tokens' in local else
                          'Profile/backend output ceiling')
+        if limit is not None and effective['output_tokens'] == limit:
+            output_source = 'Verified transport model card output limit'
+        if (request_limit := getattr(self, '_request_output_limit', None)) is not None:
+            effective = {**effective, 'output_tokens': min(effective['output_tokens'], request_limit)}
+            if effective['output_tokens'] == request_limit:
+                output_source = 'Per-request output limit'
         effort_source = ('Selected performance mode' if selected != 'custom' else
                          'Session effort override' if self._effort else
                          'Session-selected reasoning effort' if effort else 'Provider default; not reported')
@@ -2325,6 +3704,11 @@ class OpenAICompatBackend(Backend):
                                    if value is not None and value == window)
         if not context_source:
             context_source = 'Profile context assumption' if self.profile else 'Backend context assumption'
+            if self.profile:
+                from ..model_context import model_context
+                known=model_context(self.provider,self.model)
+                if known and known['value']==window:
+                    context_source=known['source']
         summary = [
             row('context_window', 'Context window used by Dream', window, context_source),
             row('reported_context', 'Server-reported context', context['value'], context['source']),
@@ -2336,7 +3720,7 @@ class OpenAICompatBackend(Backend):
                 'Adapter configuration; not reported support', kind='bool'),
             row('image_readiness', 'Loaded image input readiness',
                 capabilities['image_readiness']['value'], capabilities['image_readiness']['source'], kind='bool'),
-            row('see_registered', 'See tool registered', 'see' in self.tools_by_name,
+            row('view_image_registered', 'Image viewer registered', 'view_image' in self.tools_by_name,
                 'Backend tool registration; not execution permission', kind='bool'),
             row('temperature', 'Temperature', sampling.get('temperature', self.temperature),
                 'Request sampling override' if 'temperature' in sampling else
@@ -2401,6 +3785,19 @@ class OpenAICompatBackend(Backend):
             out["repetition_penalty"] = config.REPETITION_PENALTY
         return out
 
+    def _drop_generic_penalties(self) -> None:
+        """DREAM-773: Dream's generic anti-loop penalties are not sent to the local engine, which applies the model's
+        own recommended sampling to what a request omits. Sent, they made Inkling 2 Mini close its tool-call strings
+        at once (blank arguments on nearly every call in a conversation opened with "Connect to running model").
+        A penalty the owner set himself (its DREAM_* variable) is still sent."""
+        if self.provider.key != "machx":
+            return
+        for key, variable in (("frequency_penalty", "DREAM_FREQUENCY_PENALTY"),
+                              ("presence_penalty", "DREAM_PRESENCE_PENALTY"),
+                              ("repetition_penalty", "DREAM_REPETITION_PENALTY")):
+            if variable not in os.environ:
+                self._sampling.pop(key, None)
+
     async def connect(self) -> None:
         # Generous READ timeout: a local 35B (or a reasoning model with a long
         # trace) can spend 10+ minutes on one big generation — a tight read cap
@@ -2421,11 +3818,34 @@ class OpenAICompatBackend(Backend):
         # unlimited local generation read setting. Explicit LLM read caps win.
         local_generation = self.provider.key == "machx" or local_endpoint(self.provider.base_url) is not None
         read_timeout = config.LLM_READ_TIMEOUT_S if local_generation else transport_timeout
-        self._client = httpx.AsyncClient(
-            base_url=self.provider.base_url,
-            headers={"Authorization": f"Bearer {self.provider.api_key()}"},
-            timeout=httpx.Timeout(transport_timeout, read=read_timeout, connect=15.0),
-        )
+        if not local_generation and "DREAM_LLM_READ_TIMEOUT_S" not in os.environ:
+            read_timeout = self.profile.idle_timeout_s if self.profile else None
+        if self._transport is not None:
+            # The shared sign-in factory is also used by Bots/Lucid. Apply an
+            # explicit session idle limit before the client opens, not just to
+            # the compatible-client branch. Environment overrides take priority.
+            if (self.profile is not None and self.profile.idle_timeout_s is not None
+                    and "DREAM_LLM_READ_TIMEOUT_S" not in os.environ):
+                previous = self._transport.timeout
+                self._transport.timeout = httpx.Timeout(connect=previous.connect, pool=previous.pool,
+                    write=previous.write, read=self.profile.idle_timeout_s)
+            await self._transport.open()
+        else:
+            if local_generation:
+                timeout = httpx.Timeout(transport_timeout, read=read_timeout, connect=15.0)
+            else:
+                from ..frontier_runtime import generation_timeout
+                timeout = generation_timeout()
+                if self.profile is not None and "DREAM_LLM_READ_TIMEOUT_S" not in os.environ:
+                    timeout = httpx.Timeout(connect=timeout.connect, pool=timeout.pool,
+                        write=timeout.write, read=self.profile.idle_timeout_s)
+            self._client = httpx.AsyncClient(
+                base_url=self.provider.base_url,
+                headers={"Authorization": f"Bearer {self.provider.api_key()}"},
+                timeout=timeout,
+            )
+            from ..raw_trace import install_http_capture
+            install_http_capture(self._client, provider=self.provider.key)
         self._image_rejection_model = None
         if self.provider.key == "machx":
             self.n_ctx = await self._probe_n_ctx()
@@ -2472,6 +3892,12 @@ class OpenAICompatBackend(Backend):
             # the engine's own size, and an engine may serve another size than it was asked.
             held = self._server_props["slot_ctx"]
             asked = self._local_options.get("slot_ctx") if self.model == self._local_options_model else None
+            if self._window() <= held:
+                # DREAM-770: the engine made every lane one size, this conversation's too (Inkling 2 Mini at parallel
+                # 6: 32,768 each, though the launch asked for 256,000). Not "after the first": that read as more here.
+                return [note + f" Every lane holds {held:,} tokens (the engine's /props), this conversation's too: "
+                        f"its context window is {self._window():,}, whatever the load screen asked for. Load it with "
+                        "parallel 1 on the load screen for one conversation with the model's full context."]
             note += (f" Each lane after the first holds {held:,} tokens (the engine's /props slot_ctx"
                      + (f", not the {asked:,} this launch asked for" if asked and asked != held else "") + "): "
                      + ("that is a sub-agent's context window." if lane == held else
@@ -2479,7 +3905,7 @@ class OpenAICompatBackend(Backend):
         return [note]
 
     def transport_status(self) -> dict:
-        timeout = getattr(self._client, 'timeout', None)
+        timeout = getattr(self._transport if self._transport is not None else self._client, 'timeout', None)
         if not isinstance(timeout, httpx.Timeout):
             return {'available': False, 'source': 'HTTP client not connected'}
         return {'available': True, 'source': 'active HTTP client',
@@ -2490,7 +3916,7 @@ class OpenAICompatBackend(Backend):
         engine's reason was shown once and kept nowhere). The message is the server's own when it
         sent one, else the text the owner was shown; at most 1000 characters. Never the request."""
         cause = exc.__cause__ if exc.__cause__ is not None else exc
-        timeout = getattr(self._client, 'timeout', None)
+        timeout = getattr(self._transport if self._transport is not None else self._client, 'timeout', None)
         code = getattr(exc, 'code', None) or (
             'transport_error' if isinstance(exc, httpx.HTTPError) else 'request_failed')
         message = getattr(exc, 'message', None) or shown or str(exc)
@@ -2498,6 +3924,9 @@ class OpenAICompatBackend(Backend):
                 'code': str(code)[:80], 'message': str(message)[:1000],
                 'read_timeout_known': isinstance(timeout, httpx.Timeout),
                 'read_timeout_s': timeout.read if isinstance(timeout, httpx.Timeout) else None}
+        status = getattr(exc, 'status', None)
+        if type(status) is int:
+            info['status'] = status      # DREAM-509: the HTTP status as a field, for /goal's retry policy
         if self.runtime_meter:
             self.runtime_meter.record('request_failure', **info)
         return info
@@ -2521,11 +3950,18 @@ class OpenAICompatBackend(Backend):
     def set_system_prompt(self, text: str) -> None:
         """Replace the system message: the engine re-derives its Runtime note once the connected server's image
         readiness is known (DREAM-096), before the first turn."""
+        if self.action_mode is not None:
+            from ..action_mode import ACTION_INSTRUCTIONS
+            if ACTION_INSTRUCTIONS not in text:
+                text += '\n\n' + ACTION_INSTRUCTIONS
+        guidance = getattr(self, '_context_file_guidance', '')
+        if guidance and self._context_self_edit_enabled() and not text.endswith(guidance):
+            text += guidance
         self.messages[0] = {"role": "system", "content": text}
         self._live_told = None      # what the model knows is now what this prompt was built from (fix #38)
 
-    def _offers_see(self, images_enabled: bool) -> bool:
-        """`see` stays in the toolset when the model gets images, or when a vision helper describes them for it
+    def _offers_view_image(self, images_enabled: bool) -> bool:
+        """`view_image` stays in the toolset when the model gets images, or when a vision helper describes them for it
         (DREAM-098): the images then go to that provider, never to this model, and its words come back as text."""
         return bool(images_enabled) or bool(getattr(self.profile, "vision_helper", None))
 
@@ -2539,15 +3975,12 @@ class OpenAICompatBackend(Backend):
         from copy import copy
         enabled = self._configured_multimodal
         override = self.profile.vision if self.profile else None
-        if override is not None:
+        if self.provider.key == "machx":
+            # The same model-scoped readiness decision drives both sending and
+            # the indicator. An On preference cannot make an unready server see.
+            enabled = self.vision_status()["enabled"]
+        elif override is not None:
             enabled = override
-        elif self.provider.key == "machx":
-            # The running server's readiness, else the architecture report: the one answer the header shows
-            # (DREAM-096), so the switch and the chip cannot disagree. With nothing reported at all the adapter's
-            # configuration stands, as before.
-            status = self.vision_status()
-            if status["state"] != "unreported" or self.capability_status()["vision"]["known"]:
-                enabled = status["enabled"]
         if enabled and self.provider.key == "machx":
             # DREAM-155 (DREAM-154 gate finding 1): on lanes whose engine refuses images (MiMo-V2.6, or a model Dream
             # cannot name) the send switch follows the header's decision whatever the profile says: the engine
@@ -2579,8 +4012,9 @@ class OpenAICompatBackend(Backend):
             return
         self.provider = copy(self.provider)
         self.provider.multimodal = enabled
-        self.tools = [t for t in self._all_tools if self._offers_see(enabled) or t.name != "see"]
+        self.tools = [t for t in self._all_tools if self._offers_view_image(enabled) or t.name != "view_image"]
         self.tools_by_name = {t.name: t for t in self.tools}
+        self.tools_by_name.update(self._peer_tools)
         self.tool_schemas = [_tool_schema(t) for t in self.tools]
         if self._subagents:
             self.tool_schemas.append(self._task_schema())
@@ -2624,17 +4058,17 @@ class OpenAICompatBackend(Backend):
                 return ''
             self._image_rejection_model, self._image_rejection_kind = self.model, 'refused'
             self._configure_tool_images()
-            return (' Images were not inspected: the engine refused image input on this load. Image input and see '
+            return (' Images were not inspected: the engine refused image input on this load. Image input and view_image '
                     'are disabled for this connection; retained images were omitted. You can send a new text '
                     'request. MiMo-V2.6 takes images at parallel 1 only. This failed request was not retried.')
         self._image_rejection_model, self._image_rejection_kind = self.model, 'sidecar'
         self._configure_tool_images()
-        return (' Images were not inspected. Image input and see are disabled for this connection; '
+        return (' Images were not inspected. Image input and view_image are disabled for this connection; '
                 'retained images were omitted. You can send a new text request. '
                 'To inspect images, configure the vision sidecar and reconnect to a load that supports it. '
                 'This failed request was not retried.')
 
-    async def _probe_n_ctx(self) -> int | None:
+    async def _probe_n_ctx(self, *, model_scoped: bool = False) -> int | None:
         """Best-effort: ask a llama.cpp-style server for its loaded context size via
         /props; fall back to the value the launcher started it with."""
         self._server_props = None
@@ -2647,7 +4081,7 @@ class OpenAICompatBackend(Backend):
             # DREAM-144 gate: a supervised layout's bare /props is the DEFAULT server's; when the endpoint lists
             # several models, ask for this session's own (n_ctx, prompt_cache_slots and the vision report all
             # come from here). One listed model keeps the bare call, byte for byte.
-            if len(await self._served_models()) > 1:
+            if model_scoped or len(await self._served_models()) > 1:
                 url += f"?model={quote(self.model, safe='')}"
             resp = await self._client.get(url, timeout=3.0)
             if resp.status_code == 200:
@@ -2659,11 +4093,41 @@ class OpenAICompatBackend(Backend):
                 self._props_warning = 'unavailable.machx.props'
         except Exception:
             self._props_warning = 'unavailable.machx.props'
+        finally:
+            # A model switch may probe after set_model invalidated image support.
+            # Apply this model's fresh readiness to the send/tool gate as well as
+            # the status chip, including failed or malformed refreshes.
+            self._configure_tool_images()
         try:
             value = int(os.environ.get("DREAM_MACHX_CTX", "0"))
             return value if value > 0 else None
         except ValueError:
             return None
+
+    async def refresh_local_context(self, *, model_scoped: bool = False) -> bool:
+        """Refresh a loaded model's facts without replacing its conversation.
+
+        A sidebar reload can retain the model ID while changing its capacity.
+        Launch environment values belong to the old process and are not evidence
+        of the load now serving this session. Unknown reports block admission at
+        the caller instead of silently retaining that old capacity.
+        """
+        if self.provider.key != 'machx':
+            return True
+        from ..capabilities import capability_report
+        if model_scoped:
+            await self._probe_n_ctx(model_scoped=True)
+        else:
+            await self._probe_n_ctx()
+        fact = capability_report(machx_props=self._server_props)['context_tokens']
+        self.n_ctx = fact['value'] if fact['known'] else None
+        # A routed worker can be reloaded while the lead's props stay identical.
+        self._routed_props_cache.clear()
+        if not fact['known']:
+            self._props_warning = 'unavailable.machx.props'
+            return False
+        self._refresh_task_schema()
+        return True
 
     # --- context management ---------------------------------------------------
 
@@ -2672,7 +4136,47 @@ class OpenAICompatBackend(Backend):
         measured = self.n_ctx
         if reported['known']:
             measured = min(measured, reported['value']) if measured is not None else reported['value']
-        return self.profile.window(measured) if self.profile else measured or _ASSUMED_CTX
+        window = self.profile.window(measured) if self.profile else measured or _ASSUMED_CTX
+        limit = getattr(self, "_request_context_limit", None)
+        return min(window, limit) if limit is not None else window
+
+    def set_request_limits(self, *, context_window=None, max_output_tokens=None) -> None:
+        """Per-instance ceilings for Bots; no global configuration is changed."""
+        for value, low, high in ((context_window, 4096, 2_000_000), (max_output_tokens, 16, 128000)):
+            if value is not None and (type(value) is not int or not low <= value <= high):
+                raise ValueError("Invalid per-instance token limit.")
+        if self.provider.key == "codex" and max_output_tokens is not None:
+            raise ValueError("Codex subscription requests do not support an output token limit.")
+        self._request_context_limit, self._request_output_limit = context_window, max_output_tokens
+        if self._transport is not None:
+            # Budget-thinking transports must not enlarge an admitted request.
+            self._transport.enforce_output_limit = context_window is not None or max_output_tokens is not None
+
+    def _limited_payload(self, payload: dict) -> dict:
+        # DREAM-547: the one wire form, for EVERY request (lead, salvage, worker, helper). The lead alone used
+        # to be coerced, so a helper request carrying the same conversation was a different prompt to a
+        # prefix-cached engine (and could be refused by a strict server).
+        messages = payload.get("messages")
+        if isinstance(messages, list):
+            safe = _wire_safe(messages)
+            if any(a is not b for a, b in zip(safe, messages)):
+                # DREAM-552: the SAME payload dict (a request's attribution is keyed by it); the caller's own
+                # message list and messages are untouched -- only this request's list is the coerced copy.
+                payload["messages"] = safe
+        context = getattr(self, "_request_context_limit", None)
+        output = getattr(self, "_request_output_limit", None)
+        if context is None and output is None:
+            return payload
+        payload = dict(payload)
+        budget = payload.get("max_tokens") or self._max_tokens(_est_tokens(payload.get("messages", [])))
+        payload["max_tokens"] = min(budget, output) if output is not None else budget
+        if context is not None:
+            # This is explicit estimated admission, not a provider tokenizer or a
+            # server context reconfiguration. Never send an over-budget request.
+            report = admit(payload.get("messages", []), payload.get("tools", []),
+                           self._window(), payload["max_tokens"])
+            payload["max_tokens"] = report.output
+        return payload
 
     def _ctx_fill(self) -> int:
         """Tokens the next request will carry, in the server's count (fix #65): its exact count of
@@ -2934,11 +4438,29 @@ class OpenAICompatBackend(Backend):
             return None
         return config.MAX_OUTPUT_TOKENS_OVERRIDE or self._local_options["max_tokens"]
 
-    def _max_tokens(self, fill: int, *, window: int | None = None) -> int:
+    def _provider_output_limit(self, model: str | None = None) -> int | None:
+        read = getattr(self._transport, 'output_token_limit', None)
+        value = read(model or self.model) if callable(read) else None
+        return value if type(value) is int and value > 0 else None
+
+    def _performance_output_cap(self, model: str | None = None) -> int | None:
+        if not self._active_performance:
+            return None
+        # Custom/thorough snapshots include the lead's model-card cap. Routed
+        # workers use their own card plus the same owner/profile ceilings.
+        if model is not None and model != self.model and getattr(self, '_active_performance_mode', None) not in {'quick', 'balanced'}:
+            return None
+        return self._active_performance['output_tokens']
+
+    def _max_tokens(self, fill: int, *, window: int | None = None, model: str | None = None) -> int:
         """`window`: another served model's context (a routed sub-agent, DREAM-144); None = the lead's."""
         ceiling = self._base_max_tokens(fill, window=window)
-        if self._active_performance:
-            ceiling = min(ceiling, self._active_performance["output_tokens"])
+        if (performance := self._performance_output_cap(model)) is not None:
+            ceiling = min(ceiling, performance)
+        if (limit := getattr(self, "_request_output_limit", None)) is not None:
+            ceiling = min(ceiling, limit)
+        if (limit := self._provider_output_limit(model)) is not None:
+            ceiling = min(ceiling, limit)
         return ceiling
 
     def _base_max_tokens(self, fill: int, *, window: int | None = None) -> int:
@@ -2959,6 +4481,21 @@ class OpenAICompatBackend(Backend):
             return config.MAX_OUTPUT_TOKENS
         return max(1 if reported else 1024, min(config.MAX_OUTPUT_TOKENS,
                                                window - fill - _CTX_MARGIN))
+
+    def _main_lane(self) -> bool:
+        """DREAM-772: a request of the owner's own conversation (engine.ask_chat from the chat; not a sub-agent,
+        worker, bot or headless run) on a MachX engine that keeps one lane at the full context for it: /props reports
+        lanes (total_slots above 1) and a main window (default_generation_settings.n_ctx) larger than the others
+        (slot_ctx). Such an engine routes "ie_lane": "main" there; an engine without that lane is sent nothing new."""
+        if self.provider.key != "machx" or getattr(self, "main_lane", False) is not True or self.tool_scope is not None:
+            return False
+        props = self._server_props if self.model == self._server_props_model else None
+        if not isinstance(props, dict):
+            return False
+        lanes, lane = props.get("total_slots"), props.get("slot_ctx")
+        main = (props.get("default_generation_settings") or {}).get("n_ctx")
+        return (type(lanes) is int and lanes > 1 and type(lane) is int and lane > 0
+                and type(main) is int and main > lane)
 
     def _lane_ctx(self) -> int | None:
         """The context a lane after the first holds on this session's local engine, for a worker on the lead's
@@ -3014,10 +4551,22 @@ class OpenAICompatBackend(Backend):
         if activity is None or not activity.get('run_id'):
             from ..tool_artifacts import ArtifactError
             raise ArtifactError('unbound')
-        from ..tool_artifacts import ArtifactStore
-        store = ArtifactStore(bound.workspace, bound.session_id, activity['run_id'])
+        from ..tool_artifacts import ArtifactError, ArtifactStore
         from ...tools.context import in_thread
-        receipt = await in_thread(store.save, original, call_id)
+        try:
+            store = ArtifactStore(bound.workspace, bound.session_id, activity['run_id'])
+            receipt = await in_thread(store.save, original, call_id)
+        except ArtifactError as exc:
+            if exc.code not in _UNSAVED_RESULT:
+                raise
+            # DREAM-728 (the owner, 2026-11-21): a result Dream cannot keep in full never ends the sub-agent. It
+            # works on with the beginning of the result and is told the rest was not kept.
+            if self.runtime_meter is not None:
+                self.runtime_meter.record("worker_result_unsaved", reason=exc.code)
+            note = (f"[Dream could not save this tool result in full ({_UNSAVED_RESULT[exc.code]}), so it cannot be "
+                    "paged with artifact_read. What follows is its beginning. If you need a part that is missing, "
+                    "run a narrower command.]\n")
+            return note + _clamp(original, max(_TOOL_RESULT_CAP - len(note), 2000))
         worker = self._workers.get(activity['run_id'])
         metadata = receipt.metadata()
         if worker is not None:
@@ -3028,6 +4577,18 @@ class OpenAICompatBackend(Backend):
         preview_chars = min(2000, max(0, window // 16 - len(marker)))
         return _artifact_observation(marker, original[:preview_chars])
 
+    def _effective_name(self, name: str, args: Any) -> str:
+        """The tool a call really ran: the wrapper's target, and an alias's real name (DREAM-552). The name the
+        model WROTE (`tool_call`, `bash`) used to decide how the result is cut, so a shell command sent through
+        the wrapper or an alias lost the end of its output again."""
+        if (self._discovery_invocation(str(name)) and isinstance(args, dict)
+                and isinstance(args.get("name"), str) and args["name"].strip()):
+            name = args["name"].strip()
+        lowered = str(name).lower()
+        if lowered in _TOOL_ALIASES and lowered not in self.tools_by_name:
+            return _TOOL_ALIASES[lowered]
+        return name
+
     async def _lead_observation(self, original: str, call_id: str, *, name: str = '') -> str:
         """Managed lead: commit exact originals and journal authority before preview.
 
@@ -3037,7 +4598,12 @@ class OpenAICompatBackend(Backend):
         from ..task_checkpoints import current
         coordinator = current()
         if coordinator is None:
-            return _clamp(original, _TOOL_RESULT_CAP)
+            if name == tool_budget_schemas.LOOKUP_TOOL_NAME and len(original) <= _LOOKUP_RESULT_CAP:
+                # DREAM-551: a looked-up definition is promised whole. Clipped at the ordinary cap, a field or
+                # a $defs entry past it could not be reached by any lookup, however often it was repeated.
+                return original
+            # DREAM-524: a shell command's result is the one whose END matters most.
+            return (_clamp_ends if name == 'run_bash' else _clamp)(original, _TOOL_RESULT_CAP)
         if name == 'artifact_read' or len(original.encode('utf-8')) <= 4096:
             return original
         from ..tool_artifacts import ArtifactError, ArtifactStore
@@ -3132,10 +4698,19 @@ class OpenAICompatBackend(Backend):
 
     # Per compaction: at most this many elided bodies become notes. Bounds the
     # time compaction can take (one insert each) and the notes a session grows.
-    _NOTE_CAP = 40
+    _NOTE_CAP = 200   # DREAM-499 (Astra #3): was 40; cover many more elided tool bodies with a durable, retrievable note per compaction
     # Whole-note ceiling, header included: a 128-char tool name must not push a
     # note past it (Gate 10).
-    _NOTE_CHARS = 1000
+    _NOTE_CHARS = 2000   # DREAM-499 (Astra #3): was 1000; keep more of each elided body in its note
+    # DREAM-562: note writes that may fail for a locked database in one compaction before the rest are not tried.
+    _NOTE_LOCK_TRIES = 2
+    # DREAM-599: what a tool result's note says of the part it does not hold. The whole result is kept on disk
+    # and the note says how to page it. When it could not be kept the note does NOT say to run the tool again:
+    # a call that changed something (a deploy, a migration, an append) would change it a second time.
+    # Neither holds "_" or "%": a notes search for those two characters is tested to match only real data.
+    _NOTE_KEPT = "the whole result is kept: read note #{id} with offset=0 to page it"
+    _NOTE_NOT_KEPT = ("they were not kept. Do not assume what they said: look at the current state, and "
+                      "repeat the call only if it only reads")
 
     def _note_elided(self) -> Any:
         """The on_elide callback for one compaction: saves each body as a bounded
@@ -3149,51 +4724,356 @@ class OpenAICompatBackend(Backend):
         if working is None:
             return None
         budget = [self._NOTE_CAP]
+        locked = [0]      # DREAM-562: writes in this compaction that failed because the database was locked
+
+        def count_lock(e: Exception) -> None:
+            if isinstance(e, sqlite3.OperationalError) and any(w in str(e).lower() for w in ("locked", "busy")):
+                locked[0] += 1
+
+        def storable(note: str) -> str:
+            # DREAM-599: the database refuses a lone surrogate, and one in the excerpt lost the whole note (and
+            # with it the way to the kept result). The note shows "?" there; the kept result has the exact text.
+            return note.encode("utf-8", "replace").decode("utf-8")
 
         def save(what: str, body: str, turn: str) -> tuple[int | None, str]:
-            text = body.strip()
+            text = whole = body.strip()
             if not text:
                 return None, "nothing to save"   # no slot spent on an empty body
             if budget[0] <= 0:
                 return None, "note cap for this compaction"
+            if locked[0] >= self._NOTE_LOCK_TRIES:
+                # Each further try would wait the whole lock timeout on the event loop and fail the same way.
+                return None, "the notes database is locked by another Dream process"
             head = f"[elided {what} · turn {turn}] "
             room = max(200, self._NOTE_CHARS - len(head))
-            if len(text) > room:
-                keep = room - 3
-                text = text[: int(keep * 0.78)].rstrip() + "\n…\n" + text[-(keep - int(keep * 0.78)):].lstrip()
+            result = what.endswith(" result")
+
+            def excerpt(rest: str) -> str:
+                # DREAM-596: a note that holds only part says so, and where the rest is. A bare "…" read as
+                # the whole result: the model followed the stub here and took the excerpt for all there was.
+                def gap(missing: int) -> str:
+                    return f"\n…\n[{missing:,} characters of the original are not in this note; {rest}]\n…\n"
+
+                keep = max(60, room - len(gap(len(whole))))
+                first = int(keep * 0.78)
+                return whole[:first].rstrip() + gap(len(whole) - keep) + whole[-(keep - first):].lstrip()
+
+            if len(whole) > room:
+                text = excerpt(self._NOTE_NOT_KEPT if result
+                               else "the session transcript (read_session) has the whole message")
             try:
-                note_id = working.note(head + text)
+                note_id = working.note(storable(head + text))
             except Exception as e:
+                count_lock(e)
                 return None, f"the note could not be written: {type(e).__name__}"
             budget[0] -= 1
+            if result and len(whole) > room:
+                # DREAM-599: the whole result goes to disk under the note's id, so the note comes first. Only
+                # once the file is in place does the note say it is kept: stopped between the two, the note
+                # still says the rest was not kept, never that something is there which is not.
+                try:
+                    if working.keep_elided(note_id, body):
+                        working.reword_note(note_id, storable(head + excerpt(self._NOTE_KEPT.format(id=note_id))))
+                except Exception as e:
+                    count_lock(e)
             return note_id, ""
 
         return save
 
     @property
     def _context_overflow(self) -> str:
-        """The lead's choice when its context fills (DREAM-175): compact, handoff or stop."""
+        """The lead recovers at pressure: compact or handoff; legacy Stop migrates."""
         return self._overflow
 
     @_context_overflow.setter
     def _context_overflow(self, value: str) -> None:
-        # `error` is stop's name before DREAM-175: whatever still says it -- an old saved launch, a caller -- gets stop,
-        # never a silent fall-through to compaction.
-        self._overflow = "stop" if value == "error" else value
+        # Old saved launches must not disable recovery when context fills.
+        self._overflow = "compact" if value in ("error", "stop") else value
+
+    @property
+    def context_self_edit_override(self) -> bool | None:
+        return getattr(self, '_context_self_edit_override', None)
+
+    @context_self_edit_override.setter
+    def context_self_edit_override(self, value: bool | None) -> None:
+        if value is not None and type(value) is not bool:
+            raise ValueError('context_self_edit_override must be true, false or None')
+        self._context_self_edit_override = value
+
+    def _context_self_edit_support(self) -> tuple[bool, str, str]:
+        """Instance eligibility is independent of the saved context policy."""
+        if self.inspect_role is not None and self.inspect_role[0] != 'lead':
+            return False, 'unsupported', 'CLM is available only for the conversation owner, not an advisor or worker.'
+        if getattr(self, 'context_self_edit_scope', 'chat') == 'bot':
+            reason = ('' if self.context_self_edit_allowed and self.context_self_edit_override is True
+                      else 'Bots CLM is off; ordinary context overflow handling remains active.')
+            return True, 'bot_policy', reason
+        if getattr(self, 'context_self_edit_allowed', True) is False:
+            return False, 'unsupported', 'CLM is disabled for this conversation.'
+        source = 'session' if self.context_self_edit_override is not None else 'settings'
+        return True, source, ''
+
+    def _context_self_edit_enabled(self) -> bool:
+        return (self._context_self_edit_support()[0] and self.context_self_edit_allowed
+                and self._context_policy.get('context_self_edit') is True)
 
     def apply_context_policy(self, policy: dict | None = None) -> None:
         """Take the context-management settings (DREAM-175): `policy` as settings.context_policy() returns it, read
         now when None. A local launch's context_overflow, when it set one, keeps deciding the lead's for that launch.
-        An unreadable settings file leaves the current policy as it is (the file's problem is reported elsewhere)."""
+        An unreadable settings file retains the current overflow policy while an explicit session CLM choice
+        still applies (the file's problem is reported elsewhere)."""
         if policy is None:
             from ..settings import context_policy
             try:
                 policy = context_policy()
             except ValueError:
-                return
-        self._context_policy = {**_CONTEXT_DEFAULTS, **policy}
+                policy = dict(self._context_policy)
+        previous = dict(self._context_policy)
+        self._context_policy = {**_CONTEXT_DEFAULTS, **policy, **getattr(self, '_context_management_session_policy', {})}
+        if not self._context_self_edit_support()[0] or not self.context_self_edit_allowed:
+            self._context_policy['context_self_edit'] = False
+        elif self.context_self_edit_override is not None:
+            self._context_policy['context_self_edit'] = self.context_self_edit_override
+        if previous != self._context_policy and getattr(self, '_context_maintenance', None) is not None:
+            self._context_maintenance.invalidate()
         launch = self._local_options.get("context_overflow")
         self._context_overflow = launch or self._context_policy["context_overflow"]
+        if not self._context_self_edit_enabled() and getattr(self, '_context_file', None) is not None:
+            self._context_file_needs_rebase = True
+
+    def _maintenance_controller(self):
+        from ..context_maintenance import ContextMaintenance
+        if getattr(self, '_context_maintenance', None) is None:
+            self._context_maintenance = ContextMaintenance(self)
+        return self._context_maintenance
+
+    def configure_context_management(self, config):
+        """Validate atomically, then fence outstanding proposals. No provider request here."""
+        from ..context_maintenance import validate_config
+        policy = validate_config(config, self._context_policy)
+        if not self._context_self_edit_support()[0]:
+            raise ValueError('This session does not expose Dream-owned context.')
+        if policy['context_self_edit'] and not self.context_self_edit_allowed:
+            raise ValueError('Context management is disabled by this conversation policy.')
+        self.context_self_edit_override = policy['context_self_edit']
+        self._context_management_session_policy = {k: v for k, v in policy.items()
+            if k in {'context_self_edit', 'context_manager', 'context_schedule', 'context_rewrite_at',
+                     'context_target', 'context_rewrite_tokens', 'context_companion_model'}}
+        self.apply_context_policy(policy)
+        return self.context_file_status(getattr(self, 'context_file_owner', None))
+
+    async def request_context_review(self, *, reason='manual'):
+        controller = self._maintenance_controller()
+        if not controller._eligible_owner():
+            await controller.boundary(force=True)
+        elif getattr(self, '_context_turn_active', False):
+            controller.queued = True
+            controller.status.update(state='queued', result='waiting_for_request_boundary')
+        else:
+            controller.request_manual()
+        return self.context_file_status(getattr(self, 'context_file_owner', None))
+
+    async def context_turn_finished(self):
+        if self._context_self_edit_enabled() or getattr(self, '_context_maintenance', None) is not None:
+            await self._maintenance_controller().boundary(completed=True)
+
+    async def _context_maintenance_post(self, payload):
+        """A fresh transport prevents companion requests altering leader provider chains."""
+        if self._transport is not None:
+            from .direct import make_transport
+            import uuid
+            transport = make_transport(self.provider, payload['model'],
+                session_id=str(self.context_file_owner) + '-context-' + uuid.uuid4().hex[:12])
+            try:
+                await transport.open()
+                transport.enforce_output_limit = True
+                async with self._request_coordination(payload['model']):
+                    self._claim_http_request()
+                    response = await transport.post(payload)
+                    recover = getattr(response, 'recover_auth', None)
+                    if response.status_code == 401 and callable(recover):
+                        retry_headers = await recover()
+                        if retry_headers is not None:
+                            self._claim_http_request()
+                            response = await transport.post(payload, retry_headers=retry_headers)
+                if response.status_code // 100 != 2:
+                    raise ValueError('Context provider request failed')
+                return response.json()
+            finally:
+                await transport.aclose()
+        # Raw compatible/local HTTP must also use an isolated client; never borrow
+        # leader interrupt generations, tool budgets or response anchors.
+        async with httpx.AsyncClient(base_url=self.provider.base_url,
+                headers={'Authorization': f'Bearer {self.provider.api_key()}'},
+                timeout=httpx.Timeout(config.LLM_READ_TIMEOUT_S, connect=15.0, write=120.0, pool=15.0)) as client:
+            from ..raw_trace import install_http_capture
+            install_http_capture(client, provider=self.provider.key)
+            async with self._request_coordination(payload['model']):
+                self._claim_http_request()
+                response = await client.post('/chat/completions', json=payload)
+            response.raise_for_status()
+            return response.json()
+
+    def _accept_context_maintenance(self, result):
+        if hasattr(self, '_turn_carry'):
+            steps, latest, corrections = self._this_turn_steps()
+            self._turn_carry = {'steps': steps, 'latest': latest, 'corrections': corrections}
+            self._turn_start = len(result.messages)
+        self.messages = result.messages
+        self._last_prompt_tokens = 0
+        self._anchor = self._sent_est = self._sent_parts = None
+        self._context_edit_pending = result.record['revision']
+        self._context_edit_notice = result.notice
+        self._refresh_context_report()
+        if self.runtime_meter:
+            self.runtime_meter.record('context_edit', **{k: v for k, v in result.record.items() if k != 'event'})
+
+    def _context_file_sync(self) -> list[Event]:
+        """Import shell edits on the local lead only, before ordinary overflow handling."""
+        from ..context_file import ContextFile, ContextFileError
+        from ..task_checkpoints import current
+        enabled = self._context_self_edit_enabled()
+        guidance = getattr(self, '_context_file_guidance', '')
+        if not enabled:
+            if getattr(self, '_context_file', None) is not None:
+                self._context_file_needs_rebase = True
+            if guidance and str(self.messages[0].get('content', '')).endswith(guidance):
+                self.messages[0] = {**self.messages[0], 'content': self.messages[0]['content'][:-len(guidance)]}
+            return []
+        bound = _bound_context()
+        if (bound is None or current() is not None
+                or (getattr(bound, 'bot', None) is not None) != (self.context_self_edit_scope == 'bot')
+                or getattr(self, 'context_file_owner', None) != bound.session_id):
+            return []
+        try:
+            mirror = getattr(self, '_context_file', None)
+            if mirror is None or mirror.session_id != bound.session_id or mirror.workspace != Path(bound.workspace).resolve():
+                if guidance and str(self.messages[0].get('content', '')).endswith(guidance):
+                    self.messages[0] = {**self.messages[0], 'content': self.messages[0]['content'][:-len(guidance)]}
+                mirror = self._context_file = ContextFile(bound.workspace, bound.session_id, size=_est_tokens)
+                self._context_file_needs_rebase = False
+            if getattr(self, '_context_file_needs_rebase', False):
+                result = mirror.rebase(self.messages)
+                self._context_file_needs_rebase = False
+                self._context_edit_pending = None
+                self._context_edit_notice = ''
+            else:
+                result = mirror.reconcile(self.messages)
+            if result.record:
+                # Handoff indexes the active turn numerically. Retain its observed work
+                # before deletions move that boundary, without refreshing the system head.
+                if hasattr(self, '_turn_carry'):
+                    steps, latest, corrections = self._this_turn_steps()
+                    self._turn_carry = {'steps': steps, 'latest': latest, 'corrections': corrections}
+                    self._turn_start = len(result.messages)
+                self.messages = result.messages
+                self._last_prompt_tokens = 0
+                self._anchor = self._sent_est = self._sent_parts = None
+                self._context_edit_pending = result.record['revision']
+                self._context_edit_notice = result.notice
+                if self.runtime_meter:
+                    self.runtime_meter.record('context_edit', **{k: v for k, v in result.record.items() if k != 'event'})
+            guidance = mirror.guidance()
+            if not str(self.messages[0].get('content', '')).endswith(guidance):
+                self.messages[0] = {**self.messages[0], 'content': str(self.messages[0]['content']) + guidance}
+            self._context_file_guidance = guidance
+            return [Event('system', result.notice)] if result.notice else []
+        except (OSError, ContextFileError) as exc:
+            # Exception text from the parser is controlled. OS errors may contain
+            # host details; do not expose those through the conversation.
+            note = str(exc) if isinstance(exc, ContextFileError) else 'Context file storage is unavailable.'
+            self._context_edit_notice = 'Context edit refused; live conversation retained. ' + note
+            return [Event('system', self._context_edit_notice)]
+
+    def _context_file_publish(self) -> None:
+        from ..context_file import ContextFileError
+        from ..task_checkpoints import current
+        mirror = getattr(self, '_context_file', None)
+        if (mirror is None or not self._context_self_edit_enabled() or current() is not None
+                or getattr(self, '_context_file_needs_rebase', False)
+                or getattr(self, 'context_file_owner', None) != mirror.session_id):
+            return
+        bound = _bound_context()
+        if bound is not None:
+            if ((getattr(bound, 'bot', None) is not None) != (self.context_self_edit_scope == 'bot')
+                    or bound.session_id != mirror.session_id):
+                return
+        elif self.context_self_edit_scope == 'bot':
+            return
+        # Only the newest result gets a counter, once. Never rewrite an old
+        # result just because an extra generation/continuation is requested.
+        result = next((m for m in reversed(self.messages) if m.get('role') == 'tool'), None)
+        notice = getattr(self, '_context_edit_notice', '')
+        fresh_notice = notice and result is not getattr(self, '_context_counter_sent_result', None)
+        if result is not None and (result is not getattr(self, '_context_counter_result', None) or fresh_notice):
+            if isinstance(result.get('content'), str):
+                previous = getattr(self, '_context_counter_tail', '')
+                if result is getattr(self, '_context_counter_result', None) and previous and result['content'].endswith(previous):
+                    result['content'] = result['content'][:-len(previous)]
+                tail = f'\n\ncontext: {self._ctx_fill()} of {self._window()} tokens'
+                result['content'] += (('\n\n' + notice) if notice else '') + tail
+                self._context_counter_tail = tail
+                self._context_edit_notice = ''
+                self._context_counter_result = result
+        try:
+            mirror.publish(self.messages)
+        except (OSError, ContextFileError):
+            self._context_edit_notice = 'Context mirror could not be updated; live conversation retained.'
+
+    def _context_file_usage(self, usage, timings) -> None:
+        enabled = self._context_self_edit_enabled() and getattr(self, '_context_file', None) is not None
+        if not (enabled or getattr(self, '_context_eval_meter', False)):
+            return
+        revision = getattr(self, '_context_edit_pending', None)
+        prompt = usage.get('prompt_tokens')
+        details = usage.get('prompt_tokens_details') or {}
+        cached = details.get('cached_tokens', timings.get('cached_tokens'))
+        prefill = timings.get('prefill_ms', timings.get('prompt_ms'))
+        if type(prefill) not in (int, float) or not math.isfinite(prefill) or prefill < 0:
+            prefill = None
+        valid_cache = type(prompt) is int and type(cached) is int and 0 <= cached <= prompt
+        if self.runtime_meter:
+            self.runtime_meter.record('context_request', after_edit_revision=revision,
+                prompt_tokens=prompt, cached_tokens=cached,
+                reread_tokens=prompt - cached if valid_cache else None,
+                prefill_ms=prefill, timing_source='server' if prefill is not None else 'unavailable')
+        self._context_edit_pending = None
+
+    def context_file_status(self, session_id) -> dict:
+        from ..context_file import ContextFileError
+        supported, source, reason = self._context_self_edit_support()
+        enabled = self._context_self_edit_enabled()
+        result = {'supported': supported, 'enabled': enabled, 'source': source, 'reason': reason,
+                  'available': False, 'session_id': session_id,
+                  'tokens': self._ctx_fill(), 'window': self._window(), 'token_source': 'estimate',
+                  'backstops': getattr(self, '_context_edit_backstops', 0),
+                  'mode': self._context_policy['context_manager'] if enabled else 'off',
+                  'manager': self._context_policy['context_manager'],
+                  'schedule': self._context_policy['context_schedule'],
+                  'rewrite_at': self._context_policy['context_rewrite_at'],
+                  'target': self._context_policy['context_target'],
+                  'rewrite_tokens': self._context_policy['context_rewrite_tokens'],
+                  'companion_model': self._context_policy['context_companion_model']}
+        controller = self._maintenance_controller()
+        result['maintenance'] = dict(controller.status)
+        result['maintenance_history'] = list(controller.history)
+        mirror = getattr(self, '_context_file', None)
+        if not enabled or mirror is None or mirror.session_id != session_id:
+            return result
+        try:
+            return {**result, **mirror.view(), 'available': True}
+        except (OSError, ContextFileError):
+            return {**result, 'error': 'The context file cannot be safely read; live context was retained.'}
+
+    def _context_file_backstop(self) -> None:
+        from ..task_checkpoints import current
+        if (not self._context_self_edit_enabled() or getattr(self, '_context_file', None) is None
+                or current() is not None or self._fill_bound() <= self._window() * self._trigger_at(self._window())):
+            return
+        self._context_edit_backstops = getattr(self, '_context_edit_backstops', 0) + 1
+        if self.runtime_meter:
+            self.runtime_meter.record('context_edit_backstop', count=self._context_edit_backstops,
+                                      policy=self._context_overflow, tokens=self._ctx_fill(), window=self._window())
 
     def apply_worker_cap(self) -> None:
         """Take the owner's max agents (nested.max_agents) and say it in the `task` tool: at connect, and when the owner
@@ -3242,6 +5122,8 @@ class OpenAICompatBackend(Backend):
         from ... import extensions
         schemas = [_tool_schema(tool) for tool in self.tools if extensions.tool_enabled(tool)]
         controls = [self._task_schema()] if self._subagents else []
+        if self._peer_messaging_enabled:
+            controls.extend(_tool_schema(t) for t in self._peer_tools.values())
         if self._subagents and 'verifier' in self._subagents:
             controls.append(self._verifier_schema())
         workers = [{'key': name, 'name': spec.name, 'description': spec.description,
@@ -3476,15 +5358,17 @@ class OpenAICompatBackend(Backend):
                 self.messages.insert(i, m)
             return
         context = _bound_context()
-        note = handoff.lessons_note(context.workspace if context is not None else None)
+        note = handoff.lessons_note(context.workspace if context is not None else None, context)   # DREAM-598
         if note:
             self.messages.append({"role": "user", "name": "dream_recovery_instruction", "content": note})
 
-    def fresh_start(self) -> list[Event]:
+    def fresh_start(self, steering: str = "") -> list[Event]:
         """The owner's Handoff (DREAM-113, fix list #33; Fresh start until DREAM-175): the conversation becomes one
         handoff now (core/handoff.py: the owner's requests and the last reply, the files written or edited this
         session, the open tasks). Between turns only: refused while a turn runs. An automatic Handoff mid-turn is
         _auto_handoff (DREAM-176)."""
+        if not isinstance(steering,str) or len(steering)>4000 or "\0" in steering:
+            raise ValueError("Handoff steering must be text of at most 4,000 characters.")
         if self._turn_active:
             raise ValueError("Handoff runs between turns only: let this turn finish (or stop it), then "
                              "hand off.")
@@ -3492,9 +5376,9 @@ class OpenAICompatBackend(Backend):
             raise ValueError("A Council handoff is waiting for your next message: send it, then hand off.")
         if len(self.messages) < 2:
             return [Event("system", "Handoff: nothing to hand off yet — the conversation is empty.")]
-        return self._handoff()
+        return self._handoff(steering=steering)
 
-    def _handoff(self, automatic: dict | None = None) -> list[Event]:
+    def _handoff(self, automatic: dict | None = None, steering: str = "") -> list[Event]:
         """Rewrite the history as one handoff. The existing compaction does it: _compact_messages to nothing saves
         what goes as working notes, as every compaction does; the stubs it leaves are then dropped for the handoff,
         and _compacted() marks the boundary -- the stale count goes, and a cache-sensitive engine's frozen head is
@@ -3520,8 +5404,14 @@ class OpenAICompatBackend(Backend):
         # The history about to go points at notes: this compaction's, earlier compactions' (in their stubs)
         # and an earlier handoff's. The new handoff names them all, so none becomes unreachable (DREAM-113 gate).
         pointed = sorted(set(self._handoff_notes) | handoff.note_refs(self.messages) | set(notes))
+        saved_context = self._saved_project_context()    # DREAM-597: read before the history that holds it goes
         self.messages[1:] = [{"role": "user", "name": "dream_fresh_start",
-                              "content": handoff.compose(parts, self._file_ledger, pointed, automatic=automatic)}]
+                              "content": handoff.compose(parts, self._file_ledger, pointed, automatic=automatic) + (
+                                  "\n\nOwner steering for continuation:\n" + steering.strip() if steering.strip() else "")}]
+        if saved_context:
+            # DREAM-597: the new history has no copy, so the next turn would not find it there: it goes after the
+            # handoff, as the one copy (nothing earlier is left for it to replace).
+            self.messages.append({"role": "user", "name": "dream_project_context", "content": saved_context})
         self._handoff_notes = pointed
         self._snips.clear()
         self._compacted()
@@ -3653,7 +5543,7 @@ class OpenAICompatBackend(Backend):
             finally:
                 self._context_overflow = policy
         if self._handoff_round is not None and self._round - self._handoff_round <= 1:
-            return self._compact_instead(f"The context is past the trigger again one round after a Handoff (the "
+            return self._compact_instead("The context is past the trigger again one round after a Handoff (the "
                                          "system prompt, the tools and one round fill it), so this round compacts "
                                          "instead of handing off again.")
         steps, latest, corrections = self._this_turn_steps()
@@ -3805,14 +5695,14 @@ class OpenAICompatBackend(Backend):
                                           image_tokens=round(self._image_tokens),
                                           template_tokens=round(self._template, 1))
         if projected > window:
-            # Nothing left to give: the irreducible history (system prompt, the
-            # live turn) is bigger than the window. The request goes out anyway
-            # — the server may still cope — but a turn that is about to fail
-            # this way must SAY so, never fail mysteriously.
-            events.append(Event("system", f"⚠ context {projected} tokens still exceeds "
+            # This projection is not the final request budget. When configured
+            # or known limits enable admission, it may refuse before transport.
+            # Do not imply either a provider request or refusal is inevitable.
+            events.append(Event("system", f"⚠ estimated context {projected} tokens still exceeds "
                                           f"the {window}-token window after "
-                                          "compacting — the server may refuse or "
-                                          "truncate this turn. /new starts fresh."))
+                                          "compacting. With configured or known limits, request "
+                                          "admission may refuse before sending. If it refuses, use a handoff, a larger "
+                                          "supported context, or a fresh session."))
         return events
 
     def _compacted(self) -> None:
@@ -3823,6 +5713,26 @@ class OpenAICompatBackend(Backend):
         self._last_prompt_tokens = 0
         if self._cache_sensitive():
             self._refresh_head()
+        self._refresh_context_report()
+
+    def _refresh_context_report(self) -> dict[str, Any]:
+        """Estimate the current working request after local history changes.
+
+        This is not usage from a model response and must not feed billing or
+        throughput statistics. Clear the old admission before recomputing so a
+        failure cannot leave a full-context report attached to a reduced history.
+        """
+        self.context_report = None
+        counter, method = self._calibrated_counter()
+        schemas = self._request_tools()
+        window, output = self._admission_limits(self.messages)
+        try:
+            report = admit(self.messages, schemas, window, output, counter=counter, method=method)
+        except ContextOverflow:
+            report = account(self.messages, schemas, window, output, counter=counter, method=method)
+        self.context_report = {**report.as_dict(), 'estimated': True,
+                               'source': 'current_working_context'}
+        return self.context_report
 
     def _wake_inputs(self, context: Any) -> tuple[str | None, int | None]:
         """(project, wake-up token budget): what the engine built this session's wake-up with."""
@@ -3838,7 +5748,8 @@ class OpenAICompatBackend(Backend):
         from .. import system_prompt
         context = _bound_context()
         head = self.messages[0].get("content") if self.messages and self.messages[0].get("role") == "system" else None
-        if context is None or not isinstance(head, str) or system_prompt.WAKE_HEADER not in head:
+        if (context is None or getattr(context, "bot", None) is not None
+                or not isinstance(head, str) or system_prompt.WAKE_HEADER not in head):
             return False
         project, budget = self._wake_inputs(context)
         try:
@@ -3867,7 +5778,8 @@ class OpenAICompatBackend(Backend):
         from .. import system_prompt
         context = _bound_context()
         head = self.messages[0].get("content") if self.messages and self.messages[0].get("role") == "system" else None
-        if (context is None or not self._cache_sensitive() or not isinstance(head, str)
+        if (context is None or getattr(context, "bot", None) is not None
+                or not self._cache_sensitive() or not isinstance(head, str)
                 or system_prompt.WAKE_HEADER not in head):
             return []
         project, _ = self._wake_inputs(context)
@@ -3885,6 +5797,28 @@ class OpenAICompatBackend(Backend):
             if self.runtime_meter:
                 self.runtime_meter.record("live_state_note", lines=note.count("\n"))
         return []
+
+    def _sandman_sync(self) -> None:
+        """DREAM-739, before the owner's next message in his own conversation: while Sandman is on, the model is told
+        once that it may ask his other models for help, which ones, and whether he is asked first; told again when
+        that changes, when a compaction took the note away, and once when Sandman is turned off. A note at the tail,
+        as open work and memory are told (fix #38), so the opening instructions and the cache built on them stay as
+        they were. A bot, a sub-agent and a session without Sandman's binding are told nothing."""
+        context = _bound_context()
+        if (context is None or getattr(context, "bot", None) is not None
+                or getattr(context, "sandman", None) is None or active_worker() is not None):
+            return
+        try:
+            from .. import sandman
+            present = any(m.get("name") == "dream_live_state" and isinstance(m.get("content"), str)
+                          and m["content"].startswith(sandman.NOTE_OPENING) for m in self.messages)
+            note, told = sandman.model_note(self.provider.key, str(self.model or ""),
+                                            told=getattr(self, "_sandman_told", None), present=present)
+        except Exception:
+            return                               # a note is a help, never a reason for a turn to fail
+        self._sandman_told = told
+        if note:
+            self.messages.append({"role": "user", "name": "dream_live_state", "content": note})
 
     @staticmethod
     def _head_hash(payload: dict[str, Any]) -> str:
@@ -4023,17 +5957,61 @@ class OpenAICompatBackend(Backend):
                     break
         self._prepared_tools = tuple(selected)
 
+    @property
+    def action_mode(self) -> str | None:
+        return self._action_mode
+
+    def configure_action_mode(self, mode: str) -> None:
+        """Configure one fresh, isolated evaluation session, not a live workspace turn.
+
+        Both evaluation arms receive identical instructions and terminal schemas. Only
+        tool_choice differs. This requests enforcement; it does not certify a provider.
+        Production adoption must first integrate final steering, pending delivery
+        verification and filing. Terminal receipts here are unverified model claims.
+        """
+        from ..action_mode import ACTION_INSTRUCTIONS, ACTION_NAMES
+        if mode not in {"auto", "required"}:
+            raise ValueError("action mode must be auto or required")
+        if (getattr(self, '_turn_active', False) or self._http_requests_started or
+                any(m.get('role') != 'system' for m in self.messages) or self.action_mode is not None):
+            raise ValueError("Action mode requires a fresh, unconfigured backend")
+        if ACTION_NAMES & set(self.tools_by_name):
+            raise ValueError("Action terminal tool names are reserved")
+        if _bound_context() is not None or self._subagents or self.tool_scope is not None:
+            raise ValueError('Action mode currently requires an isolated evaluation without workspace or agents')
+        # These adapters explicitly translate tool_choice. Unknown/native adapters
+        # must qualify that contract before participating; never silently downgrade.
+        if self._transport is not None and self._transport.api not in {
+                'chat-completions', 'openai-responses', 'openai-codex-responses',
+                'anthropic-messages', 'google-generate-content', 'google-antigravity',
+                'github-copilot', 'copilot-messages'}:
+            raise ValueError('Action mode is unsupported by this transport')
+        self._action_mode = mode
+        self.messages[0]['content'] += '\n\n' + ACTION_INSTRUCTIONS
+
     def _request_tools(self) -> list[dict[str, Any]]:
+        tools = self._base_request_tools()
+        if self.action_mode is not None and self.tool_scope is None:
+            from ..action_mode import ACTION_SCHEMAS
+            tools = [*tools, *deepcopy(ACTION_SCHEMAS)]
+        return tools
+
+    def _active_schemas(self) -> list[dict[str, Any]]:
+        """The schemas of the tools that are switched on now. One rule for what a request offers and for what
+        `snip` may be run beside (DREAM-591: running it looked at the registered tools, switched off or not)."""
+        from ... import extensions
+        active_names = {tool.name for tool in extensions.filter_tools(self.tools)}
+        return [s for s in self.tool_schemas
+                if s["function"]["name"] in active_names
+                or s["function"]["name"] in {"task", "fork_verifier_agent"}]
+
+    def _base_request_tools(self) -> list[dict[str, Any]]:
         """The tools array for this request. Every schema costs window on every
         round — and the self-built set only grows — so past a fraction of the
         window the rarely-used ones become a one-line catalog behind a lookup
         tool. A toolset that already fits goes out untouched."""
         window = self._window()
-        from ... import extensions
-        active_names = {tool.name for tool in extensions.filter_tools(self.tools)}
-        available_schemas = [s for s in self.tool_schemas
-                             if s["function"]["name"] in active_names
-                             or s["function"]["name"] in {"task", "fork_verifier_agent"}]
+        available_schemas = self._active_schemas()
         if self.tool_scope is not None:   # a scoped ask offers the scope's tools and nothing else
             available_schemas = [s for s in available_schemas if s["function"]["name"] in self.tool_scope]
         allowed_lead = self.tool_scope is None
@@ -4049,8 +6027,16 @@ class OpenAICompatBackend(Backend):
         # re-read 42,231 tokens in 155 s). Reserving it from turn one instead would
         # cost a tool slot in every constrained window, so a local backend simply does
         # not offer it: its history pressure is handled by compaction already.
-        snip = (None if stable
-                else self._snip_schema() if len(self._user_ids()) >= _SNIP_FROM_TURN else None)
+        # DREAM-587: from the start only in an ordinary conversation. A Bot's tools are the set its policy names.
+        # DREAM-588: and never for a Bot, at its third message either: the tool is outside its policy's set.
+        for_bot = getattr(self, 'context_self_edit_scope', 'chat') == 'bot'
+        # DREAM-589/590: and only beside other tools, when the lead itself asks -- at the third message as from
+        # the first. A request with no tools (an advisor's one question) stays without any; one limited to a
+        # helper's tools gets those and no more.
+        offered = allowed_lead and bool(available_schemas) and not for_bot
+        from_start = window >= _SNIP_FROM_START_WINDOW
+        snip = (None if stable or not offered
+                else self._snip_schema() if (from_start or len(self._user_ids()) >= _SNIP_FROM_TURN) else None)
         if snip is not None:
             # Reserve the control tool's width so the budget still holds.
             window = max(1024, window - int(tool_budget_schemas.measure([snip])
@@ -4078,7 +6064,8 @@ class OpenAICompatBackend(Backend):
             # unconditional pins. The selector still rejects schemas that do
             # not fit, including the cost of its deferred-tool catalog.
             bonus = (max(counts.values(), default=0) + 1) * (tool_budget_schemas.measure(available_schemas) + 1)
-            usage = lambda name: counts.get(name, 0) + (bonus if name in self._turn_tools else 0)
+            def usage(name):
+                return counts.get(name, 0) + (bonus if name in self._turn_tools else 0)
         sent, deferred = tool_budget_schemas.select(
             available_schemas,
             window,
@@ -4098,17 +6085,21 @@ class OpenAICompatBackend(Backend):
         self._schema_cache = (cache_key, deepcopy(sent), self._deferred_now)
         return deepcopy(sent)
 
-    def _admission_limits(self, messages, *, window: int | None = None):
+    def _admission_limits(self, messages, *, window: int | None = None, model: str | None = None):
         """Shared output/window arithmetic for preflight, projection and admission. `window`: another served
         model's context (a routed sub-agent, DREAM-144); None = the lead's."""
         window = self._window() if window is None else window
         fill = int(_est_tokens(messages) * self._calib_msgs)
         output = min(config.MAX_OUTPUT_TOKENS,
-                     self.profile.output_reserve(window) if self.profile else self._max_tokens(fill, window=window))
+                     self.profile.output_reserve(window) if self.profile else self._max_tokens(fill, window=window, model=model))
         if "max_tokens" in self._local_options:
-            output = self._max_tokens(fill, window=window)
-        if self._active_performance:
-            output = min(output, self._active_performance["output_tokens"])
+            output = self._max_tokens(fill, window=window, model=model)
+        if (performance := self._performance_output_cap(model)) is not None:
+            output = min(output, performance)
+        if (limit := getattr(self, "_request_output_limit", None)) is not None:
+            output = min(output, limit)
+        if (limit := self._provider_output_limit(model)) is not None:
+            output = min(output, limit)
         return window, output
 
     def preflight_council_context(self, transfer):
@@ -4156,18 +6147,80 @@ class OpenAICompatBackend(Backend):
         self._council_notices.extend(notices)
         self._council_optional_sources.update((r.session, r.turn) for r in (*history, *consultations))
 
+    # DREAM-597: how a saved project context opens when it supersedes an earlier copy in the same history.
+    _PROJECT_CONTEXT_REPLACES = "[This replaces the saved project context given earlier in this conversation.]\n"
+
+    def _saved_project_context(self) -> str:
+        """The saved project context this conversation holds (DREAM-597): its newest `dream_project_context`
+        message, without the line that marks a replacement. "" when the history has none."""
+        for message in reversed(self.messages):
+            if message.get("role") == "user" and message.get("name") == "dream_project_context":
+                body = message.get("content")
+                if body == self._PROJECT_CONTEXT_WITHDRAWN:
+                    return ""            # DREAM-605: the owner removed it; nothing is held
+                return body.removeprefix(self._PROJECT_CONTEXT_REPLACES) if isinstance(body, str) else ""
+        return ""
+
+    # DREAM-605: said once when the owner removes the saved context in mid-conversation.
+    _PROJECT_CONTEXT_WITHDRAWN = ("[The saved project context given earlier in this conversation no longer "
+                                  "applies: the owner removed it.]")
+
+    def _after_turn_context(self) -> str:
+        """The saved project context as the last part of what the filer reads (DREAM-605)."""
+        held = self._saved_project_context()
+        return f"\n\nSaved project context of this conversation:\n{held}" if held else ""
+
+    def prepare_project_context(self, text: str) -> None:
+        """Before a turn (DREAM-597): the project's saved instructions and selected notes, as the Engine built
+        them for this request. They are a user message of their own, placed before the owner's, and one is added
+        only when the newest one in the history does not say exactly this: the first turn, a history that lost
+        it (a rebuilt backend, a rewind), or an edit by the owner, which is marked as replacing the earlier copy.
+        Nothing records that it was sent. The history is the record, so compaction keeps the newest copy whole
+        (_compact_messages) and a Handoff carries it over (_handoff)."""
+        held = self._saved_project_context()
+        if held == (text or ""):
+            return
+        if not text:
+            # DREAM-605: the owner removed the saved context. Nothing said so, and the copy in the history was
+            # followed on. One line, once: after it nothing is held, so it is not said again.
+            self._repair_dangling()
+            self.messages.append({"role": "user", "name": "dream_project_context",
+                                  "content": self._PROJECT_CONTEXT_WITHDRAWN})
+            return
+        # DREAM-597: this runs before the turn does. A tool round the last turn left open is closed first, so the
+        # message does not come between a call and its result.
+        self._repair_dangling()
+        self.messages.append({"role": "user", "name": "dream_project_context",
+                              "content": (self._PROJECT_CONTEXT_REPLACES if held else "") + text})
+
+    def _beside_project_context(self, request: str) -> str:
+        """What the filer and the verifier read as the owner's request (DREAM-597): the request, then the saved
+        project context that was part of it until it became a message of its own."""
+        held = self._saved_project_context()
+        return f"{request}\n\n{held}" if held else request
+
     def _context_notices(self):
         notices, self._council_notices = self._council_notices, []
         notices, self._settings_notices = self._settings_notices + notices, []
         return [Event('system', notice) for notice in notices]
 
     def _record_council_omissions(self, before, after):
-        from ..council_context import omission_notice
+        from ..council_context import history_omission_notice, omission_notice
         retained = {id(m) for m in after}
+        history = 0
         for message in before:
             if (message.get('name') == 'dream_council_context' and not message.get('tool_calls')
                     and id(message) not in retained):
-                self._council_notices.append(omission_notice(message))
+                try:
+                    kind = json.loads(message['content']).get('kind')
+                except (ValueError, TypeError, AttributeError):
+                    kind = None
+                if kind == 'history':
+                    history += 1        # DREAM-448: one line for all of them, not one each
+                else:
+                    self._council_notices.append(omission_notice(message))
+        if history:
+            self._council_notices.append(history_omission_notice(history))
 
     def _calibrated_counter(self) -> tuple[Callable[[Any], int], str | None]:
         """The size estimate scaled by what the server counted last time."""
@@ -4180,7 +6233,7 @@ class OpenAICompatBackend(Backend):
 
     def _admit_request(self, messages: list[dict], schemas: list[dict], *, lead: bool = True,
                        window: int | None = None, subagent: bool = False,
-                       compaction_reserve: int | None = None, preserve_history: bool = False):
+                       compaction_reserve: int | None = None, preserve_history: bool = False, model: str | None = None):
         """One admission gate for lead, delegated and recovery requests. `window`: another served model's context
         (a routed sub-agent, DREAM-144); None = the lead's. `subagent`: a sub-agent's own history, which compacts
         here only when behaviour.subagent_overflow is compact (DREAM-177 gate 3); otherwise the lead's choice
@@ -4190,7 +6243,7 @@ class OpenAICompatBackend(Backend):
         reply ceiling asked for is not changed by it. `preserve_history` forbids in-place elision so a
         bound worker can durably archive the original before recovery."""
         routed_window = window
-        window, output = self._admission_limits(messages, window=routed_window)
+        window, output = self._admission_limits(messages, window=routed_window, model=model)
         counter, method = self._calibrated_counter()
         # Compaction is decided on a typical reply's room, not the whole ceiling (DREAM-126, _ADMISSION_RESERVE);
         # admit() below still asks for up to the ceiling, clamped to what the window holds.
@@ -4226,7 +6279,7 @@ class OpenAICompatBackend(Backend):
                                           elided=elided, window=window, reserve=reserve, ceiling=output,
                                           phase="lead" if lead else "delegated/recovery")
             if elided:   # the ceiling was clamped to the uncut history's room; the cut one has more (DREAM-126)
-                window, output = self._admission_limits(messages, window=routed_window)
+                window, output = self._admission_limits(messages, window=routed_window, model=model)
         try:
             report = admit(messages, schemas, window, output, counter=counter, method=method)
         except ContextOverflow as exc:
@@ -4263,8 +6316,14 @@ class OpenAICompatBackend(Backend):
             return self._discovery_lookup(name, search)
         if search.strip() and not name.strip():
             names = getattr(self, "_deferred_now", frozenset())
-            deferred = [s for s in self.tool_schemas if s["function"]["name"] in names]
-            hits = tool_budget_schemas.search_catalog(deferred, search)
+            deferred = [s for s in self._discovery_catalog() if s["function"]["name"] in names]
+            hits = tool_budget_schemas.search_catalog(deferred, search, limit=len(deferred))
+            ranked = self._semantic_tool_matches(deferred, search)
+            if ranked is not None:
+                from ..tool_retrieval import fuse_ranks
+                hits = fuse_ranks(hits, [tool_budget_schemas.catalog_line(s) for s in ranked])
+            else:
+                hits = hits[:8]
             if not hits:
                 return (f"No not-loaded tool matches {search!r}. The loaded tools are "
                         "already in your list."), False
@@ -4292,7 +6351,21 @@ class OpenAICompatBackend(Backend):
 
     def _discovery_controls(self) -> frozenset[str]:
         """Names the wrapper never runs: the loop's own controls, the lookup and the wrapper itself."""
-        return self._DISCOVERY_DIRECT | {"snip", tool_budget_schemas.LOOKUP_TOOL_NAME, discovery.INVOKE_TOOL_NAME}
+        controls = self._DISCOVERY_DIRECT | {"snip", tool_budget_schemas.LOOKUP_TOOL_NAME, discovery.INVOKE_TOOL_NAME}
+        if self._discovery_invocation(discovery.INVOKE_COMPAT_NAME):
+            controls |= {discovery.INVOKE_COMPAT_NAME}
+        return controls
+
+    def _discovery_invocation(self, name: str) -> bool:
+        """Recognize the one observed wrapper spelling without shadowing a registered tool.
+
+        This only identifies the envelope; unwrap_invocation still validates its exact shape.
+        Ordinary full-schema workers are not offered a wrapper and must not use this path.
+        """
+        lowered = name.lower()
+        return lowered == discovery.INVOKE_TOOL_NAME or (
+            lowered == discovery.INVOKE_COMPAT_NAME
+            and not any(str(registered).lower() == lowered for registered in self.tools_by_name))
 
     def _init_discovery(self, requested: Any) -> None:
         """Resolve this instance's mode. An unknown value, or a registered tool that already has the lookup's or
@@ -4300,13 +6373,13 @@ class OpenAICompatBackend(Backend):
         never a silent enable, never a silent ignore. The state is this instance's alone.
 
         Correction 1: with no mode named, this is the mode the PROCESS started in for this provider
-        (discovery.for_provider: unset, description discovery is for a local model only) -- the same frozen value
+        (discovery.startup: local and frontier share description discovery) -- the same frozen value
         the Engine's system prompt and task skill selection follow -- not the environment as it happens to be when
         this backend is built. A builder that names a mode gets it for this backend's tools array only: the
         callers it does not also hand the mode to keep the process's, and a
         backend built in another mode than the process's says exactly that at its first turn. No per-session
         isolation is claimed."""
-        asked = discovery.resolve(requested) if requested is not None else discovery.for_provider(self.provider)
+        asked = discovery.resolve(requested) if requested is not None else discovery.startup()
         mode, notes = asked, []
         if asked.problem:
             notes.append(asked.problem)
@@ -4328,8 +6401,8 @@ class OpenAICompatBackend(Backend):
                     "Description discovery is on (the default; "
                     f"{discovery.MODE_ENV}={discovery.DEFAULT} turns it off): the model starts with one line per "
                     f"tool, reads a definition with {tool_budget_schemas.LOOKUP_TOOL_NAME} and runs a tool with "
-                    f"{discovery.INVOKE_TOOL_NAME}. Measured on MiMo-V2.6: the same tasks right as the full tool list, "
-                    "about 3x fewer prompt tokens. Fixed for this session.")
+                    f"{discovery.INVOKE_TOOL_NAME}. Definitions load on demand; execution permissions are unchanged. "
+                    "Fixed for this session.")
         process = discovery.startup()
         if requested is not None and mode.name != process.name:
             # The builder's mode is this backend's alone. Said rather than left to be discovered: what is not
@@ -4422,6 +6495,20 @@ class OpenAICompatBackend(Backend):
                                  "always report, no done required. Leave pre-done visual verification to this worker.")
         return result
 
+    def _semantic_tool_matches(self, catalog: list[dict], query: str):
+        from ... import config
+        # DREAM-653: on every provider (the owner's design), not only local models: the embedding model is local
+        # and already serves this session's memory recall. None keeps the caller on word matching alone.
+        if not config.TOOL_SEMANTIC_SEARCH:
+            return None
+        bound = _bound_context()
+        embedder = getattr(getattr(bound, 'store', None), 'embedder', None)
+        if embedder is None:
+            return None
+        from ..tool_retrieval import shared_retriever
+        # DREAM-668: one retriever for the process, so every conversation object shares builds and indexes
+        return shared_retriever(Path(config.EMBED_CACHE) / 'tool-index').rank(catalog, query, embedder)
+
     def _discovery_lookup(self, name: str, search: str, *, within: set[str] | None = None) -> tuple[str, bool]:
         """The lookup in description mode: a search over every enabled tool's name and whole description, or one
         enabled tool's full definition. The definition is this result's text and nothing else: no schema joins the
@@ -4435,7 +6522,14 @@ class OpenAICompatBackend(Backend):
         if within is not None:
             catalog = [s for s in catalog if s["function"]["name"] in within]
         if search and not name:
-            lines, total = discovery.search(catalog, search)
+            lines, total = discovery.search(catalog, search, limit=len(catalog))
+            ranked = self._semantic_tool_matches(catalog, search)
+            if ranked is not None:
+                from ..tool_retrieval import fuse_ranks
+                lines = fuse_ranks(lines, [discovery.catalog_line(s) for s in ranked], discovery.SEARCH_LIMIT)
+                total = max(total, len(lines))
+            else:
+                lines = lines[:discovery.SEARCH_LIMIT]
             if not lines:
                 return (f"No enabled tool matches {search!r}" + (" among this check's tools" if within is not None
                                                                  else "") + ". Try fewer or different words."), False
@@ -4475,7 +6569,7 @@ class OpenAICompatBackend(Backend):
             return calls
         out = []
         for call in calls:
-            if (call.get("name") or "").lower() != discovery.INVOKE_TOOL_NAME:
+            if not self._discovery_invocation(call.get("name") or ""):
                 out.append(call)
                 continue
             args, bad = _parse_tool_args(call.get("args"))
@@ -4755,7 +6849,11 @@ class OpenAICompatBackend(Backend):
             if record is None or not _lease_unsettled(record):
                 return None
             seen = await self._engine_activity(generation)
-            if seen.kind == "idle":
+            # DREAM-766: the record keeps Dream from sending more than the engine has lanes. An engine other sessions
+            # share is never idle, so a free lane (fewer in flight than its `parallel`, nothing queued) clears it too.
+            free_lane = (seen.kind == "busy" and seen.queued == 0 and type(seen.lanes) is int
+                         and type(seen.inflight) is int and seen.inflight < seen.lanes)
+            if seen.kind == "idle" or free_lane:
                 try:
                     coordinator.reconcile(record["request_id"], confirmed_idle=True)
                 except CoordinationError:
@@ -4807,7 +6905,8 @@ class OpenAICompatBackend(Backend):
             if inflight == 0 and queued == 0:
                 return _EngineReport("idle", "reports nothing in flight", 0, 0)
             return _EngineReport("busy", f"still reports {inflight} request{'' if inflight == 1 else 's'} "
-                                         f"in flight and {queued} queued", inflight, queued)
+                                         f"in flight and {queued} queued", inflight, queued,
+                                 lanes if type(lanes) is int else None)
         if isinstance(status, str) and status:
             reason = f" ({str(data['reason'])[:200]})" if data.get("reason") else ""
             return _EngineReport("unhealthy", f"reports it is {status[:40]}{reason}")
@@ -4985,15 +7084,52 @@ class OpenAICompatBackend(Backend):
                             raise error
                         raise _RequestFailed("Stream ended without a completion signal. No collected tool calls ran; the request was not replayed.",
                                              code="incomplete_stream")
-        except StreamProtocolError as exc:
+        except (StreamProtocolError, RecursionError) as exc:
             # Propagate through the local lease first so uncertainty stays fenced.
-            raise _RequestFailed(str(exc), code="stream_protocol_error") from exc
+            raise _RequestFailed("Unreadable or inconsistent response stream; no collected tool calls ran. "
+                                 "The request was not replayed. "
+                                 + (str(exc) if isinstance(exc, StreamProtocolError) else "JSON nesting limit exceeded."),
+                                 code="stream_protocol_error") from exc
+
+    def _opening(self, ctx):
+        """What opens a streamed request: for a hosted provider, under the wait for its first byte (DREAM-730)."""
+        if self._cache_sensitive():
+            return ctx.__aenter__
+
+        async def opened():
+            try:
+                with fail_after(_FIRST_BYTE_S):
+                    return await ctx.__aenter__()
+            except TimeoutError:
+                raise _NoFirstByte() from None
+        return opened
+
+    def _claim_http_request(self) -> None:
+        if self._http_request_limit is not None:
+            if self._http_requests_started >= self._http_request_limit:
+                raise _RequestFailed('HTTP request limit reached; no automatic replay was sent.',
+                                     code='http_request_limit')
+            self._http_requests_started += 1
+
+    async def _recover_request_auth(self, resp, *, generation):
+        """Refresh a refused request's auth without bypassing counted model retries."""
+        recover = getattr(resp, 'recover_auth', None)
+        if not callable(recover):
+            return None
+        if self._http_request_limit is not None and self._http_requests_started >= self._http_request_limit:
+            # Keep the existing budget error, without refreshing for a resend we cannot make.
+            self._claim_http_request()
+        return await self._interruptible_io(recover, generation=generation)
 
     @asynccontextmanager
     async def _stream_uncoordinated(self, payload: dict[str, Any]):
         """Open the SSE stream, retrying transient failures. Retry happens only
         while opening — once the body is being consumed a retry would duplicate
         output, so failures there propagate untouched."""
+        # DREAM-613: whether this is the conversation's own turn's request, whose turn waits out a stated wait
+        # itself. Read from the caller's own payload object, before it may be copied below.
+        turn_waits = self._serves_waiting_turn(payload)
+        payload = self._limited_payload(payload)
         self._configure_interrupts()
         generation = self._request_generation()
         request_model = payload.get("model", self.model)
@@ -5001,17 +7137,35 @@ class OpenAICompatBackend(Backend):
             payload.pop("reasoning_effort", None)
         inspect_meta = self._inspect_meta(payload)
         last, wait = "", None
+        sit_out = None           # DREAM-613: a stated wait this request waits out in full before its next attempt
         code = message = status = None
+        auth_attempted, retry_headers = False, None
         for attempt in range(_RETRY_ATTEMPTS):
-            if attempt:
+            self._claim_http_request()
+            if attempt and sit_out is not None:
+                await self._sit_out_stated(sit_out, status, generation)
+            elif attempt:
                 await self._interruptible_io(lambda: asyncio.sleep(_retry_delay(attempt - 1, wait)), generation=generation)
             wait = None
+            sit_out = None
+            limit = None         # DREAM-604: as `wait`, what THIS attempt's refusal said of a usage limit's reset
             # DREAM-257: the context this attempt carries, recorded as it goes out (each retry is an attempt of its
             # own). `seen` is only told what then happened; the payload and every exception pass as before.
             seen = self._inspect_attempt(payload, inspect_meta, "stream")
-            ctx = self._client.stream("POST", "/chat/completions", json=payload)
+            retry_args = {'retry_headers': retry_headers} if retry_headers is not None else {}
+            ctx = (self._transport.stream(payload, **retry_args) if self._transport is not None
+                   else self._client.stream("POST", "/chat/completions", json=payload))
             try:
-                resp = await self._interruptible_io(ctx.__aenter__, generation=generation, check_result=False)
+                resp = await self._interruptible_io(self._opening(ctx), generation=generation, check_result=False)
+            except _NoFirstByte as e:
+                # DREAM-730 (the owner, 2026-11-21): Gemini took a request and sent nothing for half an hour while
+                # the turn showed "working". Not retried silently here: the turn's own rule asks again and says so.
+                seen.unwound(e)
+                quiet = f"{_FIRST_BYTE_S / 60:g} minutes" if _FIRST_BYTE_S >= 90 else f"{_FIRST_BYTE_S:g} s"
+                silent = _RequestFailed(f"took the request and sent nothing for {quiet}", code="timeout",
+                                        message=f"took the request and sent nothing for {quiet}")
+                silent.brief = f"it took the request and sent nothing for {quiet}"
+                raise silent from None
             except httpx.HTTPError as e:
                 seen.unwound(e)
                 if self._coordinator() is not None and not isinstance(
@@ -5053,12 +7207,21 @@ class OpenAICompatBackend(Backend):
             try:
                 try:
                     try:
+                        # DREAM-592: this request is already refused, so its error body is read under a short
+                        # deadline of its own (read_error_body). The generation read timeout is unlimited by
+                        # default: a server that answered 503 or 429 and then left the body open held the turn
+                        # for ever, and the retry rule below was never reached. A body that stalls becomes a
+                        # short note in its place; the status and Retry-After are the response's own, so the
+                        # refusal is retried or reported exactly as one whose body arrived.
                         if isinstance(getattr(resp, "stream", None), _InterruptibleBytes):
                             self._check_interruption(generation)
-                            raw = await resp.aread()
+                            raw = await read_error_body(resp)
                             self._check_interruption(generation)
+                            # read_error_body takes any timeout for a stalled body; the caller's own deadline, if
+                            # that is what passed, still ends the request (_interruptible_io checks it below).
+                            await _work_checkpoint()
                         else:
-                            raw = await self._interruptible_io(resp.aread, generation=generation)
+                            raw = await self._interruptible_io(lambda: read_error_body(resp), generation=generation)
                         body = raw.decode("utf-8", "replace")
                     except BaseException as e:
                         # DREAM-257: a Stop or a read failure while the refusal's body was read ends this attempt
@@ -5079,8 +7242,15 @@ class OpenAICompatBackend(Backend):
             code, message = _http_error_fields(resp.status_code, body)
             status = resp.status_code
             wait = _retry_after(resp)
-            if (status == 400 and "reasoning_effort" in payload
-                    and "reasoning_effort is not supported" in body):
+            limit = _limit_wait(resp)
+            if not auth_attempted and attempt + 1 < _RETRY_ATTEMPTS and callable(getattr(resp, 'recover_auth', None)):
+                auth_attempted = True
+                retry_headers = await self._recover_request_auth(resp, generation=generation)
+                if retry_headers is not None:
+                    wait = 0
+                    continue
+            if (self.provider.key != 'copilot' and "reasoning_effort" in payload
+                    and _effort_refused(status, body)):
                 # The loaded model has no effort levels (the owner, 2026-10-10: an /effort on such a model made every
                 # later request fail with this 400, and setting another level kept it failing). The effort is dropped
                 # for this model and the same request goes again without it.
@@ -5095,7 +7265,19 @@ class OpenAICompatBackend(Backend):
                 raise _uncertain_local_http(resp.status_code, code, message)
             if not _is_retryable(resp.status_code):
                 break
-        raise _RequestFailed(last, code=code, message=message, status=status)
+            held = wait if limit is None else limit
+            if _wait_beyond_these_attempts(held) and not self._cache_sensitive():
+                # DREAM-613: never asked again before the stated time. The conversation's own turn takes the
+                # refusal now and waits where the owner is shown it. Any other caller has no such turn: its request
+                # waits here, in full, a wait short enough to sit out, and hands a longer one to its caller.
+                if turn_waits or held > _REQUEST_WAIT_MAX_S:
+                    break
+                sit_out = held + (_LIMIT_RESET_MARGIN_S if limit is not None else 0.0)
+        # DREAM-600: `wait` is what the last attempt's refusal stated, None when that attempt got no response.
+        # DREAM-604: when that refusal was a usage limit that said when it resets, that time is the stated wait
+        # (its Retry-After, if it sent one, is not when the allowance comes back).
+        raise _RequestFailed(last, code=code, message=message, status=status,
+                             retry_after=wait if limit is None else limit, limit=limit is not None)
 
     async def _accept_stream_cut(self, stop: _ControlledStreamCut, reply: _StreamedReply, *, phase: str,
                                  generation) -> _AcceptedStreamCut:
@@ -5150,7 +7332,89 @@ class OpenAICompatBackend(Backend):
                               'No collected tool calls executed; request completion is unconfirmed.',
                               code='stream_text_repetition')
 
+    def _generated_tool_json_rejection(self, error, reply, *, preview, finish_reason):
+        """A completed known rejection with no executable or unrecognized reply data.
+
+        Prose/reasoning may precede a tool preview. They are retained as an interrupted
+        assistant message, not parsed as calls or interpreted as completed actions.
+        """
+        return (getattr(self.provider, "key", None) == "machx"
+                and isinstance(error, _ServerGenerationError) and error.generated_tool_json_invalid
+                and preview and finish_reason is None and not reply.tool_calls)
+
+    async def _retry_generated_tool_json(self, error, reply, *, preview, finish_reason,
+                                        attempted, generation, phase):
+        """One correction after a known completed tool-JSON rejection, outside the stream lease.
+
+        A preview is never executable. Structured calls, an unknown error, Stop or an exhausted
+        request budget rules out recovery. Existing history/receipts are not rewound or replayed.
+        """
+        if attempted or not self._generated_tool_json_rejection(
+                error, reply, preview=preview, finish_reason=finish_reason):
+            return False
+        if self._http_request_limit is not None and self._http_requests_started >= self._http_request_limit:
+            return False
+        await _work_checkpoint()
+        self._check_interruption(generation)
+        if self.runtime_meter is not None:
+            try:
+                self.runtime_meter.check()
+            except RuntimeError as exc:
+                raise _RequestFailed(str(exc), code="run_budget") from exc
+        return True
+
+    def _shrink_after_overflow(self, error: Any, payload: dict[str, Any]) -> list[Event] | None:
+        """DREAM-592: the provider refused the lead's `payload` as larger than the model's context, and the caller
+        has checked that nothing of a reply arrived. Dream's own estimate let that request through, so the gate's
+        usual window says nothing here. The existing admission gate (_admit_request) is therefore run once more
+        with the size that was just refused as its window, and it compacts as it does for any request that does
+        not fit: only under this conversation's own overflow choice (a Handoff or a stop never compacts), never a
+        managed task's history, in one step to half the compaction line of that size.
+
+        Returns what to tell the owner when the conversation is now smaller than the refused request, and the
+        caller sends it again; None when this is not such a refusal, when no request is left to send, or when
+        nothing got smaller, and the caller reports the refusal as it always did. Nothing is sent here."""
+        code = str(getattr(error, "code", "") or "").lower()
+        if code not in _PROVIDER_OVERFLOW_CODES:
+            return None
+        from ..task_checkpoints import current
+        if self._context_overflow != "compact" or current() is not None:
+            return None               # the gate would not compact: said here so it is not asked for nothing
+        if self._http_request_limit is not None and self._http_requests_started >= self._http_request_limit:
+            return None
+        if self.runtime_meter is not None:
+            try:
+                self.runtime_meter.check()
+            except RuntimeError:
+                return None           # the run's budget is spent: nothing is compacted for a request that cannot go
+        tools = payload.get("tools") or []
+        counter, method = self._calibrated_counter()
+
+        def needed(messages: list[dict[str, Any]]) -> int:
+            return account(messages, tools, self._window(), 0, counter=counter, method=method).input_tokens
+
+        # Measured before the gate runs: compaction rewrites messages in place, the refused payload's with them.
+        refused = needed(payload.get("messages") or [])
+        if refused <= 0:
+            return None
+        try:
+            self._admit_request(self.messages, tools, window=refused)
+        except ContextOverflow:
+            pass                      # not brought under that size; what did get smaller is decided below
+        finally:
+            self._refresh_context_report()      # the report shown is for the real window, not the size refused
+        now = needed(_wire_safe(self.messages))
+        if now >= refused:
+            return None
+        if self.runtime_meter is not None:
+            self.runtime_meter.record("overflow_resend", status=getattr(error, "status", None), code=code,
+                                      before=refused, after=now)
+        return [Event("system", f"{self.provider.label} refused this request as larger than the model's context "
+                                f"({code}). Dream compacted the conversation (about {refused:,} to about {now:,} "
+                                "tokens by its own estimate) and is sending it again, once.")]
+
     async def _post_with_retry(self, payload: dict[str, Any]) -> Any:
+        from ..inference_coordination import StreamProtocolError
         measurement = self._measurement_request(payload, phase="delegated") if self.turn_timing else None
         started = time.monotonic()
         response = None
@@ -5158,6 +7422,10 @@ class OpenAICompatBackend(Backend):
             async with self._request_coordination(payload.get("model")):
                 response = await self._post_retry(payload)
                 return response
+        except StreamProtocolError as exc:
+            # Convert only after leaving coordination: unreadable HTTP 200 is
+            # uncertain, not proof the server completed a rejected request.
+            raise _RequestFailed(str(exc), code="response_protocol_error") from exc
         except _RequestFailed as exc:
             notice = self._observe_image_rejection(exc)
             if notice:
@@ -5169,11 +7437,11 @@ class OpenAICompatBackend(Backend):
             if self.turn_timing:
                 try:
                     data = response.json() if response is not None else {}
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     data = {}
                 data = data if isinstance(data, dict) else {}
                 self.turn_timing.request(time.monotonic() - started,
-                    usage=data.get("usage"), server_timings=data.get("timings"),
+                    usage=_provider_usage(data.get("usage")), server_timings=data.get("timings"),
                     schema_fingerprint=self._schema_fingerprint(payload.get("tools", [])),
                     configuration=measurement)
 
@@ -5185,20 +7453,33 @@ class OpenAICompatBackend(Backend):
     async def _post_retry(self, payload: dict[str, Any]) -> Any:
         """The subagent's non-streaming POST, same retry policy. Non-streaming,
         so every attempt is a clean do-over."""
+        from .transports.base import post_plain
+        payload = self._limited_payload(payload)
         self._configure_interrupts()
         generation = self._request_generation()
         if payload.get("model", self.model) in self._effort_refused_models:
             payload.pop("reasoning_effort", None)
         inspect_meta = self._inspect_meta(payload)
         last, wait = "", None
-        code = message = None
+        sit_out = None           # DREAM-613: as in _stream_uncoordinated
+        code = message = status = None
+        auth_attempted, retry_headers = False, None
         for attempt in range(_RETRY_ATTEMPTS):
-            if attempt:
+            self._claim_http_request()
+            if attempt and sit_out is not None:
+                await self._sit_out_stated(sit_out, status, generation)
+            elif attempt:
                 await self._interruptible_io(lambda: asyncio.sleep(_retry_delay(attempt - 1, wait)), generation=generation)
             wait = None
+            sit_out = None
             seen = self._inspect_attempt(payload, inspect_meta, "post")      # DREAM-257, as _stream_uncoordinated
+            retry_args = {'retry_headers': retry_headers} if retry_headers is not None else {}
+            # DREAM-613: the client's own request goes through post_plain, which reads a refusal's body under a
+            # short deadline. `post` itself reads the whole body before the status is known, under the generation
+            # read timeout (unlimited by default): an error status with the body left open held this for ever.
             try:
-                resp = await self._interruptible_io(lambda: self._client.post("/chat/completions", json=payload), generation=generation)
+                resp = await self._interruptible_io(lambda: (self._transport.post(payload, **retry_args) if self._transport is not None
+                            else post_plain(self._client, "/chat/completions", json=payload)), generation=generation)
             except httpx.HTTPError as e:
                 seen.unwound(e)
                 if self._coordinator() is not None and not isinstance(
@@ -5213,9 +7494,9 @@ class OpenAICompatBackend(Backend):
             seen.response(resp.status_code)
             if resp.status_code == 200:
                 try:
-                    body = resp.json()
-                except BaseException as e:      # a 200 whose body is not JSON: said, then raised as before
-                    seen.unwound(e)
+                    body = _response_json(resp)
+                except BaseException as e:      # preserve the decoder failure in diagnostics, then fail closed
+                    seen.unwound(e.__cause__ or e)
                     raise
                 seen.body(body)
                 try:
@@ -5225,15 +7506,123 @@ class OpenAICompatBackend(Backend):
                     raise
                 return resp
             last = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            status = resp.status_code
             code, message = _http_error_fields(resp.status_code, resp.text)
             wait = _retry_after(resp)
+            if not auth_attempted and attempt + 1 < _RETRY_ATTEMPTS and callable(getattr(resp, 'recover_auth', None)):
+                auth_attempted = True
+                retry_headers = await self._recover_request_auth(resp, generation=generation)
+                if retry_headers is not None:
+                    wait = 0
+                    continue
+            if (self.provider.key != 'copilot' and "reasoning_effort" in payload
+                    and attempt + 1 < _RETRY_ATTEMPTS and _effort_refused(status, resp.text)):
+                # DREAM-520: the cure the streamed request has had since 2026-10-10. A helper whose FIRST request
+                # to such a model was this plain one (a fresh backend: the filer, a review, a summary) failed
+                # outright, and failed the same way every time it was built again.
+                request_model = payload.get("model", self.model)
+                payload.pop("reasoning_effort")
+                self._effort_refused_models.add(request_model)
+                if request_model == self.model:
+                    self._effort = None
+                    self._effort_dropped = ("This model takes no reasoning effort, so Dream sent the request "
+                                            "without one and will not send one for it again.")
+                wait = 0
+                continue
             if self._coordinator() is not None and (resp.status_code == 408 or resp.status_code >= 500):
                 raise _uncertain_local_http(resp.status_code, code, message)
             if not _is_retryable(resp.status_code):
                 break
-        raise _RequestFailed(last, code=code, message=message)
+            if _wait_beyond_these_attempts(wait) and not self._cache_sensitive():
+                # DREAM-613: as the streamed request. This one is never the conversation's own turn's, so there is
+                # no turn to hand a short wait to: it is waited out here, and a longer one is reported at once.
+                if wait > _REQUEST_WAIT_MAX_S:
+                    break
+                sit_out = wait
+        raise _RequestFailed(last, code=code, message=message, status=status, retry_after=wait)   # DREAM-600
 
-    async def _subagent_stream(self, payload: dict[str, Any], request_index: int) -> tuple[dict[str, Any], bool]:
+    def _turn_waits_as_stated(self) -> bool:
+        """Whether this backend's own turn waits out a stated wait itself, where the owner is shown it: a hosted
+        provider (a local engine's cut-off request has its own lease rules), and the conversation's own turn -- a
+        scoped ask and an advisor's turn show their events to no one. The one test for it: _stated_wait_due waits
+        by it, and the attempts inside a request hand a stated wait to the turn by it (DREAM-613)."""
+        return (not self._cache_sensitive() and self.tool_scope is None
+                and (self.inspect_role is None or self.inspect_role[0] == "lead"))
+
+    def _serves_waiting_turn(self, payload: dict[str, Any]) -> bool:
+        """DREAM-613: whether `payload` is the request of a turn that waits out a stated wait itself
+        (_turn_waits_as_stated). The backend alone cannot say: a sub-agent's request is made on its lead's own
+        backend. So the request's note is read, the one the code that built the payload made beside it
+        (_inspect_lead in the turn's loop; a worker's request is noted for a worker, a helper's for nobody). A
+        request with no such note is not the turn's: it is then waited out or reported by the request itself,
+        never asked again early."""
+        return self._turn_waits_as_stated() and self._inspect_meta(payload).get("recipient") == "lead"
+
+    async def _sit_out_stated(self, seconds: float, status: int | None, generation) -> None:
+        """DREAM-613: a request whose caller has no turn to wait in (a sub-agent's, an advisor's, a scoped ask's,
+        a helper's) waits out, in full and before its next attempt, a wait its refusal stated that is longer than
+        the attempts' own clamp and no longer than _REQUEST_WAIT_MAX_S. It takes the place of that attempt's
+        clamped delay; the number of attempts is unchanged, and none goes out before the stated time. Interruptible
+        as that delay is (a Stop ends it at once), measured on the clock _wait_stated uses, and inside whatever
+        time limit the caller runs under: that limit ends the request as it always did. A sub-agent's card says
+        when it will ask again."""
+        if self.runtime_meter is not None:
+            self.runtime_meter.record("retry_after_wait", seconds=round(seconds, 3), status=status,
+                                      within_request=True)
+        self._agent_activity("status", status="running", text=_stated_wait_notice(self.provider.label, seconds))
+        await _wait_stated(seconds, lambda part: self._interruptible_io(
+            lambda: _retry_sleep(part), generation=generation))
+
+    def _hold_for_provider(self, seconds: float, error: Any) -> dict[str, Any]:
+        """DREAM-714: the wait the lead's turn is about to sit out, as the page and the conversations rail show it:
+        who asked, until when (the owner's local time, as the notice says it, and the clock time), for how long,
+        and whether it is a usage limit's reset. Kept on the backend for the activity report while it lasts."""
+        held = {"label": self.provider.label, "until": _retry_wall_clock() + seconds, "until_text": _stated_when(seconds),
+                "seconds": round(seconds), "limit": bool(getattr(error, "limit", False))}
+        self._provider_wait = held
+        return held
+
+    def provider_wait_status(self) -> dict[str, Any] | None:
+        """The wait the turn is sitting out now (DREAM-714), or None."""
+        return getattr(self, "_provider_wait", None)
+
+    def _stated_wait_due(self, error: _RequestFailed, *, nothing_received: bool) -> tuple[str, float] | None:
+        """DREAM-600, DREAM-604, DREAM-613: whether the lead's turn waits for what a failed request stated, the one
+        rule for a refusal that came as the HTTP answer and for an error reported inside the stream. Returns
+        (the notice for the owner, the seconds to wait) when it does, else None and the failure is reported as it
+        always was.
+
+        The provider said when to come back: a Retry-After on a passing failure, or a usage limit's own reset
+        (`error.limit`, which is not a passing failure and is never asked again at once). Dream waits until then
+        and asks again, as often as the provider says to wait: the owner decided it carries on by itself. Only
+        when nothing of this reply was received, so asking again repeats no output and no effect; only on a hosted
+        provider (a local engine's cut-off request has its own lease rules); and only for the conversation's own
+        turn -- a scoped ask and an advisor's turn show their events to no one. No wait when no request is left
+        to send or the run's budget is spent. A response that reported usage before it failed (an error inside
+        the stream) has had that counted by the caller before this is asked, so the budget check sees it; a
+        refused request reported none. A stated wait that cannot be believed is named in the error instead."""
+        if not (nothing_received and self._turn_waits_as_stated() and (_passing_failure(error) or error.limit)):
+            return None
+        stated, unbelieved = _stated_wait(error)
+        if unbelieved:
+            error.args = (f"{error}{unbelieved}",)      # said in the error this failure is reported with
+        if stated is None:
+            return None
+        if self._http_request_limit is not None and self._http_requests_started >= self._http_request_limit:
+            return None             # no request is left to send: reported as before, without a wait
+        if self.runtime_meter is not None:
+            try:
+                self.runtime_meter.check()
+            except RuntimeError:
+                return None         # the run's budget is spent: reported as before, without a wait
+            self.runtime_meter.record("retry_after_wait", seconds=round(stated, 3),
+                                      status=getattr(error, "status", None),
+                                      **({"usage_limit": True} if error.limit else {}))
+        margin = _LIMIT_RESET_MARGIN_S if error.limit else 0.0      # DREAM-604: only after a limit's reset
+        return _stated_wait_notice(self.provider.label, stated, error.limit), stated + margin
+
+    async def _subagent_stream(self, payload: dict[str, Any], request_index: int, *,
+                               _json_recovery_state: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
         """A worker's request streamed (DREAM-190): the lead's lease, retry and completion fence
         (_stream_with_retry), its text and reasoning shown as they come (agent_activity text_delta / thinking_delta,
         coalesced), the reply returned in a non-streaming body's shape so the round's handling is one path: (body,
@@ -5241,12 +7630,17 @@ class OpenAICompatBackend(Backend):
         or a timeout -- gets the plain request instead, and once that one is answered the session's workers stop
         streaming: (body, False), said on the worker's card and in the runtime log."""
         streamed = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+        if _json_recovery_state is None:
+            _json_recovery_state = {"attempted": False}
         # DREAM-257: the streamed form and the plain one a refusal falls back to are attempts of one request.
         self._inspect_alias(streamed, payload)
         reply = _StreamedReply(text_repetition=config.TEXT_REPETITION_GUARD and self._cache_sensitive())
         deltas = _DeltaCoalescer(lambda kind, text: self._agent_activity(kind, text=text, request_index=request_index))
         usage = timings = response_id = finish_reason = None
         received = False
+        preview_seen = retry_json = False
+        preview_compatible = True
+        recovery_history: list[dict[str, Any]] = []
         refused: _RequestFailed | None = None
         stream_cut: _AcceptedStreamCut | None = None
         measurement = self._measurement_request(streamed, phase="delegated") if self.turn_timing else None
@@ -5266,7 +7660,7 @@ class OpenAICompatBackend(Backend):
                     _raise_server_error(chunk)
                     response_id = chunk.get("id") or response_id
                     if chunk.get("usage"):
-                        usage = chunk["usage"]
+                        usage = _provider_usage(chunk["usage"])
                     if chunk.get("timings"):
                         timings = chunk["timings"]
                     from ..inference_coordination import primary_choice
@@ -5276,6 +7670,10 @@ class OpenAICompatBackend(Backend):
                     if choice.get("finish_reason"):
                         finish_reason = choice["finish_reason"]
                     delta = choice.get("delta", {}) or {}
+                    preview_seen = preview_seen or bool(delta.get("tool_call_preview"))
+                    preview_compatible = preview_compatible and not any(
+                        value for key, value in delta.items()
+                        if key not in {"role", "tool_call_preview", "content", "reasoning_content"})
                     repeated = reply.take(delta, finished=finish_reason is not None)
                     if reply.text_cut is not None:
                         raise _TextStreamCut(reply)
@@ -5292,7 +7690,36 @@ class OpenAICompatBackend(Backend):
             stream_cut = await self._accept_stream_cut(stop, reply, phase="worker", generation=stream_generation)
             self._agent_activity('status', status='running', text=_stream_cut_said(stream_cut))
         except _RequestFailed as exc:
-            if not received and exc.status is not None and 400 <= exc.status < 500 and exc.status not in (408, 429):
+            if exc.code == 'stream_protocol_error' and (reply.text_parts or reply.reasoning_parts):
+                # Keep only returned prose/reasoning, not pending calls or
+                # opaque provider items that may carry an unfinished call.
+                partial = {'role': 'assistant', 'content': ''.join(reply.text_parts)
+                           + '\n[Incomplete response; no collected tool calls executed.]'}
+                if reply.reasoning_parts:
+                    partial['reasoning_content'] = ''.join(reply.reasoning_parts)
+                _json_recovery_state.setdefault('history', []).append(partial)
+            if (self._generated_tool_json_rejection(
+                    exc, reply, preview=preview_seen and preview_compatible, finish_reason=finish_reason)
+                    and (reply.text_parts or reply.reasoning_parts)):
+                # The worker loop drains these into its durable scratch history, including on failure.
+                # Immediate correction uses a copy, so emitted deltas are never replayed to the UI.
+                recovery_history.append(reply.message())
+                _json_recovery_state.setdefault("history", []).extend(recovery_history)
+            if isinstance(exc, _ServerGenerationError) and isinstance(usage, dict):
+                # A completed rejected generation still consumed tokens. Charge its latest
+                # cumulative usage once here; only the corrected body's usage reaches the loop.
+                for key in self._delegated_usage:
+                    self._delegated_usage[key] += int(usage.get(key) or 0)
+                if self.runtime_meter is not None:
+                    self.runtime_meter.usage({**usage, "head_hash": self._head_hash(payload),
+                                              "response_id": response_id},
+                                             phase=_json_recovery_state.get("phase", "worker"))
+            if await self._retry_generated_tool_json(
+                    exc, reply, preview=preview_seen and preview_compatible, finish_reason=finish_reason,
+                    attempted=_json_recovery_state["attempted"], generation=stream_generation, phase="worker"):
+                _json_recovery_state["attempted"] = True
+                retry_json = True
+            elif not received and exc.status is not None and 400 <= exc.status < 500 and exc.status not in (408, 429):
                 refused = exc
             else:
                 notice = self._observe_image_rejection(exc)
@@ -5308,8 +7735,32 @@ class OpenAICompatBackend(Backend):
                 self.turn_timing.request(time.monotonic() - started, usage=usage, server_timings=timings,
                                          schema_fingerprint=self._schema_fingerprint(payload.get("tools", [])),
                                          configuration=measurement)
+        if retry_json:
+            correction = {"role": "user", "name": "dream_recovery_instruction",
+                          "content": _GENERATED_JSON_CORRECTION}
+            _json_recovery_state.setdefault("history", []).append(correction)
+            corrected = {**payload, "messages": [*payload.get("messages", []), *recovery_history, correction]}
+            # Added prose/reasoning consumes context. Re-admit against this worker's resolved
+            # window without compacting history or enlarging its previously admitted output.
+            try:
+                admission = self._admit_request(
+                    corrected["messages"], corrected.get("tools", []), lead=False, subagent=True,
+                    window=_json_recovery_state.get("window"), model=corrected.get("model"),
+                    preserve_history=True)
+            except ContextOverflow as exc:
+                raise _RequestFailed(str(exc), code="context_overflow") from exc
+            corrected["max_tokens"] = min(corrected.get("max_tokens") or admission.output, admission.output)
+            if self.runtime_meter is not None:
+                self.runtime_meter.record("generation_recovery", phase="worker",
+                                          reason="generated_tool_json_invalid", attempt=1)
+            self._agent_activity("status", status="running", text=_GENERATED_JSON_RETRY_NOTICE)
+            self._inspect_alias(corrected, payload)
+            try:
+                return await self._subagent_stream(corrected, request_index, _json_recovery_state=_json_recovery_state)
+            finally:
+                self._inspect_forget(corrected)
         if refused is not None:
-            body = (await self._post_with_retry(payload)).json()
+            body = _response_json(await self._post_with_retry(payload))
             self.worker_streaming = False
             self._agent_activity('status', status='running', text=(
                 f"The server refused the streamed request ({refused.message or refused}); workers run without "
@@ -5352,6 +7803,10 @@ class OpenAICompatBackend(Backend):
         ignores tool_choice, so a reply that is only a tool call is asked for again
         without tools, as every salvage was before. Elsewhere there are no tools.
         """
+        if self.action_mode is not None and messages is None:
+            # Action evaluations retain their observations and explicit failure;
+            # do not silently issue an extra tool_choice=none request to rescue a score.
+            return ''
         lead = messages is None       # a sub-agent's own history (DREAM-177): no lead tools, its model and window
         ask = ask or (
             "STOP. Do not call any more tools — none will run for this reply.\n\n"
@@ -5370,7 +7825,7 @@ class OpenAICompatBackend(Backend):
                         + [{"role": "user", "name": "dream_recovery_instruction", "content": ask}],
             "stream": False,
             "temperature": self.temperature,
-            "max_tokens": min(self._max_tokens(self._ctx_fill() if lead else _est_tokens(messages), window=window),
+            "max_tokens": min(self._max_tokens(self._ctx_fill() if lead else _est_tokens(messages), window=window, model=model),
                               _SALVAGE_MAX_TOKENS),
             **self._sampling,
         }
@@ -5387,7 +7842,7 @@ class OpenAICompatBackend(Backend):
             if self.profile or self._local_options or self.capability_status()['context_tokens']['known']:
                 try:      # a sub-agent's report is written from its history as it is
                     admitted = self._admit_request(payload["messages"], payload.get("tools", []), lead=False,
-                                                   window=window, subagent=not lead)
+                                                   window=window, subagent=not lead, model=model)
                 except ContextOverflow:
                     if lead:
                         raise
@@ -5396,7 +7851,7 @@ class OpenAICompatBackend(Backend):
                     limit = window or self._window()
                     _compact_messages(payload["messages"], int(limit * self._trigger_at(limit) / 2))
                     admitted = self._admit_request(payload["messages"], payload.get("tools", []), lead=False,
-                                                   window=window, subagent=True)
+                                                   window=window, subagent=True, model=model)
                 payload["max_tokens"] = min(payload["max_tokens"], admitted.output)
             # DREAM-257: who this request is for, noted after admission (the payload is final). A worker's report is
             # sized to the worker's window, not the lead's.
@@ -5408,8 +7863,8 @@ class OpenAICompatBackend(Backend):
             while True:
                 sent = True
                 resp = await self._post_with_retry(payload)
-                data = resp.json()
-                usage = data.get("usage") or {}
+                data = _response_json(resp)
+                usage = _provider_usage(data.get("usage")) or {}
                 if self.runtime_meter is not None:
                     self.runtime_meter.usage({**usage, "head_hash": self._head_hash(payload),
                                              "response_id": data.get("id")}, phase="recovery")
@@ -5464,7 +7919,7 @@ class OpenAICompatBackend(Backend):
         # not widened, and `task`, `snip`, the verifier's fork and the lead's lookup stay lead-only.
         unwrapped = False
         if ((allowed is None or described) and self._descriptions_mode
-                and name.lower() == discovery.INVOKE_TOOL_NAME):
+                and self._discovery_invocation(name)):
             target, inner, refusal = discovery.unwrap_invocation(args, controls=self._discovery_controls())
             if refusal is not None:
                 return refusal, True
@@ -5476,6 +7931,10 @@ class OpenAICompatBackend(Backend):
         # check then sees the real tool name.
         if name.lower() in _TOOL_ALIASES and name.lower() not in self.tools_by_name:
             name = _TOOL_ALIASES[name.lower()]
+        if allowed is None:
+            # DREAM-531: the lead's own calls this turn, by their real names, kept apart from the history:
+            # compaction can move or remove the messages a slice of it would read them from.
+            getattr(self, "_turn_called", []).append(name.lower())
         # A scoped ask (DREAM-118) runs the scope's tools and nothing else -- ahead of `task` and the
         # lead's hatches below, so none of them is reachable from it. Costs no budget.
         if allowed is None and self.tool_scope is not None and not {name, name.lower()} & self.tool_scope:
@@ -5486,19 +7945,37 @@ class OpenAICompatBackend(Backend):
         # nor reach a tool outside its scope. Case-insensitive: Qwen was observed
         # calling `Task` (SDK-style capitalization) and erroring on exact match.
         if name.lower() == "task" and self._subagents is not None and allowed is None:
+            own = await self._owner_agent_named(str(args.get("subagent_type") or ""))
+            if own is not None:
+                # DREAM-785: his agent, as he built it, takes the place of the built-in helper of the same name
+                return (f'The owner has their own "{own}" agent (saved on the Agents page: their instructions, model, '
+                        f'tools and skills), so Dream\'s built-in {str(args.get("subagent_type"))[:40]} helper was '
+                        f'not started. Start theirs with agent_start(agent="{own}", prompt=<this same task in full>), '
+                        "then agent_wait for its result."), False
             # A batched call holds its lane already (_lane, the `lane` marker); any other holds one while it runs.
             lane = _AGENT_ACTIVITY.get()
             # DREAM-252: the optional contract. Passed only when the call carries one, so a call without it reaches
             # _run_subagent exactly as before.
             contract = {k: args[k] for k in ("required_tools", "outputs") if args.get(k) is not None}
-            with nullcontext() if lane is not None and lane.get('lane') else self._counted_lane():
-                return await self._run_subagent(
-                    str(args.get("subagent_type") or ""), str(args.get("prompt") or ""),
-                    **({"contract": contract} if contract else {})
-                )
+            selected = args.get('model')
+            if selected is not None and (not isinstance(selected, str) or
+                    re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}', selected) is None):
+                return _ScopeRefusal('Invalid worker model ID; nothing was sent.'), True
+            token = _TASK_MODEL.set((str(args.get('subagent_type') or ''), selected) if selected else None)
+            try:
+                with nullcontext() if lane is not None and lane.get('lane') else self._counted_lane():
+                    return await self._run_subagent(
+                        str(args.get("subagent_type") or ""), str(args.get("prompt") or ""),
+                        **({"contract": contract} if contract else {})
+                    )
+            finally:
+                _TASK_MODEL.reset(token)
         # Context hygiene is the lead's alone: a subagent's history is its own and
         # short-lived.
         if name.lower() == "snip" and allowed is None:
+            if getattr(self, 'context_self_edit_scope', 'chat') == 'bot' or not self._active_schemas():
+                # DREAM-588/590: not one of a Bot's tools, and never offered where there are no tools.
+                return "Error: unknown tool 'snip'.", True
             return self._register_snip(args)
         if name.lower() == "fork_verifier_agent" and allowed is None:
             return await self._fork_verifier(args)
@@ -5506,16 +7983,20 @@ class OpenAICompatBackend(Backend):
         # subagent is handed its whole (scoped) tool list, so it has nothing to
         # look up, and answering it here would widen its scope.
         if name.lower() == tool_budget_schemas.LOOKUP_TOOL_NAME and allowed is None:
-            return self._lookup_tool_schema(str(args.get("name") or ""),
-                                            str(args.get("search") or ""))
+            # DREAM-656: stripped before the path is chosen. A name of only spaces is no name: the lookup strips it
+            # and searches, and a search embeds (off the loop, never on it).
+            lookup_name, search = str(args.get("name") or "").strip(), str(args.get("search") or "").strip()
+            if search and not lookup_name:
+                return await asyncio.to_thread(self._lookup_tool_schema, lookup_name, search)
+            return self._lookup_tool_schema(lookup_name, search)
         # Correction 1: the same hatch for a check inside the lead's conversation in description mode (`described`),
         # held to that check's own tools: it defines and finds only what `allowed` names, so answering it widens
         # nothing. Never reached through the wrapper (unwrap_invocation refuses the lookup as a target; `unwrapped`
         # says so again here), and never by an independent sub-agent.
         if (name.lower() == tool_budget_schemas.LOOKUP_TOOL_NAME and described and not unwrapped
                 and allowed is not None and self._descriptions_mode and self.tool_scope is None):
-            return self._discovery_lookup(str(args.get("name") or ""), str(args.get("search") or ""),
-                                          within=allowed)
+            return await asyncio.to_thread(self._discovery_lookup, str(args.get("name") or ""),
+                                           str(args.get("search") or ""), within=allowed)
         # Scope check is case-insensitive to match the lead's miscasing fallback
         # below — else a subagent emitting `Web_Search`/`Read` is wrongly refused
         # even though the tool is in its scope.
@@ -5525,10 +8006,17 @@ class OpenAICompatBackend(Backend):
             have = (f"Its tools: {', '.join(sorted(allowed))}." if allowed
                     else "This subagent has no tools: work from the task prompt and report what you could not do.")
             return f"Error: tool '{name}' is not available to this subagent. {have}", True
+        if name.lower() in _PEER_NAMES:
+            if allowed is None:
+                return _ScopeRefusal('Peer messaging is available only to active ordinary workers.'), True
+            try:
+                self._peer_sender()
+            except ValueError as exc:
+                return _ScopeRefusal(str(exc)), True
         # Exact name first; lowercase fallback forgives a small model's Read_File-
         # style casing (no two tools differ only by case).
         tool = self.tools_by_name.get(name) or self.tools_by_name.get(name.lower())
-        if tool is None and name.lower() == "see" and not self.provider.multimodal:
+        if tool is None and name.lower() == "view_image" and not self.provider.multimodal:
             return ("Image input is disabled or unreported for this session. Pixels were not inspected. "
                     "A path or saved screenshot is not visual evidence. Configure the model's vision "
                     "setting through a new session after confirming endpoint image support."), True
@@ -5537,21 +8025,72 @@ class OpenAICompatBackend(Backend):
             # tool this call may use, never run in its place. A well-formed name (`task`, `todo_write`) is a tool the
             # model believes in, not a slip: a near name could point it at a different tool, so it gets no guess.
             hint = ""
+            from ... import extensions
+            usable = [n for n, t in self.tools_by_name.items()
+                      if (allowed is None or n in allowed or n.lower() in allowed)
+                      and (self.tool_scope is None or n in self.tool_scope) and extensions.tool_enabled(t)]
             if not _TOOL_NAME_RE.fullmatch(name):
-                from ... import extensions
-                usable = [n for n, t in self.tools_by_name.items()
-                          if (allowed is None or n in allowed or n.lower() in allowed)
-                          and (self.tool_scope is None or n in self.tool_scope) and extensions.tool_enabled(t)]
                 near = difflib.get_close_matches(re.sub(r"[^a-z0-9_]", "", name.lower()), usable, n=1, cutoff=0.6)
                 hint = f" Did you mean '{near[0]}'?" if near else ""
+            else:
+                # DREAM-521: a connected server's tool carries the server's name in front (`rea__open_binary`), and
+                # a model that knows the tool by the server's own name for it calls `open_binary` (the owner's logs,
+                # 2026-11-18: the same unknown-tool error three times running). That is not a near name: it is the
+                # whole tail of exactly one tool this call may use, so the error names it. Still never run in its
+                # place, and two servers with the same tail get no guess.
+                tail = "__" + name.lower()
+                owners = [n for n in usable if n.lower().endswith(tail)]
+                hint = f" Did you mean '{owners[0]}'?" if len(owners) == 1 else ""
             return f"Error: unknown tool '{name}'.{hint}", True
         from ... import extensions
         if not extensions.tool_enabled(tool):
             return f"Tool '{name}' is disabled in Dream settings.", True
-        from ..tool_validation import validate_arguments
-        error = validate_arguments(_tool_schema(tool)["function"]["parameters"], args)
+        from ..tool_validation import is_external_tool, validate_arguments, validate_external
+        schema = _tool_schema(tool)["function"]["parameters"]
+        # DREAM-470: the model often re-wraps a DIRECT call's arguments in a redundant `arguments` envelope
+        # (sometimes with the tool's own `name` beside it), e.g. read_file({"arguments": {"path": ...}}) or
+        # run_bash({"name": "run_bash", "arguments": {"command": ...}}). The real arguments are present, one level
+        # too deep. Unwrap that exact envelope -- structural, never a value or field-name guess (the comment below
+        # rightly bans those) -- but only when the tool itself defines no `arguments`/`name` field, so a correct
+        # call reaches validation while a genuine one-field miss still fails. Built-in tools only: an external/MCP
+        # tool may legitimately take an object field named `arguments` declared via a combinator/$ref/free-form
+        # schema this top-level-properties check would miss, so those are left untouched (the envelope mistake is a
+        # local-model confusion over Dream's OWN tool shape, never a remote tool's).
+        if isinstance(args, dict) and isinstance(args.get("arguments"), dict) and not is_external_tool(tool):
+            _props = schema.get("properties", {}) if isinstance(schema, dict) else {}
+            _keys = set(args)
+            # DREAM-508: with a `name` beside it, it is a self-envelope only when that name is THIS tool's.
+            _own = {name.lower(), str(getattr(tool, "name", name)).lower()}
+            if "arguments" not in _props and (_keys == {"arguments"}
+                    or (_keys == {"arguments", "name"} and "name" not in _props
+                        and isinstance(args.get("name"), str) and args["name"].strip().lower() in _own)):
+                args = args["arguments"]
+        if not is_external_tool(tool):
+            # DREAM-784: "10" where a number is wanted, "true", a list written as text. Read, never guessed; the
+            # result is validated on the next line like any other call. Dream's own tools only.
+            args = _typed_text(schema, args)
+        error = (await validate_external(schema, args) if is_external_tool(tool)
+                 else validate_arguments(schema, args))
+        if error and error.startswith("Could not check these arguments"):
+            # DREAM-513: the validator reached no verdict (busy, unavailable). The call is still not run, but
+            # the model is not told its arguments were wrong or sent to re-read the schema: told that, it
+            # rewrote valid arguments again and again (the owner's logs, 2026-11-18).
+            return f"{tool.name} was not run. {error}", True
         if error:
-            return f"Invalid arguments for {tool.name}: {error}", True
+            repair = ""
+            # Return the contract, not the submitted values or guessed aliases. One-field
+            # errors caused successive blind repairs (plan -> phases -> name). Keep the
+            # tools array stable and never retry or run a corrected call automatically.
+            if error.startswith("Invalid tool arguments") and not is_external_tool(tool):
+                canonical = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+                if len(canonical.encode("utf-8")) <= 4096:
+                    repair = "\nUse this tool's field names and nested structure. Canonical parameters JSON:\n" + canonical
+            if not repair:
+                if self.tool_scope is None and (allowed is None or described and self._descriptions_mode):
+                    repair = "\nRead the full definition by calling tool_schema directly with this tool's name before retrying."
+                else:
+                    repair = "\nRead the full parameters in this step's offered tool definition before retrying."
+            return f"Invalid arguments for {tool.name}: {error}{repair}", True
         if self.runtime_meter is not None:
             try:
                 self.runtime_meter.before_tool(name)
@@ -5560,20 +8099,30 @@ class OpenAICompatBackend(Backend):
         # One authority for both backends: read-only + own-mind memory tools run
         # free; writes, shell, and every self-built custom tool are gated by the
         # mode policy (via the callback, which knows the mode + workspace).
-        if policy.capability(name) not in policy.AUTO_CAPS and self.permission_cb is not None:
+        # DREAM-552: what this call is decided under, for a tool whose connection may be replaced before the call
+        # reaches it (mcp_client._handoff). Task-local: parallel calls each record their own.
+        policy.authorized_capability.set(policy.capability(name))
+        if ((policy.capability(name) not in policy.AUTO_CAPS or name in self.ask_tools)
+                and self.permission_cb is not None):
             try:
-                ok = await self.permission_cb(name, args)
+                # DREAM-543: `allowed` is None for the lead's own call and a scope for a helper's.
+                async with (self._tool_permission_lock if allowed is None else nullcontext()):
+                    ok = await self.permission_cb(name, args)
             except RunLimit as exc:
                 return str(exc), True
             except Exception as exc:   # Dream's own refusal or a failing check -- not the owner's No (DREAM-085)
                 from ..permission_refusal import refusal_text
+                self._turn_declined = True
                 return refusal_text(exc), True
             if not ok:
+                self._turn_declined = True
                 return "Declined by the user.", True
         # Permission can arrive after Stop or a work deadline. It authorizes
         # this action only while its original turn is still eligible to run.
         self._check_interruption(generation)
         await _work_checkpoint()
+        from ...tools.context import check_program_fence
+        check_program_fence()
         # DREAM-252: from here the handler is attempted. No await lies between this mark and the handler's call, so a
         # call that ends without the mark (a refusal above, a Stop while permission was awaited) did not run.
         probe = _TOOL_HANDLER_PROBE.get()
@@ -5591,10 +8140,23 @@ class OpenAICompatBackend(Backend):
                 from ...tools.artifact_tools import bind_artifact_run
                 artifact_scope = bind_artifact_run(archive['run_id'], archival_session_id=archive['session_id'],
                                                    response_chars=4096)
-            with artifact_scope, self._phase("tool_execution"):
-                result = await tool.handler(args)
+            from ...tools.context import bind_program_caller
+            from ..tool_validation import mark_checked_input, unmark_checked_input
+            # DREAM-575: these arguments passed this tool's schema above; the MCP wrapper need not check again.
+            checked = mark_checked_input(schema, args) if is_external_tool(tool) else None
+            try:
+                with artifact_scope, self._phase("tool_execution"), bind_program_caller(self, allowed, generation):
+                    result = await tool.handler(args)
+            finally:
+                if checked is not None:
+                    unmark_checked_input(checked)
         except Exception as e:
             return _ExecutedToolResult(f"Error: {type(e).__name__}: {e}"), True
+        from ..raw_trace import append_event
+        from ...tools.context import record_program_result
+        record_program_result(tool.name, result)
+        append_event(_bound_context(), "tool_handler_result", {"name": tool.name, "input": args,
+                     "result": result, "source": "http_backend"})
         text = _ExecutedToolResult(content_to_text(result.get("content")))
         failed = bool(result.get("is_error") or result.get("isError"))
         if not failed:   # the session's changed files, for a Fresh start's handoff (DREAM-113)
@@ -5610,7 +8172,10 @@ class OpenAICompatBackend(Backend):
                     images.append({"type": "image_url", "image_url": {
                         "url": f"data:{block['mimeType']};base64,{block['data']}", "detail": "auto"}})
             if images:
-                text = _VisualResult(text, images[:4])
+                # `view_image` validates and accepts up to six images. Preserve its
+                # complete observation instead of naming six files while
+                # silently delivering only four; keep other tools bounded.
+                text = _VisualResult(text, images[:6 if tool.name == "view_image" else 4])
         # A clean `done` is the end-of-turn handoff: remember the page, and let
         # the verifier sweep it when the turn ends (lead only).
         if name.lower() == "update_plan" and allowed is None and not failed:
@@ -5623,6 +8188,16 @@ class OpenAICompatBackend(Backend):
             if _AUTO_VERIFY:
                 self._verify_at_turn_end = self._last_done_path
         return text, failed
+
+    def _calls_left(self) -> int | None:
+        """How many more tool calls the engine will let this turn make; None when there is no limit or it cannot
+        be read (DREAM-561). The count is the engine's: this only reads it."""
+        source = self.tool_allowance
+        try:
+            left = source() if callable(source) else None
+        except Exception:
+            return None
+        return left if type(left) is int and left >= 0 else None
 
     async def _guarded_exec(
         self,
@@ -5799,9 +8374,32 @@ class OpenAICompatBackend(Backend):
             cur = {}
         return runs
 
+    @staticmethod
+    def _readonly_batches(calls: list[dict[str, Any]]) -> dict[int, list[int]]:
+        """Contiguous runs of 2+ read-only calls whose handlers can run at once (parallel reads). Each handler is
+        independent IO; every shared step around it is synchronous (atomic under asyncio's single thread) or keyed
+        per call, permission is serialized by a lock, and results are still recorded in call order. `task` calls
+        are batched separately; a non-read-only or bad-arguments call breaks the run. Returns {first_index:
+        [indices]}."""
+        runs: dict[int, list[int]] = {}
+        cur: list[int] = []
+        for i, c in enumerate([*calls, {"name": "", "args": "{}"}]):   # sentinel closes the last run
+            name = c.get("name") or ""
+            _, bad = _parse_tool_args(c.get("args") or "{}")
+            if bad is None and name.lower() != "task" and _parallel_read_safe(name, c.get("args")):
+                cur.append(i)
+                continue
+            if len(cur) > 1:
+                runs[cur[0]] = cur[:]
+            cur = []
+        return runs
+
     def _agent_activity(self, kind: str, **fields) -> None:
         """Display-only observations; a broken subscriber cannot abort work."""
         context = _AGENT_ACTIVITY.get()
+        if context is not None:
+            from ..raw_trace import append_event
+            append_event(_bound_context(), "worker_activity", {**context, "kind": kind, **fields})
         emit = getattr(self, '_background_emit', None)
         if context is None or emit is None:
             return
@@ -5815,17 +8413,29 @@ class OpenAICompatBackend(Backend):
                     worker = self._workers.get(context.get('run_id'))
                     for text in worker.inbox if worker is not None else ():
                         emit(Event('agent_activity', bounded_agent_activity({
-                            **context, 'kind': 'status', 'status': 'message_undelivered',
-                            'text': f'Not delivered: it ended before its next request ("{_preview(text)}").'})))
+                            **context, 'kind': 'status',
+                            'status': 'peer_message_undelivered' if isinstance(text, PeerMessage) else 'message_undelivered',
+                            'text': (f'Peer message from {text.sender.agent} ({text.sender.run_id}) not delivered: '
+                                     f'it ended before its next request ("{_preview(text.text)}").'
+                                     if isinstance(text, PeerMessage) else
+                                     f'Not delivered: it ended before its next request ("{_preview(text)}").')})))
                     if worker is not None:
                         worker.inbox.clear()
                 emit(Event('agent_activity', payload))
         except Exception:
             pass
 
+    def _worker_timeout(self) -> float | None:
+        if self.profile is not None:
+            return self.profile.subagent_timeout_s
+        return None if concurrent_provider(self.provider) else 1200
+
     def _role_model(self, subagent_type: str) -> str | None:
         """The model the owner's roles name for this sub-agent, verifier or filer (DREAM-142), on this session's
         endpoint; None: the lead's model. Raises ValueError for a role that cannot apply here."""
+        selected = _TASK_MODEL.get()
+        if selected is not None and selected[0] == subagent_type:
+            return selected[1]
         from ..settings import role_model
         return role_model(subagent_type, self.provider.key)
 
@@ -5941,6 +8551,11 @@ class OpenAICompatBackend(Backend):
             self._agent_activity('status', status='running', text='Subagent started.')
             scope = CancelScope()
             worker = self._workers[activity['run_id']] = _Worker(activity, scope, inside_lead=continuation)
+        if worker is not None and continuation:
+            worker.inside_lead = True
+            if self._peer_scope is not None:
+                self._peer_scope.unregister(worker)
+        self._register_peer(worker)
         lifecycle = ExitStack()
         try:
             spec = (self._subagents or {}).get(subagent_type)
@@ -5986,7 +8601,7 @@ class OpenAICompatBackend(Backend):
                         'role': subagent_type, 'task_sha256': digest(prompt),
                         'contract': contract or {}, 'output_baseline_sha256': digest(json.dumps(
                             baseline, sort_keys=True, ensure_ascii=False)),
-                        'timeout_seconds': self.profile.subagent_timeout_s if self.profile else 1200,
+                        'timeout_seconds': self._worker_timeout(),
                         'max_rounds': _SUB_MAX_ROUNDS}
                     binding = coordinator.begin_child(worker_id=worker.activity['run_id'],
                         session_id=bound.session_id, call_id=call['id'],
@@ -6003,7 +8618,7 @@ class OpenAICompatBackend(Backend):
                 with scope:
                     # Deadline cancellation must honor the same transport cleanup
                     # shields as Stop. Cleanup can outlast the work deadline.
-                    with fail_after(self.profile.subagent_timeout_s if self.profile else 1200) as deadline:
+                    with fail_after(self._worker_timeout()) as deadline:
                         if worker is not None:
                             worker.deadline = deadline
                         result, failed = await self._subagent_loop(spec, subagent_type, prompt,
@@ -6100,6 +8715,8 @@ class OpenAICompatBackend(Backend):
             raise
         finally:
             if worker is not None:
+                if self._peer_scope is not None:
+                    self._peer_scope.unregister(worker)
                 worker.checkpoint, worker.snapshot = None, None
                 worker.journal = None
             lifecycle.close()
@@ -6190,8 +8807,16 @@ class OpenAICompatBackend(Backend):
         if "*" in spec.tool_names:
             from ... import extensions
             active = {tool.name for tool in extensions.filter_tools(self.tools)}
-            return [n for n in self.tools_by_name if n in active and n not in {"task", "fork_verifier_agent"}]
-        return [n for n in spec.tool_names if n in self.tools_by_name]
+            names = [n for n in self.tools_by_name if n in active and n not in {"task", "fork_verifier_agent"}]
+        else:
+            names = [n for n in spec.tool_names if n in self.tools_by_name and n not in _PEER_NAMES]
+        names = list(dict.fromkeys(n for n in names if n not in {
+            "cron_create", "cron_list", "cron_delete", "schedule_wakeup"
+        }))
+        role = next((key for key, candidate in (self._subagents or {}).items() if candidate is spec), None)
+        if self._peer_enabled_here() and role is not None and role not in self._NOT_DISPATCHED:
+            names.extend(n for n in sorted(_PEER_NAMES) if n not in names)
+        return names
 
     async def _subagent_loop(
         self, spec: Any, subagent_type: str, prompt: str, *, continuation: bool = False
@@ -6199,6 +8824,8 @@ class OpenAICompatBackend(Backend):
         # Scope to tools that actually exist on this backend — a renamed/missing
         # tool in the spec is silently skipped, never a crash.
         names = self._subagent_tool_names(spec)
+        if continuation:
+            names = [n for n in names if n not in _PEER_NAMES]
         allowed = set(names)
         try:
             # A continuation extends the lead's own conversation, so it stays on the lead's model.
@@ -6207,8 +8834,17 @@ class OpenAICompatBackend(Backend):
             return f"(subagent '{subagent_type}' not run: {exc})", True
         # DREAM-144: a run on another served model is sized to THAT model's context (its own /props), not the
         # lead's; None (the lead's model, or props the endpoint does not give) keeps every number as before.
-        routed_window = (self._props_window(await self._routed_props(routed))
-                         if routed is not None and routed != self.model else None)
+        routed_window = None
+        if routed is not None and routed != self.model:
+            from ..profiles import is_local
+            if is_local(self.provider):
+                routed_window = self._props_window(await self._routed_props(routed))
+            else:
+                from ..model_context import model_context
+                fact = model_context(self.provider, routed)
+                routed_window = fact['value'] if fact else None
+                if routed_window is not None and self.profile and self.profile.context_limit:
+                    routed_window = min(routed_window, self.profile.context_limit)
         # A worker on the lead's model, on an engine with lanes, is sized to its lane (the engine's /props slot_ctx):
         # its window -- the card's figure, the warning and trigger lines, the admission gate, its report -- and its
         # reply, which may use the room the lane has. The lead and a check inside its conversation keep n_ctx.
@@ -6222,7 +8858,7 @@ class OpenAICompatBackend(Backend):
             activity['model'] = routed or self.model
         # DREAM-192: the owner's pause holds this run at a round boundary; what it is doing words a stop's result.
         worker = self._workers.get(activity['run_id']) if activity is not None else None
-        required_inspection = {"show_html", "get_webview_logs", "save_screenshot", "see"}
+        required_inspection = {"show_html", "get_webview_logs", "save_screenshot", "view_image"}
         inspected: set[str] = set()
         failed_inspections: set[str] = set()
         latest_visual_message = None
@@ -6243,7 +8879,7 @@ class OpenAICompatBackend(Backend):
             # the same system text and tools, the lead history, then the instruction, so the engine only
             # extends its cached prefix. Its rounds stay in the history, so the next turn extends it
             # too; `allowed` still limits what runs to the subagent's tools.
-            schemas = self._request_tools()
+            schemas = self._base_request_tools()
             messages = self.messages
             messages.append({"role": "user", "name": "dream_verifier_instruction", "content": (
                 "[Dream check, not from the user. For this check only, take the role below; tools outside "
@@ -6259,6 +8895,9 @@ class OpenAICompatBackend(Backend):
             from ..instructions import worker_prompt
             bound = _bound_context()
             standing_head = self.messages[0].get("content", "") if self.messages else ""
+            if self.action_mode is not None:
+                from ..action_mode import ACTION_INSTRUCTIONS
+                standing_head = standing_head.replace('\n\n' + ACTION_INSTRUCTIONS, '')
             worker_head = worker_prompt(spec.prompt, standing_head,
                 workspace=getattr(bound, "workspace", None), agent=subagent_type)
             messages = [
@@ -6274,6 +8913,7 @@ class OpenAICompatBackend(Backend):
         pieces: list[str] = []
         answer_msg: dict[str, Any] | None = None
         report_asked, continued, followup = False, 0, None
+        call_retried = False      # DREAM-556: a cut-off tool call has been asked for again, smaller, once
         # DREAM-252: what this run observes is recorded on its worker as each call starts and ends, and a run that
         # ends incomplete says how (a typed reason); _run_subagent adds the record to the result.
         evidence = worker.evidence if worker is not None else None
@@ -6553,6 +9193,8 @@ class OpenAICompatBackend(Backend):
             # so the history matches the engine's cached state (as the lead's replies, _keep_reasoning).
             messages.append({"role": "assistant",
                              "content": msg.get("content") if fields else (msg.get("content") or ""), **fields})
+            if msg.get("_provider"):
+                messages[-1]["_provider"] = deepcopy(msg["_provider"])
             reasoning = msg.get("reasoning_content")
             self._keep_reasoning(messages[-1], [reasoning] if isinstance(reasoning, str) and reasoning else [])
 
@@ -6605,12 +9247,15 @@ class OpenAICompatBackend(Backend):
 
             left = worker.deadline.deadline - current_time()
             journal.create(worker.binding, live_snapshot(),
-                deadline_ns=time.time_ns() + int(left * 1_000_000_000), max_rounds=_SUB_MAX_ROUNDS)
+                deadline_ns=(time.time_ns() + int(left * 1_000_000_000) if math.isfinite(left) else None),
+                max_rounds=_SUB_MAX_ROUNDS)
             worker.journal, worker.snapshot = journal, live_snapshot
             worker.checkpoint = lambda: journal.checkpoint(live_snapshot())
             for text in worker.inbox:
-                worker.message_ids.append(journal.message(text))
+                worker.message_ids.append(journal.message(text.text, provenance=text.sender.provenance())
+                    if isinstance(text, PeerMessage) else journal.message(text))
 
+        json_recovery_state = {"attempted": False, "phase": subagent_type}  # one correction across tool rounds
         for round_index in range(1, _SUB_MAX_ROUNDS + 1):
             # A prompt checkpoint is not a request reservation. Advance only
             # after the current reply and every tool observation have settled.
@@ -6637,9 +9282,14 @@ class OpenAICompatBackend(Backend):
                 # DREAM-193: the owner's messages to this worker join its own history, in the order sent, before its
                 # next request; each has its receipt on the card.
                 for text in worker.inbox:
-                    messages.append({"role": "user", "content": _OWNER_MESSAGE + text})
-                    self._agent_activity('status', status='message_received',
-                                         text=f'Received your message: "{_preview(text)}"')
+                    if isinstance(text, PeerMessage):
+                        messages.append({"role": "user", "content": text.content()})
+                        self._agent_activity('status', status='peer_message_received',
+                            text=f'Received peer message from {text.sender.agent} ({text.sender.run_id}): "{_preview(text.text)}"')
+                    else:
+                        messages.append({"role": "user", "content": _OWNER_MESSAGE + text})
+                        self._agent_activity('status', status='message_received',
+                                             text=f'Received your message: "{_preview(text)}"')
                 worker.inbox.clear()
                 if journal is not None:
                     journal.settle(worker.snapshot(), consumed_messages=worker.message_ids)
@@ -6713,7 +9363,7 @@ class OpenAICompatBackend(Backend):
                 "tool_choice": "auto",
                 "stream": False,
                 "temperature": self.temperature,
-                "max_tokens": self._max_tokens(fill, window=routed_window),
+                "max_tokens": self._max_tokens(fill, window=routed_window, model=routed),
                 **self._sampling,
                 **self._effort_params(),
             }
@@ -6722,7 +9372,7 @@ class OpenAICompatBackend(Backend):
                                      or self.capability_status()['context_tokens']['known']):
                 try:
                     report = self._admit_request(
-                        messages, schemas, lead=False, window=routed_window, subagent=True,
+                        messages, schemas, lead=False, window=routed_window, subagent=True, model=routed,
                         compaction_reserve=self._worker_reply_reserve(lane) if ordinary else None,
                         **({'preserve_history': True} if durable_worker else {}))
                     payload["max_tokens"] = report.output
@@ -6785,16 +9435,22 @@ class OpenAICompatBackend(Backend):
                 # DREAM-190: streamed for a view (its deltas shown on the way), else one plain reply; both come back
                 # in the plain body's shape, so the round's handling below is one path.
                 if self.worker_streaming:
-                    data, streamed = await self._subagent_stream(payload, round_index)
+                    json_recovery_state["window"] = window
+                    data, streamed = await self._subagent_stream(
+                        payload, round_index, _json_recovery_state=json_recovery_state)
                 else:
-                    data, streamed = (await self._post_with_retry(payload)).json(), False
+                    data, streamed = _response_json(await self._post_with_retry(payload)), False
                 if (latest_visual_message is not None
                         and any(message is latest_visual_message for message in payload['messages'])):
                     image_submitted = True
             except _RequestFailed as e:
-                typed("request_failed")
-                return f"(subagent '{subagent_type}' {e})", True
+                typed("budget" if e.code == "run_budget" else "admission"
+                      if e.code == "context_overflow" else "request_failed")
+                partial = '\n'.join(m.get('content') or '' for m in json_recovery_state.get('history', [])
+                                    if m.get('role') == 'assistant') if e.code == 'stream_protocol_error' else ''
+                return f"(subagent '{subagent_type}' {e})" + (f"\n{partial}" if partial else ''), True
             finally:
+                messages.extend(json_recovery_state.pop("history", []))
                 self._inspect_forget(payload)
             if worker is not None:
                 worker.doing = None
@@ -6802,7 +9458,7 @@ class OpenAICompatBackend(Backend):
             if not isinstance(data, dict):  # non-compliant server: 200 + non-object
                 typed("malformed_response")
                 raise ValueError(f"non-object chat response: {str(data)[:80]}")
-            usage = data.get("usage")
+            usage = _provider_usage(data.get("usage"))
             if isinstance(usage, dict):
                 for key in self._delegated_usage:
                     self._delegated_usage[key] += int(usage.get(key) or 0)
@@ -6835,7 +9491,8 @@ class OpenAICompatBackend(Backend):
             if not streamed and isinstance(msg.get('reasoning_content'), str) and msg['reasoning_content'].strip():
                 self._agent_activity('thinking_report', text=msg['reasoning_content'], reported_after_response=True)
             calls = msg.get("tool_calls") or []
-            last_content = (msg.get("content") or "").strip()
+            # Leading indentation is Markdown syntax, including quoted tool examples.
+            last_content = (msg.get("content") or "").rstrip()
             reason = choice.get("finish_reason")
             # DREAM-249: Dream stopped reading this streamed reply itself (_subagent_stream). Taken from the
             # object's type, which only this module makes -- a field a server puts in its body is not one -- and
@@ -6857,10 +9514,21 @@ class OpenAICompatBackend(Backend):
                 if answering and continued < _SUB_LENGTH_CONTINUATIONS:
                     continued += 1
                     answer_msg = {"role": "assistant", "content": text}
+                    if msg.get("_provider"):
+                        answer_msg["_provider"] = deepcopy(msg["_provider"])
                     messages.append(answer_msg)
                     ask, followup = _SUB_CUT_CONTINUE, "continue"
                     said = (f"Reply cut at the reply limit; asked it to continue where it stopped "
                             f"({continued} of {_SUB_LENGTH_CONTINUATIONS}).")
+                elif cut_call and not call_retried and not report_asked:
+                    # DREAM-556: the step it was on did not run; let it take that step in smaller pieces before
+                    # the task is given up for a report.
+                    # DREAM-565: the answer it had been continuing is dropped with its message, as when a
+                    # worker goes back to its tools; kept, the next round read a message that was not there.
+                    call_retried, pieces, answer_msg = True, [], None
+                    ask, followup = _SUB_CUT_RETRY, "retry_call"
+                    said = ("Reply cut at the reply limit inside a tool call; asked it to make the call again in "
+                            "smaller pieces.")
                 elif not answering and not report_asked:
                     report_asked, pieces, answer_msg = True, [], None    # the report is an answer of its own
                     ask, followup = (("Your reply was cut off at the reply limit while writing a tool call, so the "
@@ -6890,7 +9558,7 @@ class OpenAICompatBackend(Backend):
             # authorize structured or recovered tools, or a trusted summary.
             if reason not in (None, "stop", "tool_calls", "function_call"):
                 detail = ("output truncated at the token limit" if reason == "length"
-                          else "output filtered" if reason == "content_filter"
+                          else _provider_filter_detail(msg.get('_provider')) if reason == "content_filter"
                           else "stopped because it kept repeating itself" if reason == "repetition"
                           else "invalid or unsupported completion")
                 if continuation:
@@ -6904,10 +9572,22 @@ class OpenAICompatBackend(Backend):
                 # Same recovery the lead loop does — without it a subagent on a
                 # model the server can't parse hands its raw XML back to the lead
                 # as if it were the answer.
-                last_content, recovered = _parse_text_tool_calls(last_content, self.tool_schemas)
+                try:
+                    last_content, recovered = _parse_text_tool_calls(last_content, self.tool_schemas)
+                except _TextToolCallLimit as exc:
+                    if continuation or journal is not None:
+                        keep_reply(msg)
+                    typed("text_tool_parse_limit")
+                    return f"(subagent '{subagent_type}' incomplete: {exc})\n{last_content}", True
                 calls = [{"id": c["id"], "type": "function",
                           "function": {"name": c["name"], "arguments": c["args"]}}
                          for c in recovered]
+                if not calls and _open_call(last_content):
+                    if continuation or journal is not None:
+                        keep_reply(msg)
+                    typed("incomplete_response")
+                    return (f"(subagent '{subagent_type}' left a tool call unfinished — treat as incomplete; "
+                            f"no tools from this response ran)\n{last_content}"), True
             if not calls:
                 if durable_worker and recovery_read_pending:
                     return incomplete_recovery('recovery_read_required')
@@ -6959,6 +9639,7 @@ class OpenAICompatBackend(Backend):
                     "role": "assistant",
                     "content": msg.get("content"),
                     "tool_calls": norm,
+                    **({"_provider": deepcopy(msg["_provider"])} if msg.get("_provider") else {}),
                 })
             if journal is not None:
                 worker.checkpoint()  # preserve the exact open assistant round; do not settle it
@@ -6975,7 +9656,7 @@ class OpenAICompatBackend(Backend):
                 # call the model wrote, and its result is paired with that call's id below. A wrapper that would be
                 # refused (malformed, aimed at a control or at itself) is left as written and refused where it runs.
                 run_name, wrapped = fn["name"], False
-                if described and bad_args is None and run_name.lower() == discovery.INVOKE_TOOL_NAME:
+                if described and bad_args is None and self._discovery_invocation(run_name):
                     target, inner, wrapper_refusal = discovery.unwrap_invocation(
                         a, controls=self._discovery_controls())
                     if wrapper_refusal is None:
@@ -7119,7 +9800,7 @@ class OpenAICompatBackend(Backend):
                     name = run_name.lower()
                     # A new load/capture supersedes earlier visual observations.
                     if name in {"show_html", "save_screenshot"}:
-                        inspected.difference_update(required_inspection if name == "show_html" else {"see"})
+                        inspected.difference_update(required_inspection if name == "show_html" else {"view_image"})
                         latest_visual_message, image_submitted = None, False
                     if _err:
                         inspected.discard(name)
@@ -7128,7 +9809,7 @@ class OpenAICompatBackend(Backend):
                         failed_inspections.discard(name)
                         if name in required_inspection:
                             inspected.add(name)
-                    if name == "see":
+                    if name == "view_image":
                         latest_visual_message, image_submitted = None, False
                         if not _err and getattr(result_text, "images", None):
                             latest_visual_message = _visual_message(result_text.images)
@@ -7199,6 +9880,91 @@ class OpenAICompatBackend(Backend):
         return (f"(subagent '{subagent_type}' hit the {_SUB_MAX_ROUNDS}-round limit; "
                 f"last note: {last_content or 'n/a'})"), True
 
+    def _turn_tool_rounds(self) -> list[list[str]]:
+        """The tools called in each assistant message of this owner turn; a wrapper call counts as its target."""
+        rounds = []
+        for message in self.messages[getattr(self, "_turn_start", len(self.messages)):]:
+            calls = message.get("tool_calls") if isinstance(message, dict) else None
+            if not calls:
+                continue
+            names = []
+            for call in calls:
+                function = (call.get("function") or {}) if isinstance(call, dict) else {}
+                name = str(function.get("name") or "").lower()
+                if self._discovery_invocation(name):
+                    try:
+                        inner = json.loads(function.get("arguments") or "{}")
+                    except (TypeError, ValueError):
+                        inner = None
+                    if isinstance(inner, dict) and isinstance(inner.get("name"), str) and inner["name"].strip():
+                        name = inner["name"].strip().lower()
+                names.append(name)
+            rounds.append(names)
+        return rounds
+
+    def _follow_through_reason(self, full: str, subtype: str, cut_call, last: bool, used: int, mark: int) -> str | None:
+        """How this turn ended early, as the words that finish "Your turn ended ...", or None to let it end.
+
+        Only the owner's ordinary chat (the engine sets `follow_through` and the steering inbox for it), never a
+        scoped helper, a managed /work turn, a turn where a permission was refused, one that asked the owner
+        something or delivered, or the last allowed round (DREAM-511)."""
+        if (used >= _FOLLOW_THROUGH or last or not getattr(self, "follow_through", False)
+                or getattr(self, "steering_inbox", None) is None or self.tool_scope is not None
+                or getattr(self, "_turn_declined", False)
+                or os.environ.get("DREAM_FOLLOW_THROUGH", "1").strip() == "0"):
+            return None
+        from ..task_checkpoints import current as managed_task
+        if managed_task() is not None:
+            return None
+        rounds = self._turn_tool_rounds()
+        called = [name for names in rounds for name in names]
+        # DREAM-531: the dispatch record is the authority; the history slice can miss calls after a compaction.
+        called += [name for name in getattr(self, "_turn_called", ()) if name not in called]
+        # DREAM-552: progress since the last follow-through is the DISPATCH count alone. The merged list above
+        # holds one aliased call twice (`bash` in the history, `run_bash` at dispatch) and is for names only.
+        if used and len(getattr(self, "_turn_called", ())) <= mark:
+            return None        # the last follow-through led to no tool call: asking again would only repeat it
+        if any(name == tool or name.endswith("__" + tool) for name in called for tool in _ASK_OWNER_TOOLS):
+            return None
+        if subtype == "incomplete_tool_call":
+            return "with a tool call left open, so nothing ran" if cut_call else None
+        if subtype != "success":
+            return None
+        text = full.strip()
+        if not text:
+            return "without a reply"
+        if text.endswith("?"):
+            return None
+        if rounds and rounds[-1] and all(name == tool_budget_schemas.LOOKUP_TOOL_NAME for name in rounds[-1]):
+            return "after looking a tool up without using it"
+        if called and self._last_round_failed:
+            return "right after a failed tool call"
+        if _announced_next_step(text):
+            return "after saying what you would do next"
+        unsaved = self._unsaved_named_file(text)
+        if unsaved:
+            return f"with the code in your reply, but {unsaved} was not saved: save it with write_file"
+        return None
+
+    def _unsaved_named_file(self, text: str) -> str | None:
+        """DREAM-767: the file this turn's message names, when the reply carries fenced code and no call this turn
+        mentions that file -- the code was left in the reply instead of saved. None otherwise."""
+        if text.count("```") < 2:
+            return None
+        start = next((i for i in range(len(self.messages) - 1, -1, -1)
+                      if self.messages[i].get("name") == "dream_active_user"), None)
+        if start is None:
+            return None
+        turn = self.messages[start:]
+        asked = " ".join(str(m.get("content") or "") for m in turn
+                         if m.get("role") == "user" and m.get("name") in {"dream_active_user", "dream_steering_user"})
+        called = " ".join(str((call.get("function") or {}).get("arguments") or "")
+                          for m in turn if m.get("role") == "assistant" for call in (m.get("tool_calls") or []))
+        for name in dict.fromkeys(_NAMED_FILE.findall(asked)):
+            if name not in called and name.rsplit("/", 1)[-1] not in called:
+                return name
+        return None
+
     async def _apply_steering(self, *, final: bool = False) -> bool:
         inbox = getattr(self, 'steering_inbox', None)
         if inbox is None:
@@ -7208,7 +9974,7 @@ class OpenAICompatBackend(Backend):
             # Dream's continuation notice after a cut at the output ceiling (fix #85) is not a correction the
             # owner sent: it takes the name fix #14's instruction had, which the filer (_turn_text), the
             # verifier's request scope and compaction's last-user search all leave out.
-            name = ('dream_recovery_instruction' if receipt.get('origin') == turn_origin.LENGTH
+            name = ('dream_recovery_instruction' if receipt.get('origin') in (turn_origin.LENGTH, turn_origin.CONTINUE)
                     else 'dream_steering_user')
             text = receipt['text']
             if receipt.get('origin'):
@@ -7222,10 +9988,68 @@ class OpenAICompatBackend(Backend):
             self.messages.append({'role': 'user', 'name': name, 'content': content})
         return bool(corrections)
 
+    # ------------------------------------------------------------------ DREAM-765: helpers left working
+    async def _scoped_helper(self, scope, args, history):
+        """A `task` call under its own scope, so a Stop reaches it after the lead has stopped waiting for it."""
+        with scope:
+            return await self._guarded_exec("task", args, history)
+        return _INTERRUPTED, True, False                  # stopped through its scope
+
+    def _leave_running(self, call_id, args, future, scope) -> str:
+        """The lead stops waiting for this helper: it keeps working, and its report comes later. The call's result."""
+        future.add_done_callback(_looked_at)
+        what = str((args or {}).get("description") or (args or {}).get("prompt") or "").strip()
+        what = what.splitlines()[0][:100] if what else ""
+        self._left_running.append({"id": call_id, "what": what, "future": future, "scope": scope,
+                                   "since": time.monotonic()})
+        return ("[Dream] This helper is still working and was not stopped: it keeps going in the background. The "
+                "owner has sent you a message, which follows; answer it now. The helper's report will be added to "
+                "the conversation as soon as it finishes, so do not start the same work again.")
+
+    def _left_running_said(self) -> str:
+        return (f"Your message goes to {self.provider.label} now. The helper keeps working in the background, and "
+                "its report follows when it finishes.")
+
+    async def _background_reports(self) -> list[Event]:
+        """Helpers left working that have finished: each report joins the conversation, as Dream's note."""
+        events, still = [], []
+        for entry in getattr(self, "_left_running", ()):
+            future = entry["future"]
+            if not future.done():
+                still.append(entry)
+                continue
+            if future.cancelled():
+                report = "It was stopped before it finished; nothing came back."
+            elif future.exception() is not None:
+                error = future.exception()
+                report = f"Error: {type(error).__name__}: {error}"
+            else:
+                report = _clamp(str(future.result()[0]), _TOOL_RESULT_CAP)
+            named = f" ({entry['what']})" if entry["what"] else ""
+            minutes = (time.monotonic() - entry["since"]) / 60
+            self.messages.append({"role": "user", "name": "dream_recovery_instruction", "content": (
+                f"[Dream] The helper you started earlier{named} has finished, {minutes:.0f} min after you stopped "
+                f"waiting for it. Its report:\n\n{report}")})
+            events.append(Event("system", "A helper that kept working in the background has finished; its report "
+                                          f"goes to {self.provider.label} now."))
+        self._left_running = still
+        return events
+
+    async def _background_or_owner(self) -> None:
+        """Until a helper left working finishes, or a message of the owner's waits."""
+        inbox = getattr(self, "steering_inbox", None)
+        working = {entry["future"] for entry in self._left_running}
+        while working and not any(future.done() for future in working):
+            if inbox is not None and inbox.waiting():
+                return
+            await asyncio.wait(working, timeout=_STEER_POLL_S, return_when=asyncio.FIRST_COMPLETED)
+
     async def ask(self, prompt: str) -> AsyncIterator[Event]:
         generation = self._interrupts.generation
         token = _REQUEST_INTERRUPTION.set((self._interrupts, generation))
         self._turn_active = True
+        peer_scope = self._begin_peer_turn()
+        self._left_running = []          # DREAM-765: helpers this turn left working
         try:
             async with aclosing(self._ask(prompt)) as events:
                 while True:
@@ -7242,12 +10066,21 @@ class OpenAICompatBackend(Backend):
             # A pending sweep belongs to this invocation, including when its
             # iterator is closed after done() but before the final response.
             # It must not review the old artifact against an unrelated next task.
+            self._context_file_publish()
             self._verify_at_turn_end = None
             self._turn_active = False
+            # DREAM-765: a helper left working stops with its turn (a Stop, an error, any end).
+            left, self._left_running = list(getattr(self, '_left_running', ())), []
+            working = {entry['future'] for entry in left if not entry['future'].done()}
+            for entry in left:
+                entry['scope'].cancel()
+            if working:
+                await asyncio.wait(working, timeout=10)
+            self._end_peer_turn(peer_scope)
             _REQUEST_INTERRUPTION.reset(token)
 
     async def _ask(self, prompt: str) -> AsyncIterator[Event]:
-        if self._client is None:
+        if self._client is None and not (self._transport is not None and self._transport.opened):
             raise RuntimeError("Backend not connected.")
         self._delivery_review = {"status": "not_requested"}
         self._delivery_attempt = {"status": "not_requested"}
@@ -7273,12 +10106,14 @@ class OpenAICompatBackend(Backend):
             self._pending_findings = None
         for ev in self._live_state_sync():
             yield ev
+        self._sandman_sync()                     # DREAM-739: nothing unless Sandman is on, or was just turned off
         for ev in self._discovery_events():      # DREAM-258: nothing unless a mode was asked for or changed
             yield ev
         # Every user message carries an id the model can name to `snip`.
         self._msg_seq += 1
         # An automatic Handoff names the request and carries this turn's steps (DREAM-176).
         self._turn_prompt, self._turn_start = prompt, len(self.messages)
+        self._turn_called = []
         self._turn_carry, self._handoff_round, self._round = {"steps": [], "latest": "", "corrections": []}, None, 0
         self.messages.append({"role": "user",
                               "content": f"{prompt}\n\n[id:m{self._msg_seq:04d}]"})
@@ -7299,18 +10134,26 @@ class OpenAICompatBackend(Backend):
         # legitimately redo an earlier call.
         call_history: dict[tuple[str, str], dict[str, Any]] = {}
         length_retries = 0        # automatic continuations after a cut at the output ceiling (fix #85)
+        follow_retries, follow_mark = 0, 0   # DREAM-511: follow-throughs asked, and the tool calls made by then
+        round_retries = 0                    # DREAM-519: consecutive re-asks after a passing provider failure
+        overflow_resent = False              # DREAM-592: this request is the one resend after an overflow refusal
+        self._turn_declined = False          # a permission was refused this turn: the owner's No is not pushed past
+        generated_json_retried = False  # one completed tool-JSON rejection correction per owner turn
         loop_retries = 0
+        loop_reprieves = 0      # DREAM-555
         since_change = 0          # tool calls since one that changed something
         # Rounds spent of _MAX_TOOL_ROUNDS. Each request costs one; a tool round of only looks on
         # a local engine is refunded half (fix #17, _round_cost). A round starts only while a whole
         # one still fits, so the limit is never passed: a turn can end with half a round unused.
         # `last`: no round after this one.
-        spent, prev_left = 0.0, float(_MAX_TOOL_ROUNDS)
+        # An absent owner-selected cap must not preempt a useful long task.
+        round_limit = float('inf') if _MAX_TOOL_ROUNDS is None else _MAX_TOOL_ROUNDS
+        spent, prev_left = 0.0, float(round_limit)
 
-        while spent + 1 <= _MAX_TOOL_ROUNDS:
+        while spent + 1 <= round_limit:
             spent += 1
             self._round = spent
-            last = spent + 1 > _MAX_TOOL_ROUNDS
+            last = spent + 1 > round_limit
             if self.runtime_meter is not None:
                 try:
                     self.runtime_meter.check()
@@ -7319,11 +10162,19 @@ class OpenAICompatBackend(Backend):
                     yield Event("result", {"is_error": True, "subtype": "run_budget",
                                            "stats": self._turn_stats(agg, time.monotonic() - turn_t0)})
                     return
+            for ev in await self._background_reports():      # DREAM-765: helpers that finished in the background
+                yield ev
             await self._apply_steering()
+            for ev in self._context_file_sync():
+                yield ev
+            if self._context_self_edit_enabled():
+                pressure = self._fill_bound() > self._window() * self._trigger_at(self._window())
+                await self._maintenance_controller().boundary(pressure=pressure)
             for ev in self._phase_reset():
                 yield ev
             for ev in self._context_warning():
                 yield ev
+            self._context_file_backstop()
             for ev in self._maybe_compact():
                 yield ev
             if self._context_stop_due():
@@ -7364,11 +10215,13 @@ class OpenAICompatBackend(Backend):
                 return
             for ev in self._context_notices():
                 yield ev
+            self._context_file_publish()
+            self._context_counter_sent_result = getattr(self, '_context_counter_result', None)
             payload = {
                 "model": self.model,
-                "messages": self.messages,
+                "messages": _wire_safe(self.messages),
                 "tools": self._request_tools(),
-                "tool_choice": "auto",
+                "tool_choice": self.action_mode or "auto",
                 "stream": True,
                 "temperature": self.temperature,
                 # A hard ceiling on one generation: without it a looping local model
@@ -7383,6 +10236,8 @@ class OpenAICompatBackend(Backend):
             thinking_capped = self._build_thinking_cap()
             if thinking_capped:
                 payload["enable_thinking"] = False
+            if self._main_lane():
+                payload["ie_lane"] = "main"        # DREAM-772: the engine's full-context lane
             # A local server matches on the PROMPT'S HEAD — the system message and the
             # tool schemas, ~8,614 tokens here. If that head changes mid-session the
             # whole conversation is re-read, however little of it moved: live
@@ -7424,6 +10279,10 @@ class OpenAICompatBackend(Backend):
                 for ev in self._context_notices():
                     yield ev
                 yield Event("context_budget", self.context_report)
+            # DREAM-550: admission may have removed or rewritten messages. The request carries the conversation
+            # as it stands NOW; the copy made above was taken before admission and could still hold what
+            # admission had just dropped to make the request fit.
+            payload["messages"] = _wire_safe(self.messages)
             # What this request is estimated at, for the calibration its usage teaches, and
             # its head as sent (admission may just have compacted and refreshed it).
             self._mark_sent(self.messages, payload["tools"])
@@ -7440,6 +10299,8 @@ class OpenAICompatBackend(Backend):
             vital_windows: list[dict[str, Any]] = []
             vital_summary: dict[str, Any] | None = None
             finish_reason: str | None = None
+            preview_seen = False
+            preview_compatible = True
             t_req = time.monotonic()
             t_first: float | None = None
             t_text: float | None = None
@@ -7477,16 +10338,20 @@ class OpenAICompatBackend(Backend):
                     inbox = getattr(self, 'steering_inbox', None)
                     if inbox is not None:
                         await inbox.submitted()
-                    async for line in resp.aiter_lines():
+                    # DREAM-729: in the owner's chat with a hosted provider, a steer cuts through a silent reply.
+                    watched = (inbox is not None and callable(getattr(inbox, 'waiting', None))
+                               and not self._cache_sensitive())
+                    async for line in (_lines_or_steer(resp.aiter_lines(), inbox) if watched else resp.aiter_lines()):
                         chunk = _sse_chunk(line)
                         if chunk is None:
                             continue
                         if chunk is _DONE:
                             break
                         _raise_server_error(chunk)
+                        self._note_reported_model(chunk, payload.get("model", self.model))
                         response_id = chunk.get("id") or response_id
                         if chunk.get("usage"):
-                            usage = chunk["usage"]
+                            usage = _provider_usage(chunk["usage"])
                         if chunk.get("timings"):
                             timings = chunk["timings"]
                         if "ie_vitals" in chunk and (window := _vitals_or_none(chunk["ie_vitals"], _VITALS_WINDOW)):
@@ -7506,6 +10371,10 @@ class OpenAICompatBackend(Backend):
                             truncated_call = ((choice.get("truncated_tool_call") or {}).get("name")
                                               or truncated_call)
                         delta = choice.get("delta", {}) or {}
+                        preview_seen = preview_seen or bool(delta.get("tool_call_preview"))
+                        preview_compatible = preview_compatible and not any(
+                            value for key, value in delta.items()
+                            if key not in {"role", "tool_call_preview", "content", "reasoning_content"})
                         # A tool call MachX streams as it is written (tool_call_preview) is generation too: its first
                         # piece is the first token. Without it a reply that is one long call counted its whole writing
                         # as prompt reading and its decode as the instant the finished call arrived (the owner's
@@ -7557,8 +10426,109 @@ class OpenAICompatBackend(Backend):
                 # uncertain. A Stop meanwhile raises out of _accept_stream_cut and nothing runs. The reply has no
                 # finish_reason and none is invented; what follows runs the kept calls as Dream's own decision.
                 stream_cut = await self._accept_stream_cut(stop, reply, phase="lead", generation=stream_generation)
+            except _SteerCut as waited:
+                # DREAM-729 (the owner, 2026-11-21: a question sat 23 minutes behind a reply that never came).
+                # Outside the stream's `async with`: the response is closed. Nothing of the abandoned reply is
+                # added to the conversation and none of its calls runs; the request goes out again, and the
+                # steering inbox puts the owner's message into it at the top of the loop.
+                record_request()
+                if self.runtime_meter is not None:
+                    self.runtime_meter.record("steer_cut", silent_s=round(waited.silent))
+                quiet = f"{int(waited.silent // 60)} min" if waited.silent >= 90 else f"{waited.silent:.0f} s"
+                yield Event("system", f"{self.provider.label} had sent nothing for {quiet}; stopped waiting for "
+                                      "that reply and sent your message now.")
+                spent -= 1          # the abandoned request is not one of the turn's rounds
+                continue
             except _ServerGenerationError as e:
                 record_request()
+                if (round_retries < len(_ROUND_RETRY_WAITS_S) and t_first is None
+                        and not text_parts and not reasoning_parts and not self._cache_sensitive()
+                        and _passing_failure(e)
+                        # DREAM-632 (Codex 14a): a turn that does not sit a stated wait out (a scoped ask, an
+                        # advisor's) never asks again earlier than the provider said to come back
+                        and (self._turn_waits_as_stated()
+                             or not _reask_too_early(e, _ROUND_RETRY_WAITS_S[round_retries]))):
+                    # DREAM-519: nothing of this reply was received and nothing was added to the conversation,
+                    # so asking again repeats no output and no effect. A hosted provider only: a local engine's
+                    # cut-off request has its own lease rules.
+                    pause = _ROUND_RETRY_WAITS_S[round_retries]
+                    round_retries += 1
+                    if isinstance(usage, dict):
+                        # DREAM-531: what the provider reported for the failed attempt is still spent.
+                        agg["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                        agg["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                        if self.runtime_meter is not None:
+                            self.runtime_meter.usage({**usage, "head_hash": head_hash,
+                                                     "response_id": response_id})
+                    if self.runtime_meter is not None:
+                        self.runtime_meter.record("request_retry", attempt=round_retries,
+                                                  status=getattr(e, "status", None),
+                                                  code=getattr(e, "code", None) or type(e).__name__)
+                    yield Event("system", f"{self.provider.label} did not answer ({_failure_brief(e)}); trying "
+                                          f"again in {pause:g} s (retry {round_retries} of {len(_ROUND_RETRY_WAITS_S)}).")
+                    await self._interruptible_io(lambda: asyncio.sleep(pause), generation=stream_generation)
+                    spent -= 1          # the failed request is not one of the turn's rounds
+                    continue
+                if (self._generated_tool_json_rejection(
+                        e, reply, preview=preview_seen and preview_compatible, finish_reason=finish_reason)
+                        and (reply.text_parts or reply.reasoning_parts)):
+                    self.messages.append(reply.message())
+                if isinstance(usage, dict):
+                    # This branch bypasses normal success accounting. Reported tokens count
+                    # before admission, including when they exhaust the run's token budget.
+                    agg["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                    agg["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                    agg["ctx_used"] = (int(usage.get("prompt_tokens") or 0)
+                                       + int(usage.get("completion_tokens") or 0))
+                    if self.runtime_meter is not None:
+                        self.runtime_meter.usage({**usage, "head_hash": head_hash, "response_id": response_id,
+                                                 **({"thinking_capped": True} if thinking_capped else {})})
+                # DREAM-613: a usage limit reported inside the stream (after HTTP 200) that says when it resets is
+                # waited for as a refused request's is, by the same rule (_stated_wait_due). It stands here, after
+                # the accounting above, so the rule's budget check sees what this failed response reported.
+                due = self._stated_wait_due(
+                    e, nothing_received=t_first is None and not text_parts and not reasoning_parts)
+                if due is not None:
+                    yield Event("system", due[0])
+                    yield Event("provider_wait", self._hold_for_provider(due[1], e))     # DREAM-714: its own state
+                    try:
+                        await _wait_stated(due[1], lambda seconds: self._interruptible_io(
+                            lambda: _retry_sleep(seconds), generation=stream_generation))
+                    finally:
+                        self._provider_wait = None
+                    spent -= 1          # the failed request is not one of the turn's rounds
+                    continue
+                # DREAM-592: the provider's own "larger than the model's context", inside the stream. Under the
+                # same test as DREAM-519 above -- nothing of this reply was received, so nothing was shown or
+                # run -- the conversation is compacted and the request sent again, once per refused request.
+                resend = (None if overflow_resent or t_first is not None or text_parts or reasoning_parts
+                          or tool_calls else self._shrink_after_overflow(e, payload))
+                if resend is not None:
+                    overflow_resent = True
+                    for ev in resend:
+                        yield ev
+                    spent -= 1          # the refused request is not one of the turn's rounds
+                    continue
+                try:
+                    retry_json = not last and await self._retry_generated_tool_json(
+                            e, reply, preview=preview_seen and preview_compatible, finish_reason=finish_reason,
+                            attempted=generated_json_retried, generation=stream_generation, phase="lead")
+                except _RequestFailed as budget_error:
+                    yield Event("error", str(budget_error))
+                    yield Event("result", {"is_error": True, "subtype": "run_budget",
+                                           "failure": self._failure_info(budget_error, "request"),
+                                           "stats": self._turn_stats(agg, time.monotonic() - turn_t0)})
+                    return
+                if retry_json:
+                    generated_json_retried = True
+                    if self.runtime_meter is not None:
+                        self.runtime_meter.record("generation_recovery", phase="lead",
+                                                  reason="generated_tool_json_invalid", attempt=1)
+                    self.messages.append({"role": "user", "name": "dream_recovery_instruction",
+                                          "content": _GENERATED_JSON_CORRECTION})
+                    yield Event("tool_preview", "")  # clear the rejected non-executable preview
+                    yield Event("system", _GENERATED_JSON_RETRY_NOTICE)
+                    continue
                 notice = self._observe_image_rejection(e)
                 await self._observe_engine_fault(e)
                 fault = getattr(self, '_engine_fault_notice', None)
@@ -7571,19 +10541,121 @@ class OpenAICompatBackend(Backend):
                 return
             except _RequestFailed as e:
                 record_request()
+                # DREAM-600: the provider refused this request and said when to come back (Retry-After). Under the
+                # same test as DREAM-519 below -- nothing of this reply was received -- Dream waits until then and
+                # asks again, as often as the provider says to wait: the owner decided it carries on by itself.
+                # These waits are not the fixed re-asks below, which stay whole for a failure that states no wait.
+                # Only the conversation's own turn waits: a scoped ask and an advisor's turn show their events to
+                # no one, so they report the failure as before.
+                # DREAM-604: a usage limit that says when it resets is waited for in the same way, though it is
+                # not a passing failure (`e.limit`: the ChatGPT sign-in's spent window). It is never asked again
+                # at once: without a stated reset it is reported as before, by the code below this block.
+                # DREAM-613: the rule itself is _stated_wait_due, shared with an error reported inside the stream.
+                due = self._stated_wait_due(
+                    e, nothing_received=t_first is None and not text_parts and not reasoning_parts)
+                if due is not None:
+                    yield Event("system", due[0])
+                    yield Event("provider_wait", self._hold_for_provider(due[1], e))     # DREAM-714: its own state
+                    try:
+                        await _wait_stated(due[1], lambda seconds: self._interruptible_io(
+                            lambda: _retry_sleep(seconds), generation=stream_generation))
+                    finally:
+                        self._provider_wait = None
+                    spent -= 1          # the refused request is not one of the turn's rounds
+                    continue
+                if (round_retries < len(_ROUND_RETRY_WAITS_S) and t_first is None
+                        and not text_parts and not reasoning_parts and not self._cache_sensitive()
+                        and _passing_failure(e)
+                        # DREAM-632 (Codex 14a): a turn that does not sit a stated wait out (a scoped ask, an
+                        # advisor's) never asks again earlier than the provider said to come back
+                        and (self._turn_waits_as_stated()
+                             or not _reask_too_early(e, _ROUND_RETRY_WAITS_S[round_retries]))):
+                    # DREAM-519: nothing of this reply was received and nothing was added to the conversation,
+                    # so asking again repeats no output and no effect. A hosted provider only: a local engine's
+                    # cut-off request has its own lease rules.
+                    pause = _ROUND_RETRY_WAITS_S[round_retries]
+                    round_retries += 1
+                    if isinstance(usage, dict):
+                        # DREAM-531: what the provider reported for the failed attempt is still spent.
+                        agg["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                        agg["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                        if self.runtime_meter is not None:
+                            self.runtime_meter.usage({**usage, "head_hash": head_hash,
+                                                     "response_id": response_id})
+                    if self.runtime_meter is not None:
+                        self.runtime_meter.record("request_retry", attempt=round_retries,
+                                                  status=getattr(e, "status", None),
+                                                  code=getattr(e, "code", None) or type(e).__name__)
+                    yield Event("system", f"{self.provider.label} did not answer ({_failure_brief(e)}); trying "
+                                          f"again in {pause:g} s (retry {round_retries} of {len(_ROUND_RETRY_WAITS_S)}).")
+                    await self._interruptible_io(lambda: asyncio.sleep(pause), generation=stream_generation)
+                    spent -= 1          # the failed request is not one of the turn's rounds
+                    continue
+                if isinstance(usage, dict):
+                    # DREAM-552: what the provider reported for this attempt is spent, though it failed.
+                    agg["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                    agg["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                    if self.runtime_meter is not None:
+                        self.runtime_meter.usage({**usage, "head_hash": head_hash, "response_id": response_id})
+                # DREAM-592: the provider's own "larger than the model's context" (an HTTP 400 as a rule). Under
+                # the same test as DREAM-519 above -- nothing of a reply was received, so nothing was shown or
+                # run -- the conversation is compacted and the request sent again, once per refused request.
+                resend = (None if overflow_resent or t_first is not None or text_parts or reasoning_parts
+                          or tool_calls else self._shrink_after_overflow(e, payload))
+                if resend is not None:
+                    overflow_resent = True
+                    for ev in resend:
+                        yield ev
+                    spent -= 1          # the refused request is not one of the turn's rounds
+                    continue
                 notice = self._observe_image_rejection(e)          # DREAM-155: an HTTP 400 vision_not_ready
-                if text_parts:
+                if text_parts or reasoning_parts:
                     self.messages.append({'role': 'assistant', 'content': ''.join(text_parts)
                                           + '\n[Incomplete response; no collected tool calls executed.]'})
+                    self._keep_reasoning(self.messages[-1], reasoning_parts)
                 yield Event("error", f"{self.provider.label} {e}{notice}")
                 yield Event("result", {"is_error": True, "subtype": "request_failed", "failure": self._failure_info(e, "request"),
                                        "stats": self._turn_stats(agg, time.monotonic() - turn_t0)})
                 return
             except httpx.HTTPError as e:
                 record_request()
+                if (round_retries < len(_ROUND_RETRY_WAITS_S) and t_first is None
+                        and not text_parts and not reasoning_parts and not self._cache_sensitive()
+                        and _passing_failure(e)
+                        # DREAM-632 (Codex 14a): a turn that does not sit a stated wait out (a scoped ask, an
+                        # advisor's) never asks again earlier than the provider said to come back
+                        and (self._turn_waits_as_stated()
+                             or not _reask_too_early(e, _ROUND_RETRY_WAITS_S[round_retries]))):
+                    # DREAM-519: nothing of this reply was received and nothing was added to the conversation,
+                    # so asking again repeats no output and no effect. A hosted provider only: a local engine's
+                    # cut-off request has its own lease rules.
+                    pause = _ROUND_RETRY_WAITS_S[round_retries]
+                    round_retries += 1
+                    if isinstance(usage, dict):
+                        # DREAM-531: what the provider reported for the failed attempt is still spent.
+                        agg["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                        agg["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                        if self.runtime_meter is not None:
+                            self.runtime_meter.usage({**usage, "head_hash": head_hash,
+                                                     "response_id": response_id})
+                    if self.runtime_meter is not None:
+                        self.runtime_meter.record("request_retry", attempt=round_retries,
+                                                  status=getattr(e, "status", None),
+                                                  code=getattr(e, "code", None) or type(e).__name__)
+                    yield Event("system", f"{self.provider.label} did not answer ({_failure_brief(e)}); trying "
+                                          f"again in {pause:g} s (retry {round_retries} of {len(_ROUND_RETRY_WAITS_S)}).")
+                    await self._interruptible_io(lambda: asyncio.sleep(pause), generation=stream_generation)
+                    spent -= 1          # the failed request is not one of the turn's rounds
+                    continue
                 if text_parts:
                     self.messages.append({'role': 'assistant', 'content': ''.join(text_parts)
                                           + '\n[Incomplete response; no collected tool calls executed.]'})
+                if isinstance(usage, dict):
+                    # DREAM-552: what the provider reported for this attempt is spent, though it failed.
+                    agg["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                    agg["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                    if self.runtime_meter is not None:
+                        self.runtime_meter.usage({**usage, "head_hash": head_hash, "response_id": response_id})
                 shown = _stream_failure(self.provider.label, e)
                 yield Event("error", shown)
                 yield Event("result", {"is_error": True, "subtype": "stream_error", "failure": self._failure_info(e, "stream", shown=shown),
@@ -7594,6 +10666,8 @@ class OpenAICompatBackend(Backend):
                 record_request()
                 record_vitals()
 
+            round_retries = 0       # DREAM-519: this request was answered; the next failure starts a fresh count
+            overflow_resent = False # DREAM-592: and a later request refused for its size may be compacted once too
             if stream_cut is not None:
                 yield Event("system", _stream_cut_said(stream_cut))
 
@@ -7603,7 +10677,9 @@ class OpenAICompatBackend(Backend):
                 # llama.cpp-style server measurements — exact prefill/decode split.
                 round_stats = {
                     "pp_n": int(timings.get("prompt_n") or 0),
-                    "pp_ms": float(timings.get("prompt_ms") or 0.0),
+                    # DREAM-725: the local engine's prompt_ms is its whole prefill phase; cache_ms of it went on
+                    # restoring the cached prefix, not on reading prompt_n tokens. llama.cpp sends no cache_ms.
+                    "pp_ms": max(float(timings.get("prompt_ms") or 0.0) - _milliseconds(timings.get("cache_ms")), 0.0),
                     "gen_n": int(timings.get("predicted_n") or 0),
                     "gen_ms": float(timings.get("predicted_ms") or 0.0),
                     "exact": True,
@@ -7641,12 +10717,46 @@ class OpenAICompatBackend(Backend):
                 agg["ctx_used"] = (int(usage.get("prompt_tokens") or 0)
                                    + int(usage.get("completion_tokens") or 0))
                 self._last_prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                # DREAM-708: the lane that served this request and the context it holds, when the engine says so
+                # (usage.ie, MachX request lanes). Kept for display; nothing is sized from it.
+                served = usage.get("ie")
+                self._served_lane = served if isinstance(served, dict) else None
                 self._record_calibration(self._last_prompt_tokens)
+                # DREAM-517: adaptive effort (fix #40) exists to save time, but on some local model families a
+                # change of reasoning effort between two requests makes the engine re-read the whole prompt
+                # (owner's logs: 88 of 89 such requests, about 190 s each at 115K tokens, twice per flip). When
+                # a flip is seen to cost the cache, keep one effort for the rest of this conversation.
+                sent_effort = payload.get("reasoning_effort")
+                before_effort, self._prev_request_effort = getattr(self, "_prev_request_effort", None), sent_effort
+                # DREAM-531: decided only on a MEASURED figure. An engine may report it in the usage details or in
+                # its timings (as _provider reads it elsewhere); reporting neither says nothing about the cache.
+                details = usage.get("prompt_tokens_details")
+                cached_raw = (details if isinstance(details, dict) else {}).get(
+                    "cached_tokens", (timings if isinstance(timings, dict) else {}).get("cached_tokens"))
+                # DREAM-552: a count -- finite and not negative. NaN crashed int() after the reply had arrived,
+                # and a negative sentinel read as a cache miss.
+                measured = (type(cached_raw) in (int, float) and math.isfinite(cached_raw) and cached_raw >= 0)
+                cached_now = int(cached_raw) if measured else 0
+                if (measured and not getattr(self, "_effort_adapt_off", False) and before_effort is not None
+                        and sent_effort != before_effort and self._last_prompt_tokens >= 20000
+                        and cached_now * 2 < self._last_prompt_tokens and self._cache_sensitive()):
+                    self._effort_adapt_off = True
+                    if self.runtime_meter is not None:
+                        self.runtime_meter.record("adaptive_effort_off", prompt_tokens=self._last_prompt_tokens,
+                                                  cached_tokens=cached_now, effort_from=before_effort,
+                                                  effort_to=sent_effort)
+                    yield Event("system", "Changing the reasoning effort between steps made the engine re-read "
+                                          "the whole conversation, so Dream is keeping one effort level for the "
+                                          "rest of this conversation.")
 
-            full = "".join(text_parts).strip()
+            # Do not strip leading code indentation before text-call recognition.
+            full = "".join(text_parts).rstrip()
             if usage:
                 self.last_usage = usage
+            self._context_file_usage(usage or {}, timings or {})
 
+            structured_call_count = len(tool_calls)
+            recovered_call_count = 0
             subtype = ('success' if finish_reason in (None, 'stop', 'tool_calls', 'function_call')
                        else finish_reason if finish_reason in ('length', 'content_filter', 'repetition')
                        else 'unsupported_finish_reason')
@@ -7662,35 +10772,113 @@ class OpenAICompatBackend(Backend):
             # unknown tool", which the model can react to. Dropping it instead
             # ends the turn silently, which is the bug this whole path exists
             # to fix.
+            text_call_limit = False
             if not tool_calls and subtype == 'success':
-                rest, recovered = _parse_text_tool_calls(full, self.tool_schemas)
-                if recovered:
-                    full = rest
-                    tool_calls = dict(enumerate(recovered))
+                try:
+                    rest, recovered = _parse_text_tool_calls(full, self.tool_schemas)
+                except _TextToolCallLimit as exc:
+                    text_call_limit = True
+                    subtype = "text_tool_parse_limit"
+                    yield Event("system", str(exc))
+                else:
+                    if recovered:
+                        full = rest
+                        tool_calls = dict(enumerate(recovered))
+                        recovered_call_count = len(recovered)
+                        # DREAM-697: counted for the conversation (the quiz reports it per problem)
+                        self._text_recovered_calls = getattr(self, '_text_recovered_calls', 0) + len(recovered)
+
+            if self.action_mode is not None:
+                from ..action_mode import ACTION_NAMES, terminal as action_terminal
+                yield Event('action_response', {
+                    'mode': self.action_mode, 'requested_tool_choice': payload['tool_choice'],
+                    'structured_calls': structured_call_count, 'recovered_calls': recovered_call_count,
+                    'finish_reason': finish_reason,
+                })
+                calls = [tool_calls[i] for i in sorted(tool_calls)]
+                if any(c.get('name') in ACTION_NAMES for c in calls):
+                    receipt, problem = None, None
+                    try:
+                        if len(calls) != 1:
+                            raise ValueError('A terminal action must be the only call; no calls ran.')
+                        if recovered_call_count:
+                            raise ValueError('Terminal actions require a structured provider tool call.')
+                        if self.tool_scope is not None:
+                            raise ValueError('Terminal actions are not available to scoped auxiliary work.')
+                        args, bad_args = _parse_tool_args(calls[0]['args'])
+                        if bad_args:
+                            raise ValueError(bad_args)
+                        receipt = action_terminal(calls[0]['name'], args)
+                    except ValueError as exc:
+                        problem = str(exc)
+                    # Pair every call even on rejected mixed batches. No ordinary handler
+                    # may execute in the same generation as a terminal action.
+                    self.messages.append({'role': 'assistant', 'content': full or None, 'tool_calls': [
+                        {'id': c['id'] or f'call_{i}', 'type': 'function',
+                         'function': {'name': c['name'], 'arguments': c['args'] or '{}'}}
+                        for i, c in enumerate(calls)]})
+                    self._keep_reasoning(self.messages[-1], reasoning_parts)
+                    if reply.provider_items:
+                        self.messages[-1]['_provider'] = deepcopy(reply.provider_items)
+                    for i, c in enumerate(calls):
+                        content = problem or 'Terminal action recorded. Completion is not independently verified.'
+                        self.messages.append({'role': 'tool', 'tool_call_id': c['id'] or f'call_{i}',
+                                              'content': content})
+                        args, _ = _parse_tool_args(c['args'])
+                        yield Event('tool_use', {'name': c['name'], 'id': c['id'] or f'call_{i}', 'input': args})
+                        yield Event('tool_result', {'name': c['name'], 'id': c['id'] or f'call_{i}',
+                                                   'content': content, 'is_error': problem is not None})
+                    if receipt is not None:
+                        answer = receipt.get('answer', receipt.get('question', ''))
+                        self.messages.append({'role': 'assistant', 'content': answer})
+                        yield Event('assistant_done', answer)
+                    else:
+                        yield Event('error', problem)
+                    yield Event('result', {'is_error': problem is not None,
+                        'subtype': 'action_protocol_error' if problem else 'success',
+                        'action_terminal': receipt, 'action_verified': False,
+                        'usage': usage, 'stats': self._turn_stats(agg, time.monotonic() - turn_t0)})
+                    return
+                if not tool_calls and subtype == 'success' and self.action_mode == 'required':
+                    subtype = 'action_protocol_error'
 
             if not tool_calls:
                 # Nothing parsed, but a call was started: the generation ran out
                 # of room mid-call (a big write_file is the usual one). Say so —
                 # otherwise this is indistinguishable from the model choosing to
                 # stop, which is the exact silence this whole path exists to end.
-                cut_call = truncated_call or ("tool" if _open_call(full) else None)
+                cut_call = None if text_call_limit else truncated_call or ("tool" if _open_call(full) else None)
+                if cut_call and subtype == "success":
+                    subtype = "incomplete_tool_call"
                 if cut_call and subtype != "length" and not truncated_call:
                     # The server ended the reply ("stop") with a call still open: no limit cut it (2026-10-12).
                     yield Event("system", "A tool call was left unfinished: the reply ended before the call was "
                                           "closed, so nothing ran.")
                 elif cut_call:
-                    cap = self._max_tokens(self._ctx_fill())
-                    why = (f"the {cap:,}-token limit for one generation"
-                           if cap < config.MAX_OUTPUT_TOKENS
-                           else f"DREAM_MAX_TOKENS ({config.MAX_OUTPUT_TOKENS:,})")
-                    hint = ("the context window is nearly full — /new starts fresh"
-                            if cap < config.MAX_OUTPUT_TOKENS
-                            else "raise DREAM_MAX_TOKENS, or ask for it in pieces")
+                    # This is the configured request budget, before transport
+                    # clamping. Neither it nor a provider's length finish proves
+                    # that the context window is nearly full.
+                    cap = payload.get("max_tokens")
+                    why = ("the provider's output limit "
+                           f"(configured budget: {cap:,} tokens; the provider or request adapter may lower it)"
+                           if type(cap) is int and cap > 0 else "the provider's output limit")
+                    # DREAM-548: actionable -- where the limit is set. No word about the window: a cut-off call
+                    # does not show that the conversation is full (see the comment above).
+                    hint = ("Ask for it in pieces, or raise the output limit (/maxtokens, output.max_tokens in "
+                            "Settings, or DREAM_MAX_TOKENS)")
                     named = f" ({truncated_call})" if truncated_call else ""
                     yield Event("system", f"A tool call was cut off at {why} before "
                                           f"it finished{named}, so nothing ran. {hint}.")
-                self.messages.append({"role": "assistant", "content": full})
-                self._keep_reasoning(self.messages[-1], reasoning_parts)
+                if subtype in ("length", "repetition"):
+                    # DREAM-775: a reply cut at the output ceiling (or stopped for repeating itself) is not sent back
+                    # whole: live, a 60,000-token runaway rode in every later request and the next turn looped again.
+                    # Its start and a note stay; its reasoning goes. The owner still sees all of it.
+                    self.messages.append({"role": "assistant", "content": _cut_reply_kept(full, subtype)})
+                else:
+                    self.messages.append({"role": "assistant", "content": full})
+                    self._keep_reasoning(self.messages[-1], reasoning_parts)
+                if reply.provider_items:
+                    self.messages[-1]["_provider"] = deepcopy(reply.provider_items)
                 if full:
                     yield Event("assistant_done", full)
                 if subtype == "length" and length_retries < _LENGTH_CONTINUATIONS and not last:
@@ -7702,8 +10890,11 @@ class OpenAICompatBackend(Backend):
                     # retry-in-parts for a named cut call is folded in here.
                     length_retries += 1
                     ceiling = int(payload["max_tokens"])
+                    budget_note = ("the provider's output ceiling "
+                                   f"(configured budget: {ceiling:,}-token maximum; "
+                                   "the provider or request adapter may lower it)")
                     what = f"while writing the {cut_call} call" if cut_call else "with no completed tool call"
-                    notice = (f"[Dream] Your last reply reached the {ceiling:,}-token output ceiling {what}, so "
+                    notice = (f"[Dream] Your last reply reached {budget_note} {what}, so "
                               "nothing ran and nothing was written. Continue in smaller pieces: one file or one "
                               "script per tool call, at most ~300 lines each (write_file the first part, then "
                               "write_file with append=true for each further part), and make the call straight "
@@ -7728,8 +10919,9 @@ class OpenAICompatBackend(Backend):
                         self.messages.append({"role": "user", "name": "dream_recovery_instruction", "content": notice})
                     if self.runtime_meter is not None:
                         self.runtime_meter.record("length_continuation", attempt=length_retries, ceiling=ceiling,
+                                                  ceiling_source="configured_before_transport", provider_ceiling=None,
                                                   cut_call=cut_call)
-                    yield Event("system", f"The reply reached the {ceiling:,}-token output ceiling {what}, so "
+                    yield Event("system", f"The reply reached {budget_note} {what}, so "
                                           "nothing ran; asked the model to continue in smaller pieces, one file or "
                                           f"one script per call (automatic continuation {length_retries} of "
                                           f"{_LENGTH_CONTINUATIONS}).")
@@ -7756,6 +10948,40 @@ class OpenAICompatBackend(Backend):
                         "tool call you need straight away.")})
                     yield Event("system", "The reply started repeating itself and was stopped — asked for it again.")
                     continue
+                if getattr(self, '_left_running', None) and subtype == 'success' and not last:
+                    # DREAM-765: the turn does not end while a helper it left running is working. Wait for one to
+                    # finish, or for a message of the owner's, then go on: its report or his message is next.
+                    count = len(self._left_running)
+                    yield Event("system", f"{count} helper{'s' if count > 1 else ''} still working in the background; "
+                                          f"waiting for {'their reports' if count > 1 else 'its report'}. Anything "
+                                          f"you send goes to {self.provider.label} straight away.")
+                    await self._background_or_owner()
+                    continue
+                reason = self._follow_through_reason(full, subtype, cut_call, last, follow_retries, follow_mark)
+                if reason:
+                    # DREAM-511: the turn stopped short and nothing in it says the owner is needed. Say how it
+                    # ended and give the model the three honest ways on -- finished, blocked, or the next call --
+                    # so a wrong guess costs one short reply. The note is Dream's, logged and shown as Dream's.
+                    follow_retries += 1
+                    follow_mark = len(getattr(self, "_turn_called", ()))
+                    notice = (f"[Dream] Your turn ended {reason}. If the task is finished, say what is done in one "
+                              "or two lines and stop. If you are blocked, say exactly what blocks you. Otherwise "
+                              "make the next tool call now.")
+                    try:
+                        receipt = await self.steering_inbox.submit(notice, uuid.uuid4().hex, origin=turn_origin.CONTINUE)
+                    except ValueError:              # closed for this turn, or its receipts are taken
+                        receipt = None
+                    if not receipt or receipt.get('status') != 'pending':
+                        self.messages.append({"role": "user", "name": "dream_recovery_instruction", "content": notice})
+                    if self.runtime_meter is not None:
+                        self.runtime_meter.record("follow_through", attempt=follow_retries, reason=reason)
+                    yield Event("system", f"The model ended its turn {reason}; asked it to carry on or say what is "
+                                          f"done (automatic follow-through {follow_retries} of {_FOLLOW_THROUGH}).")
+                    continue
+                if (subtype == 'success' and not full.strip() and getattr(self, "follow_through", False)
+                        and getattr(self, 'steering_inbox', None) is not None and not self._turn_tool_rounds()
+                        and not getattr(self, "_turn_called", ())):
+                    subtype = 'empty_reply'     # DREAM-511: nothing was said and nothing ran -- not a success
                 if subtype == 'success':
                     inbox = getattr(self, 'steering_inbox', None)
                     if inbox is not None and last:
@@ -7779,8 +11005,10 @@ class OpenAICompatBackend(Backend):
                 else:
                     tried = (f" after {length_retries} automatic continuation{'s' if length_retries != 1 else ''}"
                              if subtype == 'length' and length_retries else '')
-                    detail = ('The reply kept repeating itself and was stopped'
-                              if subtype == 'repetition' else f'Response incomplete ({subtype}){tried}')
+                    detail = (_provider_filter_detail(reply.provider_items) if subtype == 'content_filter' else
+                              'The reply kept repeating itself and was stopped'
+                              if subtype == 'repetition' else 'The model returned an empty reply'
+                              if subtype == 'empty_reply' else f'Response incomplete ({subtype}){tried}')
                     yield Event('error', f'{detail}; no collected tool calls ran. Send new instructions to continue.')
                 if subtype == 'success':
                     review_status = self._delivery_review['status']
@@ -7796,6 +11024,8 @@ class OpenAICompatBackend(Backend):
                     "usage": usage,
                     "total_cost_usd": None,
                     "subtype": subtype,
+                    **({'provider_stop_reason': _provider_filter_reason(reply.provider_items)}
+                       if subtype == 'content_filter' else {}),
                     "delivery_review": dict(self._delivery_review),
                     "delivery_attempt": dict(self._delivery_attempt),
                     "stats": self._turn_stats(agg, time.monotonic() - turn_t0),
@@ -7823,12 +11053,15 @@ class OpenAICompatBackend(Backend):
                         # emit a multi-KB garbled name, and nothing downstream
                         # can shrink it. Far longer than any real tool name.
                         "function": {"name": (c["name"] or "")[:_TOOL_NAME_CAP],
-                                     "arguments": _clamp_args(c["args"] or "{}")},
+                                     "arguments": (c["args"] or "{}") if self._transport is not None else _clamp_args(c["args"] or "{}")},
                     }
                     for i, c in enumerate(calls)
                 ],
             })
             self._keep_reasoning(self.messages[-1], reasoning_parts)
+            if reply.provider_items:
+                self.messages[-1]["_provider"] = deepcopy(reply.provider_items)
+            self._context_file_publish()
             # DREAM-258: the history above keeps the model's own calls; from here a well-formed wrapper call is
             # handled as the real call it carries, under the same id. The same list outside description mode.
             calls = self._discovery_effective_calls(calls)
@@ -7847,6 +11080,7 @@ class OpenAICompatBackend(Backend):
                                           'stats': self._turn_stats(agg, time.monotonic() - turn_t0)})
                     return
             loop_break = False
+            round_fresh = hard_stop = False     # DREAM-555: a call ran and returned / a stop that is not the guard's
             observation_failed = False
             observation_batch_start = len(self.messages)
             recorded = 0
@@ -7867,6 +11101,25 @@ class OpenAICompatBackend(Backend):
                       if not any(i in r for r in runs.values())}
             batch: dict[int, "asyncio.Future[Any]"] = {}
             batch_scopes: dict[int, CancelScope] = {}
+            # Parallel reads: contiguous runs of 2+ read-only calls run their handlers at once (local/cache-
+            # sensitive engines only, off under a managed receipt). Any abandoned-start or already-`task`-batched
+            # index is dropped so no call is scheduled twice.
+            ro_runs: dict[int, list[int]] = {}
+            if self._cache_sensitive() and managed_task() is None:
+                for _ro_idx in self._readonly_batches(calls).values():
+                    keep = [j for j in _ro_idx if j not in starts and not any(j in r for r in runs.values())]
+                    if len(keep) > 1:
+                        ro_runs[keep[0]] = keep
+            ro_batch: dict[int, "asyncio.Future[Any]"] = {}
+            # DREAM-561: the engine ends the turn at the result of the call that reaches the limit, which is
+            # call number `allowance` of this step. A later call must not be started early with its batch: it
+            # would be cut off while working. `started` is every call whose handler was entered or scheduled.
+            allowance = self._calls_left()
+            started: set[int] = set()
+            # DREAM-765: in the owner's ordinary chat, a lead waiting on a helper stops waiting when he writes.
+            owner_inbox = getattr(self, 'steering_inbox', None)
+            release_ok = (owner_inbox is not None and callable(getattr(owner_inbox, 'waiting', None))
+                          and managed_task() is None and self.tool_scope is None and parent_reference is None)
             try:
                 # A scoped ask's per-reply guard (DREAM-118): one reply asking for the same tool more
                 # than the limit is a runaway (live 2026-09-25 02:47: memory_read 814 times or more in
@@ -7885,8 +11138,20 @@ class OpenAICompatBackend(Backend):
                     args, bad_args = _parse_tool_args(c["args"])
                     if i in runs and not observation_failed:
                         for j, a in runs[i].items():
+                            if allowance is not None and j >= allowance:
+                                continue                 # past the turn's limit: not started (DREAM-561)
                             scope = batch_scopes[j] = CancelScope()
                             batch[j] = asyncio.ensure_future(self._bounded_task(a, call_history, scope))
+                            started.add(j)
+                    if i in ro_runs and not observation_failed:
+                        for j in ro_runs[i]:
+                            if allowance is not None and j >= allowance:
+                                continue                 # past the turn's limit: not started (DREAM-561)
+                            _ja, _jbad = _parse_tool_args(calls[j]["args"])
+                            if _jbad is None:
+                                ro_batch[j] = asyncio.ensure_future(
+                                    self._guarded_exec(calls[j]["name"], _ja, call_history))
+                                started.add(j)
                     yield Event("tool_use", {"name": name, "input": args, "id": call_id})
                     if observation_failed:
                         result_text, is_error, stop = '[Dream] Not run: prior observation persistence failed.', True, True
@@ -7903,17 +11168,49 @@ class OpenAICompatBackend(Backend):
                             True, False)
                     elif i in batch:
                         try:
-                            result_text, is_error, stop = await asyncio.shield(batch[i])
+                            if release_ok:
+                                result_text, is_error, stop = await _helper_or_owner(batch[i], owner_inbox)
+                            else:
+                                result_text, is_error, stop = await asyncio.shield(batch[i])
+                        except _OwnerWrote:
+                            # The helper keeps working: out of the batch, so the round's end neither stops nor
+                            # waits for it; its scope stays, for a Stop.
+                            result_text = self._leave_running(call_id, args, batch.pop(i), batch_scopes[i])
+                            is_error, stop = False, False
+                            yield Event("system", self._left_running_said())
                         except asyncio.CancelledError:
                             raise
                         except Exception as e:  # one subagent's failure is its own result
                             result_text, is_error, stop = f"Error: {type(e).__name__}: {e}", True, False
+                    elif i in ro_batch:
+                        try:
+                            result_text, is_error, stop = await asyncio.shield(ro_batch[i])
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:  # a read-only handler's failure is its own result
+                            result_text, is_error, stop = f"Error: {type(e).__name__}: {e}", True, False
                     else:
                         task_token = _PARENT_TASK_CALL.set({'id': call_id, 'arguments': deepcopy(args)}
                             if name.lower() == 'task' else None)
+                        started.add(i)
                         try:
-                            result_text, is_error, stop = await self._guarded_exec(
-                                name, args, call_history)
+                            if release_ok and name.lower() == 'task':
+                                # DREAM-765: run as its own task, so the lead can stop waiting while it works.
+                                helper_scope = CancelScope()
+                                helper = asyncio.ensure_future(self._scoped_helper(helper_scope, args, call_history))
+                                try:
+                                    result_text, is_error, stop = await _helper_or_owner(helper, owner_inbox)
+                                except _OwnerWrote:
+                                    result_text = self._leave_running(call_id, args, helper, helper_scope)
+                                    is_error, stop = False, False
+                                    yield Event("system", self._left_running_said())
+                                except asyncio.CancelledError:
+                                    helper_scope.cancel()
+                                    await asyncio.gather(helper, return_exceptions=True)
+                                    raise
+                            else:
+                                result_text, is_error, stop = await self._guarded_exec(
+                                    name, args, call_history)
                         except asyncio.CancelledError:
                             raise
                         except Exception as e:  # a handler's own crash is its result
@@ -7929,6 +11226,9 @@ class OpenAICompatBackend(Backend):
                             self._last_done_path = None
                             self._delivery_review = {"status": "not_requested"}
                     loop_break = loop_break or stop
+                    guarded = isinstance(result_text, _LoopGuardResult)
+                    hard_stop = hard_stop or (stop and not guarded)
+                    round_fresh = round_fresh or not (is_error or stop or guarded)
                     # Append BEFORE yielding: if the consumer abandons this generator
                     # right after the event (tool-budget cap in engine.ask, or a
                     # Ctrl-C), the assistant `tool_calls` must not be left without its
@@ -7943,7 +11243,8 @@ class OpenAICompatBackend(Backend):
                     round_images.extend(getattr(result_text, 'images', []))
                     from ..tool_artifacts import ArtifactError
                     try:
-                        observation = await self._lead_observation(result_text, call_id, name=name)
+                        observation = await self._lead_observation(result_text, call_id,
+                                                                   name=self._effective_name(name, args))
                     except asyncio.CancelledError:
                         coordinator = managed_task()
                         record_failure = getattr(coordinator, 'record_observation_failure', None)
@@ -8001,6 +11302,7 @@ class OpenAICompatBackend(Backend):
                                     # Preserve the real return and original debt even
                                     # when the failed ledger cannot record diagnostics.
                                     coordinator.seal_actions()
+                    self._context_file_publish()
                     yield Event("tool_result", result)
             finally:
                 for index, fut in batch.items():
@@ -8008,16 +11310,26 @@ class OpenAICompatBackend(Backend):
                         batch_scopes[index].cancel()
                     elif not fut.cancelled() and fut.exception() is not None:
                         pass  # retrieved: asyncio must not log it at GC
+                for index, fut in ro_batch.items():
+                    if not fut.done():
+                        fut.cancel()
+                    elif not fut.cancelled() and fut.exception() is not None:
+                        pass  # retrieved: asyncio must not log it at GC
                 # A cancellation landing inside a handler (Ctrl-C) skips the rest
                 # of the round's calls — stub them so the pairing still balances.
                 for i in range(recorded, len(calls)):
+                    # DREAM-561: a call held back for the turn's limit certainly did not run; say so, so the
+                    # model does not have to treat it as work of unknown outcome.
+                    held = allowance is not None and i >= allowance and i not in started
                     self.messages.append({
                         "role": "tool",
                         "tool_call_id": calls[i]["id"] or f"call_{i}",
-                        "content": _INTERRUPTED,
+                        "content": _NOT_RUN_LIMIT if held else _INTERRUPTED,
                     })
                 if batch:
                     await asyncio.gather(*batch.values(), return_exceptions=True)
+                if ro_batch:
+                    await asyncio.gather(*ro_batch.values(), return_exceptions=True)
                 if round_images:
                     self.messages.append(_visual_message(round_images))
                     round_images = []
@@ -8063,7 +11375,7 @@ class OpenAICompatBackend(Backend):
             # A round of only looks may cost half (fix #17), so a mark is crossed, not hit.
             half = self._round_cost(calls) < 1
             spent -= 0.5 if half else 0
-            left = _MAX_TOOL_ROUNDS - spent
+            left = round_limit - spent
             crossed = any(left <= mark < prev_left for mark in (25, 10, 3))
             prev_left = left
             if crossed:
@@ -8080,6 +11392,21 @@ class OpenAICompatBackend(Backend):
                 yield Event('result', {'is_error': True, 'subtype': 'artifact_persistence',
                                        'stats': self._turn_stats(agg, time.monotonic() - turn_t0)})
                 return
+            if (loop_break and round_fresh and not hard_stop and not observation_failed and not last
+                    and loop_reprieves < _LOOP_REPRIEVES and managed_task() is None):
+                # DREAM-555: the repeated call was refused, and the same step returned something new. Ending
+                # here sent the model to a tools-off salvage before it could use what it had just learned.
+                loop_reprieves += 1
+                loop_break = False
+                self.messages.append({"role": "user", "name": "dream_recovery_instruction", "content": (
+                    "[Dream] One call in your last step repeated a call that was already blocked, and it was "
+                    "refused. The turn was NOT ended, because the same step also returned new results: use "
+                    "them. Do not send the blocked call again.")})
+                if self.runtime_meter is not None:
+                    self.runtime_meter.record("loop_guard_reprieve", attempt=loop_reprieves)
+                yield Event("system", "Loop guard: a repeated call was refused, but the same step returned new "
+                                      "results, so the turn goes on "
+                                      f"({loop_reprieves} of {_LOOP_REPRIEVES}).")
             if loop_break:
                 if managed_task() is not None:
                     yield Event('result', {'is_error': True, 'subtype': 'managed_admission_paused',
@@ -8178,6 +11505,7 @@ class OpenAICompatBackend(Backend):
                 worker = self._workers[context['run_id']] = _Worker(context, scope)
                 from ..task_checkpoints import current
                 worker.durable_required = current() is not None and context['agent'] not in self._NOT_DISPATCHED
+                self._register_peer(worker)
                 # Gate P4: a card that started ends. _run_subagent and _lane end theirs; a call answered before the
                 # run (the loop guard, a scope refusal, a stop at the first checkpoint) ends here, with what the lead got.
                 try:
@@ -8199,6 +11527,8 @@ class OpenAICompatBackend(Backend):
                                              text=f'Subagent returned a failed or incomplete result: {result[0]}')
                     return result
                 finally:
+                    if self._peer_scope is not None:
+                        self._peer_scope.unregister(worker)
                     self._workers.pop(context['run_id'], None)
                     _AGENT_ACTIVITY.reset(token)
         if worker is not None and worker.state == 'stopping':
@@ -8287,6 +11617,88 @@ class OpenAICompatBackend(Backend):
         except Exception:
             _LOG.exception("Lanes notice failed")
 
+    def _make_peer_tools(self):
+        from claude_agent_sdk import SdkMcpTool
+
+        async def peers(args):
+            worker = self._peer_sender()
+            result = {'peers': self._peer_scope.peers(worker)}
+            return {'content': [{'type': 'text', 'text': json.dumps(result)}]}
+
+        async def send(args):
+            worker = self._peer_sender()
+            result = self._peer_scope.send(worker, args['run_id'], args['text'], self._persist_peer_message)
+            return {'content': [{'type': 'text', 'text': json.dumps(result)}]}
+
+        empty = {'type': 'object', 'properties': {}, 'additionalProperties': False}
+        message = {'type': 'object', 'properties': {
+            'run_id': {'type': 'string', 'pattern': '^[0-9a-f]{32}$'},
+            'text': {'type': 'string', 'minLength': 1, 'maxLength': 4000}},
+            'required': ['run_id', 'text'], 'additionalProperties': False}
+        return {tool.name: tool for tool in (
+            SdkMcpTool('list_worker_peers', 'List other active workers in this turn, including queued workers. '
+                      'No workers from other sessions or finished turns are visible.', empty, peers),
+            SdkMcpTool('send_worker_message', 'Queue a finding for another active worker. Returns immediately; '
+                      'queued is not a delivery or compliance receipt. The recipient reads it before its next '
+                      'request with its own permissions. At most 16 messages per sender and 64 per turn. '
+                      'Do not wait for a reply while holding an execution lane.', message, send))}
+
+    def _peer_enabled_here(self):
+        bound = _bound_context()
+        return (self._peer_messaging_enabled and self.tool_scope is None and bound is not None
+                and getattr(bound, 'bot', None) is None)
+
+    def _begin_peer_turn(self):
+        # A repeated ask revokes the previous addresses, including inherited tasks.
+        if self._peer_scope is not None:
+            self._peer_scope.close()
+        self._peer_scope = WorkerMessagingScope(_bound_context()) if self._peer_enabled_here() else None
+        if self._peer_scope is not None:
+            self._peer_scope.context_token = _PEER_TURN.set(self._peer_scope)
+        return self._peer_scope
+
+    def _end_peer_turn(self, scope):
+        if scope is not None:
+            scope.close()
+            _PEER_TURN.reset(scope.context_token)
+        if self._peer_scope is scope:
+            self._peer_scope = None
+
+    def _register_peer(self, worker):
+        scope = self._peer_scope
+        if (worker is not None and scope is not None and _PEER_TURN.get() is scope and self._peer_enabled_here()
+                and scope.context is _bound_context() and not worker.inside_lead
+                and worker.activity.get('agent') in (self._subagents or {})
+                and worker.activity.get('agent') not in self._NOT_DISPATCHED):
+            scope.register(worker)
+
+    def _peer_sender(self):
+        activity = _AGENT_ACTIVITY.get()
+        scope = self._peer_scope
+        worker = self._workers.get(activity.get('run_id')) if isinstance(activity, dict) else None
+        if (not self._peer_enabled_here() or scope is None or _PEER_TURN.get() is not scope
+                or scope.context is not _bound_context()
+                or worker is None or worker.activity is not activity or worker.inside_lead
+                or worker.activity.get('agent') in self._NOT_DISPATCHED):
+            raise ValueError('Peer messaging requires an active ordinary worker in this session and turn.')
+        scope.identity(worker)
+        return worker
+
+    def _persist_peer_message(self, worker, message):
+        self._require_worker_checkpoint(worker)
+        if worker.journal is not None:
+            try:
+                identity = worker.journal.message(message.text, provenance=message.sender.provenance())
+            except Exception as exc:
+                from ..worker_checkpoints import WorkerCheckpointError
+                if isinstance(exc, WorkerCheckpointError) and exc.code == 'message_limit':
+                    raise ValueError('Peer inbox is full; the message was not queued.') from None
+                self._seal_worker_storage(worker)
+                raise ValueError('Peer message could not be persisted; the recipient was stopped.') from None
+            worker.message_ids.append(identity)
+            return PeerMessage(identity, message.sender, message.text)
+        return message
+
     def worker_control(self, action: str, run_id: Any = None, text: Any = None) -> dict[str, Any]:
         """The owner's Stop, Pause and Resume of one worker, and Pause all (DREAM-192; /api/control through
         App._runtime_control). `agent_stop` cancels that run's scope alone: the lead gets an interrupted result for
@@ -8326,6 +11738,8 @@ class OpenAICompatBackend(Backend):
         if worker.inside_lead:
             raise ValueError(f"Worker '{agent}' runs inside the lead's own conversation, so a message to it would "
                              "enter the lead's history; steer the lead instead.")
+        if not pending_fits(worker.inbox, text):
+            raise ValueError('Worker inbox is full; the message was not queued.')
         self._require_worker_checkpoint(worker)
         if worker.journal is not None:
             try:
@@ -8336,7 +11750,7 @@ class OpenAICompatBackend(Backend):
             worker.message_ids.append(identity)
         worker.inbox.append(text)
         return {'run_id': worker.activity['run_id'], 'agent': agent, 'state': worker.state,
-                'pending': len(worker.inbox)}
+                'pending': sum(isinstance(entry, str) for entry in worker.inbox)}
 
     def _control_worker(self, action: str, worker: _Worker) -> dict[str, Any]:
         if worker.durable_required and (worker.journal is None or worker.checkpoint is None):
@@ -8430,6 +11844,8 @@ class OpenAICompatBackend(Backend):
         configured effort. An explicit /effort wins; DREAM_ADAPTIVE_EFFORT=0 turns this off."""
         if not params or self._effort is not None or os.environ.get("DREAM_ADAPTIVE_EFFORT", "1") == "0":
             return params
+        if getattr(self, "_effort_adapt_off", False):
+            return params          # DREAM-517: a flip was seen to cost this engine its prompt cache
         if getattr(self, "_active_performance_mode", "custom") not in (None, "custom"):
             return params          # a chosen performance mode is explicit intent, like /effort
         if not self._orientation_round():
@@ -8461,8 +11877,11 @@ class OpenAICompatBackend(Backend):
             return True
         if cap == policy.SHELL:
             try:
-                command = str((json.loads(fn.get("arguments") or "{}") or {}).get("command") or "")
-            except ValueError:
+                args, bad = _parse_tool_args(fn.get("arguments"))
+                if bad:
+                    return False
+                command = str(args.get("command") or "")
+            except (TypeError, ValueError, RecursionError):
                 return False
             return policy.shell_read_only(command)
         return False
@@ -8492,6 +11911,10 @@ class OpenAICompatBackend(Backend):
         selected = (self._local_options.get("reasoning_effort")
                     if self.provider.key == 'machx' and self.model == self._local_options_model else None)
         effort = self._effort if self._effort is not None else selected
+        if effort is None and self.provider.key == 'machx' and self.model == self._local_options_model:
+            # DREAM-768: none chosen -- Dream's default for this model (Inkling 2 Mini: medium), not the engine's.
+            from ...local.settings import DREAM_EFFORT_DEFAULTS
+            effort = DREAM_EFFORT_DEFAULTS.get((self._local_capabilities or {}).get("architecture"))
         return {'reasoning_effort': self._native_effort(effort)} if effort is not None else {}
 
     def _native_effort(self, level: str) -> str:
@@ -8503,6 +11926,14 @@ class OpenAICompatBackend(Backend):
         if not isinstance(level, str) or not level.strip():
             raise ValueError('Reasoning effort must be a nonempty supported level.')
         native = level.strip().lower()
+        if self._transport is not None:
+            from .direct import direct_model_choices
+            levels = next((row["efforts"] for row in direct_model_choices(self.provider.key)
+                           if row["id"] == self.model), None)
+            native = "medium" if native == "med" else native
+            if levels is not None and native not in levels:
+                raise ValueError("Reasoning effort is not supported by this model's catalog.")
+            return native
         reported = self.capability_status()['reasoning_levels']
         if reported['known'] and native in reported['value']:
             return native
@@ -8528,9 +11959,33 @@ class OpenAICompatBackend(Backend):
         # Unregister before cancelling so repeated Stop does not reissue a
         # cancellation during response cleanup. No server-idle claim.
         self._interrupts.generation += 1
+        maintenance = getattr(self, '_context_maintenance', None)
+        if maintenance is not None:
+            maintenance.invalidate()
         for scope in tuple(self._interrupts.active):
             self._interrupts.active.discard(scope)
             scope.cancel()
+
+    def _note_reported_model(self, chunk: dict, requested: Any) -> None:
+        """DREAM-640: keep what the provider's answer says about the model that produced it. A translating
+        transport passes it under its own key; a plain chat endpoint's chunks carry it as `model`. The name Dream
+        asked for is never taken for it."""
+        said = chunk.get("dream_reported_model")
+        transport = getattr(self, "_transport", None)
+        if said is None and (transport is None or getattr(transport, "passes_model", False)):
+            said = chunk.get("model")
+        from ..model_identity import usable
+        said = usable(said)
+        if said:
+            self.reported_model, self.reported_for = said, requested if isinstance(requested, str) else self.model
+
+    def model_identity(self) -> dict:
+        """DREAM-640: which model this conversation runs on, as asked for and as the provider last said.
+        `reported` is None until an answer has named a model for the name now requested. `agrees` is None then;
+        otherwise whether the two are the same model (one may be the other with a date, a version or an effort
+        level added, as providers do)."""
+        from ..model_identity import identity
+        return identity(self.model, getattr(self, "reported_model", None), getattr(self, "reported_for", None))
 
     async def set_model(self, model: str | None) -> None:
         if model == self.model:
@@ -8548,6 +12003,7 @@ class OpenAICompatBackend(Backend):
                 self.n_ctx = None
                 self.temperature = self._default_temperature
                 self._sampling = self._build_sampling()
+                self._drop_generic_penalties()
                 self._context_overflow = self._context_policy["context_overflow"]
                 self._last_prompt_tokens = 0
                 self.last_usage = None
@@ -8563,6 +12019,8 @@ class OpenAICompatBackend(Backend):
 
     async def disconnect(self) -> None:
         await self.close_background()
+        if self._transport is not None:
+            await self._transport.aclose()
         if self._client is not None:
             try:
                 await self._client.aclose()

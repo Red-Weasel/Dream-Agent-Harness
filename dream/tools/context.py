@@ -33,15 +33,12 @@ class ToolContext:
     # The session's working directory: relative tool paths resolve here, and the
     # permission policy treats writes beyond it as always-ask.
     workspace: Path = field(default_factory=lambda: config.ROOT)
-    # Dream MoE: the advisor line-up, set only in a council session (None otherwise).
-    # The consult/council tools read it to know who to ask. Type: core.moe.MoeConfig.
-    moe_config: Any = None
-    # Whether the driving model can look at images. `see` is stripped from the
-    # toolset when it can't, so a result that points at `see` sends the model
+    # Whether the driving model can look at images. `view_image` is stripped from the
+    # toolset when it can't, so a result that points at `view_image` sends the model
     # after a tool it doesn't have.
     multimodal: bool = True
     # Borrowed eyes (DREAM-098): the provider key that describes images for a model
-    # without image input, or None. `see` stays offered while it is set; only the
+    # without image input, or None. `view_image` stays offered while it is set; only the
     # owner's profile setting (vision_helper / DREAM_VISION_HELPER) sets it.
     vision_helper: str | None = None
     # Push an Event to the session's viewers (the TUI funnel, and Studio when it
@@ -53,6 +50,8 @@ class ToolContext:
     # Observed run accounting for delegated Council/review calls. This is a
     # session object, never inferred from another Engine's global fallback.
     runtime_meter: Any = None
+    # Read-only lookup of this owning session's effective configured capabilities.
+    capability_lookup: Callable[[str], dict] | None = None
     # Per-Engine owned browser/windows and observation tokens, closed on cleanup.
     computer: Any = None
     # What the Studio pane holds for this session (DREAM-104): path, shown name, kind
@@ -67,10 +66,78 @@ class ToolContext:
     # DREAM-213: a Claude-led session's local helpers (dream.core.local_helpers.LocalHelpers), set by the
     # engine on a computer with the local engine; delegate_local runs through them. None elsewhere.
     local_helpers: Any = None
+    # Bots share one process; their identity and callbacks belong to this context.
+    bot: Any = None
+    bot_send: Any = None
+    bot_question: Any = None
+    bot_skills: Any = None
+    skill_selection: Any = None  # main session eligibility; None preserves legacy caller behavior
+    session_automation: Any = None  # App-owned lead callback, absent in standalone Engine/bot contexts
+    # Exact owner-session dispatch; never installed on Bot Engines or inherited workers.
+    session_agents: Callable[[dict[str, Any]], Any] | None = None
+    # DREAM-739: (kind, helper name or None) -> the result of asking another model, set by the owner's own
+    # Engine. None on a bot's Engine; a sub-agent is refused by the tool.
+    sandman: Callable[..., Any] | None = None
+    program_executor: Callable[[dict[str, Any]], Any] | None = None
+    bot_computer: Any = None   # (host Computers service, exact bot id); never a host desktop
+    craft_apps: Any = None  # Lazy native MCP clients owned by this Engine/session.
+    # The model-assigned session label. Never shared with another Engine, even
+    # when two sessions use the same workspace or the same provider/model.
+    project_title: str = ""
+    # One suggestion card of each kind per owning session, never per process.
+    suggestion_offers: set[str] = field(default_factory=set)
 
 
 _CTX: ToolContext | None = None
 _BOUND: ContextVar[ToolContext | None] = ContextVar("dream_tool_context", default=None)
+_PROGRAM_CALLER: ContextVar[Any] = ContextVar('dream_program_caller', default=None)
+_PROGRAM_RESULT: ContextVar[Any] = ContextVar('dream_program_result', default=None)
+_PROGRAM_FENCE: ContextVar[Any] = ContextVar('dream_program_fence', default=None)
+
+
+@contextmanager
+def bind_program_fence(check):
+    token = _PROGRAM_FENCE.set(check)
+    try:
+        yield
+    finally:
+        _PROGRAM_FENCE.reset(token)
+
+
+def check_program_fence():
+    check = _PROGRAM_FENCE.get()
+    if check is not None:
+        check()
+
+
+@contextmanager
+def capture_program_result(name):
+    capture = {'name': name}
+    token = _PROGRAM_RESULT.set(capture)
+    try:
+        yield capture
+    finally:
+        _PROGRAM_RESULT.reset(token)
+
+
+def record_program_result(name, result):
+    capture = _PROGRAM_RESULT.get()
+    if capture is not None and capture['name'] == name:
+        capture['result'] = result
+
+
+def program_caller():
+    return _PROGRAM_CALLER.get()
+
+
+@contextmanager
+def bind_program_caller(backend, allowed, generation):
+    """Trusted dispatcher identity/scope, never program-supplied capability data."""
+    token = _PROGRAM_CALLER.set((backend, None if allowed is None else frozenset(allowed), generation))
+    try:
+        yield
+    finally:
+        _PROGRAM_CALLER.reset(token)
 # The Studio server, when it is running. Kept beside the context rather than in it:
 # Studio starts after the engine builds the ToolContext, and stops before it.
 _STUDIO: Any = None
@@ -103,6 +170,11 @@ def bound_runtime_meter():
     """Accounting must never attach to a different session's legacy fallback."""
     context = _BOUND.get()
     return context.runtime_meter if context is not None else None
+
+
+def bound_context() -> ToolContext | None:
+    """The explicitly owned binding, without another session's legacy fallback."""
+    return _BOUND.get()
 
 
 @contextmanager

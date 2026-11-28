@@ -22,7 +22,7 @@ from claude_agent_sdk import tool
 
 from .. import config
 from ..skills import loader
-from .context import ctx, err, in_thread, ok
+from .context import bound_context, ctx, err, in_thread, ok
 
 # Discovered once and reused. None = not yet loaded this process.
 _CACHE: list[loader.FileSkill] | None = None
@@ -36,9 +36,44 @@ _FIND_LIMIT = 25
 
 def installed(refresh: bool = False) -> list[loader.FileSkill]:
     """The installed skills, discovering them on first use, narrowed by the session's skill preset (DREAM-170)."""
+    try:
+        context = ctx()
+    except RuntimeError:
+        context = None
+    if context is not None and context.bot is not None:
+        # Never populate or consult the process-wide Dream skill cache for a bot.
+        skills = list(context.bot_skills or [])
+        if getattr(context.bot, 'captured_skills', None) is not None:
+            # Session agents inherit a captured inventory, not an exemption from
+            # the owner's current skill/plugin switches.
+            skills = [skill for skill in skills if loader.enabled(skill)]
+        return skills
+    selection = getattr(context, 'skill_selection', None)
+    if selection is not None:
+        return selection.eligible(inventory(refresh))
     from .. import presets
     preset = presets.session()
     return [s for s in inventory(refresh) if loader.enabled(s) and presets.keeps_skill(s, preset)]
+
+
+def model_skills(refresh: bool = False) -> list[loader.FileSkill]:
+    """Model discovery excludes owner-only procedures, including captured bots.
+
+    Keep installed()/inventory() unchanged for explicit /skill expansion and the
+    owner's library. The invocation flag is separate from the extension switch.
+    """
+    skills = installed(True) if refresh else installed()
+    return [skill for skill in skills
+            if skill.disable_model_invocation is False and loader.enabled(skill)]
+
+
+def _model_read(skill: loader.FileSkill, path: str | None = None) -> str:
+    # Recheck at the read boundary: a cached lookup is not authorization to invoke.
+    if skill.disable_model_invocation is not False:
+        return loader.SkillReadFailure(f"[skill '{skill.name}' requires explicit owner invocation]")
+    if path is None:
+        return loader.load_body(skill)
+    return loader.bundled_file(skill, path)
 
 
 def inventory(refresh: bool = False) -> list[loader.FileSkill]:
@@ -68,13 +103,21 @@ def notes() -> list[str]:
     return list(_NOTES)
 
 
+def _has_session_selection() -> bool:
+    try:
+        return getattr(ctx(), 'skill_selection', None) is not None
+    except RuntimeError:
+        return False
+
+
 def index_lines() -> list[str]:
     """Only the small curated index is carried at wake-up; search sees all enabled roots. A skill preset's session
     lists that preset's skills, curated or not (DREAM-170)."""
     from .. import presets
     try:
-        skills = [skill for skill in installed() if skill.curated or presets.session() is not None]
-        cap = 1600 if presets.session() is None else None   # a preset bounds its own list; all of it is listed (DREAM-174)
+        explicit = _has_session_selection() or presets.session() is not None
+        skills = [skill for skill in model_skills() if skill.curated or explicit]
+        cap = None if explicit else 1600   # an explicit selection bounds its own list
         lines, used = [], 0
         for line in loader.index_lines(skills):
             if cap is not None and used + len(line) + 1 > cap:
@@ -95,7 +138,7 @@ def description_index(max_chars: int | None = None) -> tuple[list[str], int]:
     from ..core import discovery
     try:
         preset = presets.session()
-        skills = [skill for skill in installed() if skill.curated or preset is not None]
+        skills = [skill for skill in model_skills() if skill.curated or preset is not None or _has_session_selection()]
     except (OSError, ValueError):
         return [], 0
     lines = [discovery.entry_line(skill.name, skill.description) for skill in skills]
@@ -104,7 +147,7 @@ def description_index(max_chars: int | None = None) -> tuple[list[str], int]:
 
 def _by_name(name: str) -> loader.FileSkill | None:
     want = (name or "").strip().lower()
-    for s in installed():
+    for s in model_skills():
         if s.name.lower() == want:
             return s
     return None
@@ -127,18 +170,31 @@ _FIND_SCHEMA = {
     "skill_find",
     "Search enabled Dream skills by keyword, including explicitly opted-in external "
     "catalogs. Only curated names are in the wake context. Use skill_open for full "
-    "instructions; skill_file reads supporting references. Learned memory skills use skill_list.",
+    "instructions; skill_file reads supporting references. Also reports matching configured MCP servers "
+    "and their session availability. A missing skill match is not an installation audit. Learned memory skills use skill_list.",
     _FIND_SCHEMA,
 )
 async def skill_find(args: dict[str, Any]) -> dict[str, Any]:
     query = str(args.get("query") or "")
-    hits = await in_thread(loader.find, installed(), query)
+    hits = await in_thread(loader.find, model_skills(), query)
+    capability_note = ''
+    context = bound_context()
+    lookup = getattr(context, 'capability_lookup', None)
+    if callable(lookup):
+        status = lookup(query)
+        # Do not expose a borrowed owner's inventory in another bound session.
+        if status.get('session_id') == context.session_id:
+            rows = status.get('servers', [])[:12]
+            if rows:
+                capability_note = '\nMatching configured MCP capabilities (separate from skills):\n' + '\n'.join(
+                    f"- {row['name']}: {row['state']}; {row['available_count']} tools available. {row['reason']}"
+                    for row in rows)
     if not hits:
-        return ok(f"No installed skill matches '{query}'.")
+        return ok(f"No enabled skill matches '{query}'." + capability_note)
     shown = hits[:_FIND_LIMIT]
     body = "\n".join(f"• {s.index_line}  [{s.source}]" for s in shown)
     more = "" if len(hits) <= _FIND_LIMIT else f"\n…and {len(hits) - _FIND_LIMIT} more — narrow the query."
-    return ok(f"{len(hits)} installed skill(s) — skill_open a name for the full text:\n{body}{more}")
+    return ok(f"{len(hits)} installed skill(s) — skill_open a name for the full text:\n{body}{more}" + capability_note)
 
 
 _OPEN_SCHEMA = {
@@ -162,10 +218,10 @@ async def skill_open(args: dict[str, Any]) -> dict[str, Any]:
     name = str(args.get("name") or "")
     skill = _by_name(name)
     if skill is None:
-        near = await in_thread(loader.find, installed(), name)
+        near = await in_thread(loader.find, model_skills(), name)
         hint = ("\nDid you mean: " + ", ".join(s.name for s in near[:5])) if near else ""
         return err(f"No installed skill named '{name}'. Use skill_find to search.{hint}")
-    body = await in_thread(loader.load_body, skill)
+    body = await in_thread(_model_read, skill)
     if isinstance(body, loader.SkillReadFailure):
         return err(body)
     return ok(f"Skill '{skill.name}' (installed, from {skill.source}):\n{directory_line(skill, _workspace())}\n\n{body}")
@@ -228,7 +284,7 @@ async def skill_file(args: dict[str, Any]) -> dict[str, Any]:
     skill = _by_name(name)
     if skill is None:
         return err(f"No installed skill named '{name}'. Use skill_find to search.")
-    text = await in_thread(loader.bundled_file, skill, path)
+    text = await in_thread(_model_read, skill, path)
     # Distinguish read failures from valid bracketed content such as JSON arrays.
     if isinstance(text, loader.SkillReadFailure):
         return err(text)
@@ -245,7 +301,7 @@ _REFRESH_SCHEMA = {"type": "object", "properties": {}, "required": []}
     _REFRESH_SCHEMA,
 )
 async def skill_refresh(args: dict[str, Any]) -> dict[str, Any]:
-    found = await in_thread(installed, True)
+    found = await in_thread(model_skills, True)
     note = f"\n{len(_WARNINGS)} warning(s): " + "; ".join(_WARNINGS[:5]) if _WARNINGS else ""
     return ok(f"Re-scanned: {len(found)} installed skills.{note}")
 

@@ -10,7 +10,7 @@ from dream.core import moe
 from dream.core.council_evidence import assess_legal, prepare_sources
 from dream.core.evaluator import ReviewSettings, SDKReviewBackend, ScopedReader, collect_review
 from dream.core.providers import get_provider
-from dream.tools import context, moe_tools
+from dream.tools import context
 
 
 async def test_council_concurrency_bound_and_independent_inputs(monkeypatch):
@@ -137,18 +137,6 @@ async def test_legal_source_path_escape_is_rejected_before_advisor(tmp_path, mon
     with pytest.raises(ValueError, match='outside'):
         await moe.council(['machx'], 'q', legal=True, sources=[{'id': 'bad', 'path': '../private.txt'}], cwd=str(workspace))
     assert not calls
-
-
-async def test_legal_tool_setting_cannot_be_disabled_by_model(tmp_path, legal_source, monkeypatch):
-    cfg = moe.MoeConfig('machx', ['machx'], legal_review=True)
-    monkeypatch.setattr(context, '_CTX', SimpleNamespace(moe_config=cfg, workspace=tmp_path))
-    async def answer(provider, prompt, **kwargs):
-        return legal_answer()
-    monkeypatch.setattr(moe, '_consult_openai', answer)
-    result = await moe_tools.consult.handler({'advisor': 'machx', 'question': 'q', 'legal': False, 'sources': legal_source})
-    text = result['content'][0]['text']
-    assert 'source_backed' in text and 'legal correctness unverified' in text
-    assert 'effective date' in text
 
 
 async def test_sdk_review_keeps_bound_tools_and_is_read_only_in_ask_mode(tmp_path, monkeypatch):

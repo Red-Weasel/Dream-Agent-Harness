@@ -10,7 +10,8 @@ from dream.core.backends.base import Event
 from test_desktop_chat import chat  # noqa: F401
 from test_turn_timing_ui import TIMING
 
-COLUMN = 960        # the text column's cap, in px (768 until DREAM-240)
+COLUMN = 820        # the text column's and the composer's cap, in px, since the chat workbench (960 under DREAM-240)
+INSET = 24          # a message's text sits this far inside the column, on both sides
 GEOMETRY = """() => {
   const box = el => { const r = el.getBoundingClientRect(); return {x: r.x, y: r.y, w: r.width, h: r.height, r: r.right}; };
   const main = document.getElementById('main');
@@ -85,7 +86,7 @@ async def test_user_message_sits_under_its_name_without_a_bubble(chat):
     g = await page.evaluate(GEOMETRY)
     for i in range(2):
         text = await you.nth(i).locator('.body').bounding_box()
-        assert abs(text['x'] - g['col']['x']) <= 1 and text['x'] + text['width'] <= g['col']['r'] + 0.5, (text, g['col'])   # from the column's left edge, inside it
+        assert abs(text['x'] - g['col']['x'] - INSET) <= 1 and text['x'] + text['width'] <= g['col']['r'] + 0.5, (text, g['col'])   # from the column's inset, inside it
     await expect(you.first.locator('.who')).to_have_text('You')
     label = await you.first.locator('.who').bounding_box()
     body = await you.first.locator('.body').bounding_box()
@@ -109,7 +110,7 @@ async def test_assistant_message_has_no_bubble(chat):
     assert look['pad'] == ['0px', '0px'] and look['body'] == ['rgba(0, 0, 0, 0)', '0px'], look
     g = await page.evaluate(GEOMETRY)
     text = await dream.locator('.body p').first.bounding_box()
-    assert abs(text['x'] - g['col']['x']) <= 1, (text, g['col'])             # the text starts at the column's left edge
+    assert abs(text['x'] - g['col']['x'] - INSET) <= 1, (text, g['col'])     # the text starts at the column's inset, as the owner's does
     # Its name is over it (DREAM-240, as the Nested view's "Orchestrator"); the logo mark is not drawn.
     await expect(dream.locator('.who')).to_have_text('Dream')
     label = await dream.locator('.who').evaluate("e => { const r = e.getBoundingClientRect(); return [r.height >= 12, getComputedStyle(e, '::before').content]; }")
@@ -149,8 +150,8 @@ async def test_dream_cards_stay_inside_the_column(chat, width, height):
         for selector in cards:
             await inside_column(page, '#stream > ' + selector, g)
         assert not g['pageScrolls'] and not g['paneScrolls'], g
-        # The plan strip keeps its place in the composer (fix #88), inside the same column.
-        strip = await page.locator('footer .composer > #plan-panel').bounding_box()
+        # The plan strip keeps its place over the composer box, in its dock (fix #88), inside the same column.
+        strip = await page.locator('#cw-dock > #plan-panel').bounding_box()
         assert strip['x'] >= g['composer']['x'] and strip['x'] + strip['width'] <= g['composer']['r'] + 0.5, (strip, g['composer'])
         # They still work: the tool card opens to its result, the thinking block to its text, the request is answered.
         tool = page.locator('#stream > .tool')
@@ -167,13 +168,14 @@ async def test_dream_cards_stay_inside_the_column(chat, width, height):
         await asyncio.gather(pending, return_exceptions=True)
 
 
-async def test_council_opens_from_the_sidebar_and_no_model_chip_is_left(chat):
+async def test_no_work_bar_or_model_chip_is_left_and_the_helpers_open_from_tools(chat):
     # DREAM-242: no view shows the work bar. DREAM-251..285 took the session's model off the work bar, so no model chip
-    # sits under the composer; Council, where the main model changes between turns, is a sidebar entry instead.
+    # sits under the composer. The Council dialog and its sidebar entry are retired (DREAM-633): the helpers are
+    # reached from Tools, as Dream Agents.
     _, page, prompts, _ = chat
     await expect(page.locator('#dream-workbar')).to_be_hidden()
     await expect(page.locator('#cn-model')).to_have_count(0)
-    await expect(page.locator('#dream-council')).to_be_hidden()
-    await page.locator('#dream-nav-council').click()
-    await expect(page.locator('#dream-council')).to_be_visible()
+    await expect(page.locator('#dream-nav-council')).to_have_count(0)
+    await page.get_by_role('button', name='Tools', exact=True).click()
+    await expect(page.locator('#chat-tools-dock').get_by_role('tab', name='Dream Agents', exact=True)).to_be_visible()
     assert prompts == []

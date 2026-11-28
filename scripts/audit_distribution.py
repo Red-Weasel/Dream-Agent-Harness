@@ -1,10 +1,94 @@
 """Check a built wheel's layout; this does not certify repository history clean."""
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path, PurePosixPath
 import stat
+import tomllib
 import zipfile
+
+
+_raw_spec = importlib.util.spec_from_file_location(
+    "dream_raw_privacy", Path(__file__).with_name("audit_raw_privacy.py"))
+_raw_policy = importlib.util.module_from_spec(_raw_spec)
+_raw_spec.loader.exec_module(_raw_policy)
+private_raw_path = _raw_policy.private_raw_path
+
+
+# Shared by the wheel and source auditors; these are path safeguards, not a
+# general detector for secrets stored under otherwise ordinary filenames.
+FORBIDDEN_PARTS = frozenset({
+    "data", "var", ".remember", ".dream", ".git", ".codex", ".agents",
+    ".claude", ".codebase-memory", ".superpowers", "__pycache__", "artifacts",
+})
+FORBIDDEN_SUFFIXES = frozenset({
+    ".db", ".sqlite", ".sqlite3", ".gguf", ".safetensors", ".onnx",
+    ".log", ".pyc", ".pem", ".key",
+})
+
+
+def required_runtime_assets(root):
+    """Map reviewed source assets to their wheel paths for both release audits."""
+    required = {name: name for name in (
+        "dream/__init__.py", "dream/__main__.py", "dream/media/player.html",
+        "dream/media/cli.py", "dream/desktop/window.py", "dream/desktop/style.css",
+        "dream/gui/static/controls.js", "dream/gui/static/companion.js",
+        "dream/gui/static/media.js", "dream/gui/static/media.css",
+        "dream/gui/static/prompt_optimizer.js", "dream/gui/static/prompt_optimizer.css",
+        "dream/gui/static/projects.js", "dream/gui/static/projects.css",
+        "dream/gui/static/turn-timing.js", "dream/gui/static/turn-timing.css",
+        "dream/bots/computer_image/Dockerfile", "dream/bots/computer_image/gateway.py",
+        "dream/bots/computer_image/page_browser.py", "dream/bots/computer_image/start.sh",
+        "dream/bots/computer_image/RAKAZO-LICENSE",
+    )}
+    for directory in ("dream/gui/static", "dream/bots/static"):
+        for path in (root / directory).rglob("*"):
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+                relative = path.relative_to(root).as_posix()
+                if private_raw_path(relative):
+                    continue
+                required[relative] = relative
+    config = tomllib.loads((root / "pyproject.toml").read_text())
+    for selected in config["tool"]["hatch"]["build"]["targets"]["wheel"]["only-include"]:
+        if not selected.startswith("skills/"):
+            continue
+        directory = root / selected
+        if not any(directory.rglob("SKILL.md")):
+            raise ValueError("Selected skill has no reviewed descriptor")
+        for path in directory.rglob("*"):
+            if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
+                continue
+            relative = path.relative_to(root).as_posix()
+            if private_raw_path(relative):
+                continue
+            if relative != "skills/thinking-out-loud/references/example.md":
+                required[relative] = "dream/resources/" + relative
+    required["packaging/skills/thinking-out-loud-example.md"] = (
+        "dream/resources/skills/thinking-out-loud/references/example.md")
+    required["skills/illuminati-handshake/SKILL.md"] = (
+        "dream/resources/skills/illuminati-handshake/SKILL.md")
+    return required
+
+
+def audit_skill_example(archive, names):
+    """Check the one reviewed substitution, not arbitrary prose or Git history."""
+    skill = "dream/resources/skills/thinking-out-loud/SKILL.md"
+    example = "dream/resources/skills/thinking-out-loud/references/example.md"
+    root = Path(__file__).resolve().parents[1]
+    original = root / "skills/thinking-out-loud/references/example.md"
+    if original.is_file():
+        private_hash = hashlib.sha256(original.read_bytes()).digest()
+        for entry in archive.infolist():
+            if not entry.is_dir() and hashlib.sha256(archive.read(entry)).digest() == private_hash:
+                raise ValueError("Private skill example content appears in distribution")
+    if skill not in names or example not in names:
+        raise ValueError("Distribution is missing runtime assets for the skill example")
+    expected = root / "packaging/skills/thinking-out-loud-example.md"
+    if not expected.is_file():
+        raise ValueError("Reviewed skill example build input is missing")
+    if archive.read(example) != expected.read_bytes():
+        raise ValueError("Distribution skill example differs from the reviewed replacement")
 
 
 def main():
@@ -23,6 +107,8 @@ def main():
             parents = set()
             for entry in archive.infolist():
                 name = entry.filename
+                if private_raw_path(name):
+                    raise ValueError("Private raw capture or configuration path in distribution")
                 path = PurePosixPath(name)
                 canonical = path.as_posix() + ("/" if entry.is_dir() else "")
                 if (name != canonical or name != entry.orig_filename
@@ -44,19 +130,12 @@ def main():
                     files.add(path.as_posix())
                 if stat.S_ISLNK(entry.external_attr >> 16):
                     raise ValueError(f"Symlink in distribution: {name}")
-                if any(part in {"data", "var", ".remember", ".dream", ".git", ".codex",
-                                ".agents", ".claude", ".codebase-memory", "__pycache__",
-                                "artifacts"} for part in path.parts):
+                if any(part in FORBIDDEN_PARTS for part in path.parts):
                     raise ValueError(f"Runtime state in distribution: {name}")
-                if path.suffix in {".db", ".sqlite", ".sqlite3", ".gguf", ".safetensors", ".onnx", ".log", ".pyc"} or path.name.startswith(".env"):
+                if path.suffix in FORBIDDEN_SUFFIXES or path.name.startswith(".env"):
                     raise ValueError(f"Private/runtime file in distribution: {name}")
-            required = {"dream/gui/static/controls.js", "dream/gui/static/companion.js",
-                        "dream/gui/static/media.js", "dream/gui/static/media.css",
-                        "dream/gui/static/prompt_optimizer.js", "dream/gui/static/prompt_optimizer.css",
-                        "dream/gui/static/projects.js", "dream/gui/static/projects.css",
-                        "dream/gui/static/turn-timing.js", "dream/gui/static/turn-timing.css",
-                        "dream/media/player.html", "dream/media/cli.py",
-                        "dream/desktop/window.py", "dream/resources/skills/illuminati-handshake/SKILL.md"}
+            audit_skill_example(archive, set(names))
+            required = set(required_runtime_assets(Path(__file__).resolve().parents[1]).values())
             if required - set(names):
                 raise ValueError(f"Distribution is missing runtime assets: {sorted(required - set(names))}")
         print(json.dumps({"wheel": wheel.name, "files": len(names), "bytes": wheel.stat().st_size,

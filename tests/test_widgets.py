@@ -295,6 +295,10 @@ async def test_a_confirmed_end_conversation_ends_the_session_after_the_turn(ws, 
 
     class Engine:
         store = None
+        session_id, model, effort = "widgets-test", "m", None     # what the app's session card reads
+
+        def vision_status(self):
+            return {}
 
         async def ask(self, prompt):
             asked.append(prompt)
@@ -365,6 +369,10 @@ async def test_the_app_prints_the_card_after_a_widget_tool_result(ws):
 
     class Engine:
         store = None
+        session_id, model, effort = "widgets-test", "m", None     # what the app's session card reads
+
+        def vision_status(self):
+            return {}
 
         async def ask(self, prompt):
             yield SimpleNamespace(kind="tool_use", data={"id": "c1", "name": "mcp__dream__step_card_display_v0", "input": {}})
@@ -425,6 +433,10 @@ async def test_an_end_conversation_armed_in_one_turn_does_not_carry_into_the_nex
 
     class Engine:
         store = None
+        session_id, model, effort = "widgets-test", "m", None     # what the app's session card reads
+
+        def vision_status(self):
+            return {}
 
         async def ask(self, prompt):
             asked.append(prompt)

@@ -28,7 +28,7 @@ async def test_see_returns_an_image_block_that_the_bridge_preserves(tmp_path, mo
         multimodal = True
     monkeypatch.setattr(vision, "ctx", lambda: Ctx())
 
-    result = await vision.see.handler({"path": str(shot)})
+    result = await vision.view_image.handler({"path": str(shot)})
     image = next(b for b in result["content"] if b["type"] == "image")
     assert image["mimeType"] == "image/png" and base64.b64decode(image["data"]) == PNG
 
@@ -47,5 +47,5 @@ async def test_see_still_refuses_when_a_session_has_images_off(tmp_path, monkeyp
     class Ctx:
         multimodal = False
     monkeypatch.setattr(vision, "ctx", lambda: Ctx())
-    result = await vision.see.handler({"path": str(shot)})
+    result = await vision.view_image.handler({"path": str(shot)})
     assert result.get("is_error") or result.get("isError")

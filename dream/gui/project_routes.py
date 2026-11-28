@@ -9,7 +9,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from ..projects import ProjectError, ProjectWorkspace, StaleRevision
+from ..projects import ProjectError, ProjectWorkspace, StaleRevision, build_context
 
 
 def routes(server, recovery_provider=None):
@@ -50,7 +50,7 @@ def routes(server, recovery_provider=None):
             elif action == 'revalidate':
                 result = await run_in_threadpool(svc.refresh_pin, payload.get('id'), payload.get('expected_revision'))
             elif action == 'context':
-                result = await run_in_threadpool(svc.context, payload.get('prompt', ''))
+                result = await run_in_threadpool(build_context, workspace, payload.get('prompt', ''))
             elif action == 'recovery':
                 if recovery_provider is None:
                     result = {'runs': [], 'available': False, 'message': 'Durable run records are not connected in this session.'}

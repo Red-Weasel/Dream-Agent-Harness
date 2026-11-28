@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 from pathlib import PurePosixPath
 import stat
+import sys
 import tempfile
 from typing import Any
 from xml.sax.saxutils import escape
@@ -157,6 +158,10 @@ def grade(
                 searches = observed('grep', 'src')
                 check(any(expected in _text(c['result']) and c['arguments'].get('pattern') == 'API_VERSION' for c in searches),
                       'Missing scoped grep evidence.')
+            else:
+                # DREAM-494 (Astra #8): a fixture id with no grader branch must not default to pass -- a case added to
+                # the catalog without a matching grader fails here until its grader is written.
+                failures.append(f'No grader is registered for fixture id {name!r}; add one before this case can pass.')
         results.append({'id': name, 'passed': not failures, 'failures': failures})
     return {'schema_version': 1, 'run_id': records['run_id'], 'origin': records['origin'],
             'measurement': ('offline framework checks' if records['origin'] == 'offline-self-test'
@@ -336,7 +341,7 @@ def grade_deliverable(
     }
 
 
-async def run_self_test() -> dict[str, Any]:
+async def run_self_test(*, progress=None) -> dict[str, Any]:
     """Run fixed CPU fixture procedures in a disposable workspace, never a model."""
     from .tools.context import ToolContext, bind_context
     from .tools.files import grep, str_replace_edit
@@ -351,6 +356,8 @@ async def run_self_test() -> dict[str, Any]:
         with bind_context(context):
             for fixture in load_cases():
                 name = fixture['id']
+                if progress is not None:
+                    await progress('case_started', {'id': name})
                 calls = []
                 async def call(tool, **arguments):
                     result = await tool.handler(arguments)
@@ -405,6 +412,8 @@ async def run_self_test() -> dict[str, Any]:
                 # Local temp paths are incidental; retain portable fixture evidence.
                 calls = json.loads(json.dumps(calls).replace(str(workspace), '<fixture-workspace>'))
                 records.append({'id': name, 'tools': calls, 'outputs': out})
+                if progress is not None:
+                    await progress('case_completed', records[-1])
     return {'schema_version': 1, 'origin': 'offline-self-test', 'run_id': 'native-cpu-fixtures-v1', 'cases': records}
 
 
@@ -436,10 +445,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.local:
             from .local_harness_eval import LocalEvalConfig, launch
-            report = launch(LocalEvalConfig(args.endpoint, args.model, args.discovery_mode or 'default',
+            config = LocalEvalConfig(args.endpoint, args.model, args.discovery_mode or 'default',
                 24 if args.max_requests is None else args.max_requests,
                 300 if args.max_wall_seconds is None else args.max_wall_seconds,
-                args.catalog_mode or 'fixture'), args.run_dir)
+                args.catalog_mode or 'fixture')
+            print(f"Starting local evaluator: model={config.model}, endpoint={config.endpoint}, "
+                  f"budget={config.max_requests} requests/{config.max_wall_seconds}s. "
+                  f"Run directory: {args.run_dir}. Final JSON prints when the test ends.",
+                  file=sys.stderr, flush=True)
+            report = launch(config, args.run_dir)
             print(json.dumps(report, indent=2))
             return 0 if report.get('passed') is True else 1
         if args.list:

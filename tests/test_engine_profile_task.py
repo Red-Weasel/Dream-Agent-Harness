@@ -192,8 +192,15 @@ def assert_admitted(evidence, window, output):
         assert evidence['prompt'] in '\n'.join(m.get('content') or '' for m in payload['messages'])
         assert {'read_file', 'str_replace_edit'} <= {s['function']['name'] for s in payload['tools']}
         actual = account(payload['messages'], payload['tools'], window, output).as_dict()
-        assert {key: observed[key] for key in actual} == actual
-        assert actual['admitted'] and actual['remaining'] >= 0
+        # Dream counts its own record, where a tool-call message without text holds null; the request carries ""
+        # (DREAM-463). Two bytes each: its count is higher by at most one token per such message, never lower.
+        textless = sum(1 for m in payload['messages'] if m.get('tool_calls') and m.get('content') == '')
+        over = observed['history'] - actual['history']
+        assert 0 <= over <= textless, (over, textless)
+        counted = {**actual, 'history': actual['history'] + over, 'input_tokens': actual['input_tokens'] + over,
+                   'remaining': actual['remaining'] - over}
+        assert {key: observed[key] for key in actual} == counted
+        assert observed['admitted'] and observed['remaining'] >= 0
     assert evidence['records']['cases'][0]['outputs']['source'] == CASE['expected']
     calls = evidence['records']['cases'][0]['tools']
     assert [call['name'] for call in calls] == ['read_file', 'str_replace_edit', 'read_file']
@@ -212,7 +219,9 @@ async def test_engine_completes_same_task_with_actual_profile_budget(task_engine
     assert_admitted(evidence, *PROFILES[model])
     first_history = '\n'.join(m.get('content') or '' for m in transport.payloads[0]['messages'])
     assert (OLD in first_history) is (model == 'roomy')
-    assert [name for name, _ in permissions] == ['str_replace_edit']
+    # Auto mode: the engine's own decision allows an edit inside the workspace, so the owner's approval callback is
+    # not consulted (DREAM-481: the owner is asked only on a genuine [feedback]).
+    assert permissions == []
 
 
 async def test_environment_override_wins_exact_saved_profile(task_engine, monkeypatch):

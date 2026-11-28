@@ -3,19 +3,11 @@
 Three real Dream terminal processes on a controlled HTTP model, no GPU. A is linked to B; C is not linked.
 A's model sends to B over the link, then tries C: B receives the framed message, C receives nothing.
 """
-import asyncio
-from dataclasses import replace
+from http.server import BaseHTTPRequestHandler
 import json
 import re
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-import threading
 
-from dream import config
-from dream.core import providers
-from dream.gui.bus import EventBus
-from dream.gui.server import StudioServer
-
-from test_deepsleep_live_integration import eventually
+from test_deepsleep_live_integration import eventually, live_factory
 
 
 def _text(message):
@@ -35,6 +27,7 @@ class LinkModel(BaseHTTPRequestHandler):
     def do_GET(self):
         data = ({'object': 'list', 'data': [{'id': 'controlled-model', 'object': 'model'}]} if self.path.startswith('/v1/models')
                 else {'total_slots': 1, 'slot_ctx': 32768, 'prompt_cache_slots': 1, 'lanes': 1, 'lanes_active': 0,
+                      'default_generation_settings': {'n_ctx': 32768},
                       'inflight': 0, 'queued': 0, 'vision': {'ready': False, 'reason': 'controlled text fixture'}})
         self._send(json.dumps(data).encode(), 'application/json')
 
@@ -76,49 +69,46 @@ class LinkModel(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
-async def test_a_linked_terminal_reaches_its_partner_directly_and_an_unlinked_one_is_refused(tmp_path, monkeypatch):
-    http = ThreadingHTTPServer(('127.0.0.1', 0), LinkModel)
-    http.requests = []
-    threading.Thread(target=http.serve_forever, daemon=True).start()
-    isolated, workspace = tmp_path / 'isolated-runtime', tmp_path / 'workspace'
-    isolated.mkdir()
+async def test_a_linked_terminal_reaches_its_partner_directly_and_an_unlinked_one_is_refused(
+    tmp_path, monkeypatch,
+):
+    runtime, workspace = tmp_path / 'isolated-runtime', tmp_path / 'workspace'
+    runtime.mkdir()
     workspace.mkdir()
-    monkeypatch.setattr(config, 'ROOT', isolated)
-    monkeypatch.setitem(providers.PROVIDERS, 'machx', replace(providers.PROVIDERS['machx'], base_url=f'http://127.0.0.1:{http.server_port}/v1'))
-    s = StudioServer(EventBus(), session={'session_id': 'direct-link-fixture', 'workspace': str(workspace), 'provider': 'machx'})
-    await s.start()
-    try:
-        ds = s._board()                                         # the page server's own DeepSleep board
-        # One after another: Dream terminals starting together on a fresh memory database can crash on its WAL
-        # switch (dream/memory/store.py; found 2026-10-10, not this test's subject).
+    async with live_factory(
+        runtime, workspace, monkeypatch, 'direct-link-fixture', handler=LinkModel,
+    ) as (server, _, http):
+        board = server._board()
         made = []
         for title in ('A', 'B', 'C'):
-            node = await ds.create({'provider': 'machx', 'title': title})
+            node = await board.create({'provider': 'machx', 'title': title})
             await eventually(lambda: node.state == 'ready' and node.address, 40)
             made.append(node)
         a, b, c = made
-        await ds.action({'action': 'link', 'source': a.id, 'target': b.id, 'auto_forward': False})
-
-        # A knows it is linked, and to whom.
-        listed = await ds.bridge(a.bridge_token, {'operation': 'list'})
-        assert [(l['source'], l['target']) for l in listed['links']] == [(a.id, b.id)]
-        assert {n['id'] for n in listed['nodes']} == {a.id, b.id}
+        await board.action({
+            'action': 'link', 'source': a.id, 'target': b.id, 'auto_forward': False,
+        })
+        listed = await board.bridge(a.bridge_token, {'operation': 'list'})
+        assert [(link['source'], link['target']) for link in listed['links']] == [(a.id, b.id)]
+        assert {node['id'] for node in listed['nodes']} == {a.id, b.id}
 
         await eventually(lambda: 'you' in a.output, 30)
-        # A DeepSleep terminal starts in auto, where Dream's own session_send runs without asking (2026-10-11).
-        ds.input(a, f'Please SEND-TO:{b.id}\r')
-        await eventually(lambda: any(r['source'] == a.id and r['target'] == b.id and r['state'] == 'completed'
-                                     for r in ds.receipts.values()), 40)
-        got = [m for p in http.requests for m in p.get('messages', []) if 'hello from A over the link' in _text(m)]
-        assert got and 'External linked-session material' in _text(got[0])      # framed as another session's words
+        board.input(a, f'Please SEND-TO:{b.id}\r')
+        await eventually(lambda: any(
+            r['source'] == a.id and r['target'] == b.id and r['state'] == 'completed'
+            for r in board.receipts.values()), 40)
+        received = [message for request in http.requests for message in request['messages']
+                    if message.get('role') == 'user'
+                    and 'hello from A over the link' in _text(message)]
+        assert received and 'External linked-session material' in _text(received[0])
 
-        ds.input(a, f'Please SEND-TO:{c.id}\r')
-        await eventually(lambda: sum(1 for p in http.requests for m in p.get('messages', [])[-1:]
-                                     if m.get('role') == 'tool') >= 2, 30)
-        assert not any(r['target'] == c.id for r in ds.receipts.values())          # nothing was delivered to C
-        refusal = [_text(p['messages'][-1]) for p in http.requests if p['messages'][-1].get('role') == 'tool'][-1]
-        assert 'link' in refusal.lower(), refusal
-    finally:
-        await s.stop()
-        http.shutdown()
-        http.server_close()
+        before = len(http.requests)
+        board.input(a, f'Please SEND-TO:{c.id}\r')
+
+        def refusals():
+            return [_text(m) for r in http.requests[before:] for m in r['messages']
+                    if m.get('role') == 'tool' and m.get('tool_call_id') == 'call_' + c.id[:8]]
+
+        await eventually(refusals, 30)
+        assert 'Connect a directed link from this terminal to the receiver before sending.' in refusals()[0]
+        assert not any(r['target'] == c.id for r in board.receipts.values())

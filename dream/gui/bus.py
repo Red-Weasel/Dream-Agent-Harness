@@ -3,9 +3,10 @@
 The terminal renders events synchronously as they arrive; the GUI is a second
 consumer reached over a websocket, which means it can be slow, asleep, or gone
 entirely. So the direction of the coupling matters: the TUI must never wait on
-the GUI. ``publish`` is therefore synchronous, non-blocking, and total — it
-takes no locks the agent loop can contend on, never awaits, and swallows a
-broken subscriber rather than letting it escape into the turn.
+the GUI. ``publish`` never awaits a view, disk or network operation and swallows
+a broken subscriber rather than letting it escape into the turn. A short bounded
+in-memory lock serializes event sequence and snapshot boundaries; external clients
+never hold it. Optional presentation fsync runs on a separate bounded writer.
 
 The bound is per-subscriber and drops the OLDEST event when full. A GUI that
 stops reading is showing a stale screen either way; when it comes back, the
@@ -73,10 +74,48 @@ class EventBus:
     """Publish-side of the GUI stream. One per session."""
 
     def __init__(self, maxsize: int = DEFAULT_MAXSIZE) -> None:
+        import threading
         self._subscribers: set[Any] = set()
+        self._publish_lock = threading.RLock()
+        self._sequence = 0
+        self._presentation_sequence = 0
         self._maxsize = maxsize
         from .conversation import Conversation
         self.conversation = Conversation()
+        self.workspace_state = None
+        self.workspace_journal = None
+
+    def bind_workspace_state(self, store):
+        """Restore a private display checkpoint without executing historical events."""
+        from types import SimpleNamespace
+        from .workspace_journal import WorkspaceJournal
+        if self.workspace_state is not None:
+            raise ValueError('This bus already belongs to a managed conversation.')
+        snapshot = store.snapshot()
+        for row in snapshot['events']:
+            self.conversation.append(SimpleNamespace(kind=row['kind'], data=row['data']))
+        self.conversation.trimmed |= snapshot['trimmed']
+        self.workspace_state = store
+        self.workspace_journal = WorkspaceJournal(store, self._workspace_checkpoint)
+
+    def _workspace_checkpoint(self, status):
+        from ..core.backends.base import Event
+        self.publish(Event('workspace_checkpoint', status))
+
+    def close_workspace_state(self):
+        journal, self.workspace_journal = self.workspace_journal, None
+        if journal is not None:
+            journal.close()
+        store, self.workspace_state = self.workspace_state, None
+        if store is not None:
+            store.close()
+
+    def snapshot_boundary(self):
+        # Only bounded in-memory work holds this lock, never socket/disk I/O.
+        with self._publish_lock:
+            snapshot = self.conversation.snapshot()
+            snapshot['display_event_sequence'] = self._presentation_sequence
+            return snapshot, self._sequence
 
     @property
     def subscriber_count(self) -> int:
@@ -95,11 +134,22 @@ class EventBus:
         """Hand an event to every subscriber. Total: a subscriber that raises is
         dropped from consideration for this event, never propagated to the
         caller — the caller is the agent loop."""
-        self.conversation.append(ev)
-        if not self._subscribers:
-            return
-        for sub in tuple(self._subscribers):
+        with self._publish_lock:
+            self._sequence += 1
             try:
-                sub.put_nowait(ev)
+                ev._bus_sequence = self._sequence
             except Exception:
                 pass
+            if self.workspace_journal is not None:
+                try:
+                    self.workspace_journal.append(ev)
+                except Exception:
+                    self.workspace_journal.error = 'Display checkpoints are unavailable; live text is not fully saved.'
+            self.conversation.append(ev)
+            if getattr(ev, 'kind', '') in self.conversation.KINDS or getattr(ev, 'kind', '') == 'history':
+                self._presentation_sequence = self._sequence
+            for sub in tuple(self._subscribers):
+                try:
+                    sub.put_nowait(ev)
+                except Exception:
+                    pass

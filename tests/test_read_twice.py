@@ -42,7 +42,7 @@ async def test_the_pill_sends_the_flag_and_replay_shows_the_words_once(server, m
             browser = await p.chromium.launch(args=['--disable-gpu'])
             page = await browser.new_page(viewport={'width': 1100, 'height': 800})
             page.set_default_timeout(4000)
-            await page.goto(url.replace('/#', '/?companion=1#'))
+            await page.goto(url)                    # the plain browser page: the one place the pill is still shown
             pill = page.locator('#read-twice')
             await expect(pill).to_have_attribute('aria-pressed', 'false')
             await pill.click()
@@ -58,6 +58,15 @@ async def test_the_pill_sends_the_flag_and_replay_shows_the_words_once(server, m
             # the preference survives a reload (this viewer only)
             await page.reload()
             await expect(page.locator('#read-twice')).to_have_attribute('aria-pressed', 'true')
+            # DREAM-652: the chat window shows no Read ×2 switch (the owner had it removed), so a remembered "on" is
+            # not applied there: a setting nobody can see or switch off must not double every message.
+            await page.goto(url.replace('/#', '/?companion=1#'))
+            await expect(page.locator('#read-twice')).to_be_hidden()
+            assert await page.evaluate("localStorage.getItem('dream.readTwice')") == '1'
+            await page.locator('#input').fill('Once is enough')
+            await page.locator('#send').click()
+            await expect(page.locator('#stream .you').last).to_contain_text('Once is enough')
+            assert prompts[-1] == 'Once is enough'
             await browser.close()
     finally:
         await srv.stop()

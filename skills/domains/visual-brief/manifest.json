@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "portable": true,
   "capabilities": [
-    "see",
+    "view_image",
     "media_read",
     "media_create",
     "show_html",

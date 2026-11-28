@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import httpx
 
-from .frontier_help import AdviceChunk, ActualUsage, FrontierHelp, TransportQualification, _hash
+from .frontier_help import AdviceChunk, ActualUsage, FrontierHelp, TransportQualification
 from . import context_inspection
 from ..tools.context import _BOUND
 
@@ -161,6 +161,8 @@ class ResponsesHelpTransport:
         io = self.__io if self.__io is not None else httpx.AsyncHTTPTransport(retries=0, trust_env=False)
         async with httpx.AsyncClient(transport=io, trust_env=False, follow_redirects=False,
                                     timeout=timeout) as client:
+            from .raw_trace import install_http_capture
+            install_http_capture(client, provider="openai-responses-helper")
             async with client.stream('POST', 'https://api.openai.com/v1/' + path,
                     headers={'authorization': 'Bearer ' + self.__key,
                              'content-type': 'application/json', 'accept-encoding': 'identity'},

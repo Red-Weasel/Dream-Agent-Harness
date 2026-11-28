@@ -11,7 +11,7 @@ from dream.core.backends.openai_compat import OpenAICompatBackend
 from dream.core.profiles import PROFILES
 from dream.core.providers import get_provider
 from dream.tools.context import ToolContext, bind_context
-from dream.tools.vision import see
+from dream.tools.vision import view_image
 from test_compaction import _text_round, _tool_round
 
 
@@ -36,7 +36,7 @@ def session(monkeypatch, tmp_path):
         payload = json.loads(request.content)
         payloads.append(payload)
         if len(payloads) == 1:
-            lines = _tool_round('see', '{"path":"fixture.png"}')
+            lines = _tool_round('view_image', '{"path":"fixture.png"}')
         elif any(part.get('type') == 'image_url' for message in payload['messages']
                  if isinstance(message.get('content'), list) for part in message['content']):
             lines = ['data: ' + json.dumps({'error': error}), 'data: [DONE]']
@@ -52,7 +52,7 @@ def session(monkeypatch, tmp_path):
     monkeypatch.setattr(openai_compat.httpx, 'AsyncClient', FixtureClient)
     backend = OpenAICompatBackend(
         provider=replace(get_provider('machx'), base_url='http://fixture.invalid/v1'),
-        model='fixture-model', system_prompt='Synthetic fixture', tools=[see], permission_cb=None,
+        model='fixture-model', system_prompt='Synthetic fixture', tools=[view_image], permission_cb=None,
         profile=replace(PROFILES['balanced'], vision=True, auto_filer=False))
     backend._local_capabilities = {'features': {'vision': True}}
     return backend, payloads, error, tmp_path, base64.b64encode(pixels).decode()
@@ -77,7 +77,7 @@ async def test_rejected_pixels_are_omitted_and_next_explicit_text_turn_succeeds(
         assert backend.capability_status()['vision']['value'] is True  # Architecture remains distinct.
         readiness = backend.capability_status()['image_readiness']
         assert readiness['known'] and readiness['value'] is False
-        assert 'see' not in backend.tools_by_name
+        assert 'view_image' not in backend.tools_by_name
         assert backend.provider.multimodal is False  # Even an explicit positive profile cannot override rejection.
         assert backend.profile.vision is True
         events = [event async for event in backend.ask('Continue using text only.')]
@@ -86,7 +86,7 @@ async def test_rejected_pixels_are_omitted_and_next_explicit_text_turn_succeeds(
         assert 'image_url' not in sent and encoded not in sent
         assert 'image omitted' in sent.lower() and 'not inspected' in sent.lower()
         assert 'preserve this task text' in sent
-        assert 'see' not in {tool['function']['name'] for tool in payloads[-1]['tools']}
+        assert 'view_image' not in {tool['function']['name'] for tool in payloads[-1]['tools']}
         assert not next(event.data for event in reversed(events) if event.kind == 'result')['is_error']
         rows = {row['name']: row for row in backend.generation_settings_status()['summary']}
         assert rows['image_readiness']['value'] is False
@@ -106,7 +106,7 @@ async def test_unrelated_errors_do_not_disable_images(session, message, provider
     try:
         await rejected_turn(session)
         assert backend.provider.multimodal
-        assert 'see' in backend.tools_by_name
+        assert 'view_image' in backend.tools_by_name
         assert not backend.capability_status()['image_readiness']['known']
     finally:
         await backend.disconnect()
@@ -121,14 +121,17 @@ async def test_only_new_connection_or_model_clears_observed_rejection(session, r
         backend.set_performance_mode('quick')
         backend.set_effort('high')
         backend._configure_tool_images()
-        assert 'see' not in backend.tools_by_name
+        assert 'view_image' not in backend.tools_by_name
         assert backend.capability_status()['image_readiness']['value'] is False
         if reset == 'connect':
             await backend.disconnect()
             await backend.connect()
         else:
             await backend.set_model('new-fixture-model')
-        assert 'see' in backend.tools_by_name
+        # A new name clears the old rejection, but cannot inherit its readiness.
+        assert ('view_image' in backend.tools_by_name) is (reset == 'connect')
+        if reset == 'model':
+            assert backend.vision_status()['state'] == 'unreported'
         assert not backend.capability_status()['image_readiness']['known']
     finally:
         await backend.disconnect()
@@ -139,12 +142,12 @@ async def test_delegated_image_error_updates_readiness_without_replaying(session
     from dream.core.subagents import LocalSubagentSpec
     from test_local_subagents import _FakeClient, _sub_toolcall
     backend, _, _, tmp_path, _ = session
-    backend._subagents = {'reader': LocalSubagentSpec('reader', 'Read image', 'Read image', ('see',))}
+    backend._subagents = {'reader': LocalSubagentSpec('reader', 'Read image', 'Read image', ('view_image',))}
     try:
         await backend.connect()
         await backend._client.aclose()
         backend._client = _FakeClient(post_scripts=[
-            _sub_toolcall('see', {'path': 'fixture.png'}), {'error': {'message': message}}])
+            _sub_toolcall('view_image', {'path': 'fixture.png'}), {'error': {'message': message}}])
         with bind_context(ToolContext(None, None, None, 'fixture', workspace=tmp_path, multimodal=True)):
             text, failed = await backend._run_subagent('reader', 'Inspect fixture.png')
         assert failed and message in text
@@ -152,7 +155,7 @@ async def test_delegated_image_error_updates_readiness_without_replaying(session
         assert 'image_url' in json.dumps(backend._client.posted[1])
         assert backend.capability_status()['image_readiness']['known'] is rejected
         assert backend.provider.multimodal is (not rejected)
-        assert ('see' in backend.tools_by_name) is (not rejected)
+        assert ('view_image' in backend.tools_by_name) is (not rejected)
         if rejected:
             assert 'not inspected' in text and 'not retried' in text
     finally:

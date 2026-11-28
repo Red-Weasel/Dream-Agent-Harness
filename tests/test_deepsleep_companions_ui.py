@@ -1,8 +1,17 @@
 """Decorative companions move independently without allocating terminal space."""
+import pytest
 import json
 from copy import deepcopy
 from playwright.async_api import expect
+from deepsleep_catalog import CATALOG_JS
 from test_deepsleep_ui import board_page, add, STATIC, xterm_assets
+
+# Retired: Deep Sleep is always in the terminal look now (deepsleep.js setSkin) and the Characters switch is gone,
+# so a floating character can never be shown. Linking terminals through their own In/Out pills is covered by
+# test_deepsleep_ports_ui.py and test_deepsleep_ui.py.
+pytestmark = pytest.mark.skip(reason="Deep Sleep's floating board characters are retired: the page is always in "
+                                     "the terminal look and the Characters switch is gone")
+
 
 
 async def test_free_drag_keyboard_reset_preserve_session_and_controls(board_page):
@@ -57,7 +66,7 @@ async def test_position_reload_workspace_and_unavailable_storage(board_page):
     terminal_js,fit_js,terminal_css=xterm_assets()
     for path in [terminal_css,STATIC/'deepsleep.css',STATIC/'deepsleep-drawer.css']:
         await page.add_style_tag(path=str(path))
-    for path in [terminal_js,fit_js,STATIC/'deepsleep-drawer.js',STATIC/'deepsleep-activity.js',STATIC/'deepsleep-flow.js',STATIC/'deepsleep.js']:
+    for path in [terminal_js,fit_js,STATIC/'deepsleep-drawer.js',STATIC/'deepsleep-activity.js',STATIC/'deepsleep-flow.js',CATALOG_JS, STATIC / 'deepsleep.js']:
         await page.add_script_tag(path=str(path))
     await expect(avatar).to_be_visible()
     assert await avatar.bounding_box()==saved

@@ -210,7 +210,7 @@ async def test_keys_stay_out_of_text_boxes_and_other_views(studio):
     async with studio() as s:
         page = await open_nested(s)
         lanes(s, 3, {})
-        drawer, compose = page.locator(DRAWER), page.locator('#nd-compose')
+        drawer, compose = page.locator(DRAWER), page.locator('#input')
         await compose.click()
         await s.page.keyboard.type('a1i')
         await expect(compose).to_have_value('a1i')
@@ -229,7 +229,7 @@ async def test_keys_stay_out_of_text_boxes_and_other_views(studio):
         await expect(page).to_be_hidden()
         await s.page.locator('#input').click()
         await s.page.keyboard.type('a2')
-        await expect(s.page.locator('#input')).to_have_value('a2')
+        await expect(s.page.locator('#input')).to_have_value('a1ia2')
         await s.page.evaluate('document.activeElement.blur()')
         await s.page.keyboard.press('2')
         await s.page.keyboard.press('a')

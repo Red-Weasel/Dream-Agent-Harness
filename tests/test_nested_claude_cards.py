@@ -39,7 +39,6 @@ CLAUDE = AnthropicBackend.provider_label             # what hello.provider says 
 WORKER_ACTIONS = {'agent_stop', 'agent_pause', 'agent_resume', 'agents_pause_all', 'agent_message'}
 # Three launches of the SDK's Agent tool; their card run ids are "claude-" + these ids, alike in their first 12 characters.
 A, B, C = 'toolu_01AlphaQ7cXb2mNpR4sTvW8', 'toolu_01BravoK3dLf9gHjP2qWeR5', 'toolu_01CharlieM6nBv1cXz8aSdF'
-PEWTER = 'rgb(74, 70, 80)'                          # nested.css --nd-pewter (the v2 mockup's): the pip of the states that are neither good nor bad
 EMPTY_CLAUDE = ("Claude's sub-agents appear here as read-only cards once one runs, and its local helpers "
                 "(delegate_local) as full cards you can pause, stop and message.")
 LANES_CLAUDE = "The local engine's lanes: how many of Claude's local helpers can run at once"
@@ -266,20 +265,23 @@ async def test_a_claude_session_with_local_helpers_pauses_only_the_helpers(claud
 
 
 async def test_unknown_is_its_own_state_never_failed(claude_studio):
-    """A background sub-agent still running when the lead's turn ends (the backend's `unknown`), and a local worker
-    whose completion could not be confirmed: a neutral pip, "Outcome unknown", the row's text as it came; never in the
-    failed count or the Needs-you stack, but under "Failed or stopped" in the drawer. A tool call whose result never
-    came reads the same in the window of a sub-agent that failed."""
     async with claude_studio() as s:
         page = await open_nested(s)
-        await claude_turn(s, [launch((A, 'researcher', 'Agent'), (B, 'writer', 'Agent')), launched_in_background(A, 'a1'),
-                              said(B, 'm1', TextBlock('Checking the tree.'), ToolUseBlock('t9', 'Glob', {'pattern': '*'})),
-                              turn_done()])
-        s.srv.bus.publish(_activity('r-9', 'writer', 'status', status='running', text='Subagent started.'))   # a card
-        s.srv.bus.publish(_activity('r-9', 'writer', 'status', status='unknown',
-                                    text='Subagent returned no output; completion could not be confirmed.'))
-        texts = {'r-9': 'Subagent returned no output; completion could not be confirmed.',
-                 f'claude-{A}': "Still running in the background when the lead's turn ended; Dream shows no more of it."}
+        await claude_turn(s, [
+            launch((A, 'researcher', 'Agent'), (B, 'writer', 'Agent')),
+            launched_in_background(A, 'a1'),
+            said(B, 'm1', TextBlock('Checking the tree.'), ToolUseBlock('t9', 'Glob', {'pattern': '*'})),
+            turn_done(),
+        ])
+        s.srv.bus.publish(_activity('r-9', 'writer', 'status', status='running', text='Subagent started.'))
+        s.srv.bus.publish(_activity(
+            'r-9', 'writer', 'status', status='unknown',
+            text='Subagent returned no output; completion could not be confirmed.',
+        ))
+        texts = {
+            'r-9': 'Subagent returned no output; completion could not be confirmed.',
+            f'claude-{A}': "Still running in the background when the lead's turn ended; Dream shows no more of it.",
+        }
         for run, text in texts.items():
             lane = page.locator(f'[data-run-id="{run}"]:is(.nd-win, .nd-card)')
             await expect(lane.locator('.nd-state')).to_have_text('Outcome unknown')
@@ -287,19 +289,19 @@ async def test_unknown_is_its_own_state_never_failed(claude_studio):
             pip = page.locator(f'.nd-pips .nd-pip[data-run-id="{run}"]')
             await expect(pip).to_have_class(re.compile(r'\bnd-unknown\b'))
             await expect(pip).to_have_attribute('aria-label', re.compile('Outcome unknown$'))
-            assert await pip.evaluate('p => getComputedStyle(p).backgroundColor') == PEWTER
-        failed = page.locator(f'.nd-win[data-run-id="claude-{B}"]')                  # its window lists its tool calls
+            await expect(pip).to_have_css('background-color', 'rgb(80, 80, 80)')
+
+        failed = page.locator(f'.nd-win[data-run-id="claude-{B}"]')
         await expect(failed.locator('.nd-state')).to_have_text('Failed')
         tool = failed.locator('.nd-tool')
         await expect(tool.locator('.nd-badge')).to_have_text('Outcome unknown')
         await expect(tool.locator('.nd-tool-out')).to_have_text('Tool observation interrupted; outcome is unknown.')
-        await expect(page.locator('#nd-attn .nd-fail b')).to_have_text('1')             # the failed one alone
+        await expect(page.locator('#nd-attn .nd-fail b')).to_have_text('1')
         await expect(page.locator('#nd-stack .nd-ask-fail')).to_have_count(1)
         await expect(page.locator('#nd-stack .nd-ask-fail .nd-state')).to_have_text('Failed')
         await page.locator('#nd-drawer-btn').click()
         await page.locator('#nd-filters [data-f="failed"]').click()
-        rows = page.locator('#nd-dlist .nd-item')
-        await expect(rows).to_have_count(3)
+        await expect(page.locator('#nd-dlist .nd-item')).to_have_count(3)
         for run in texts:
             row = page.locator(f'#nd-dlist .nd-item[data-run-id="{run}"]')
             await expect(row.locator('.nd-state')).to_have_text('Outcome unknown')

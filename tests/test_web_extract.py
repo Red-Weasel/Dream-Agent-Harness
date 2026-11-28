@@ -39,15 +39,15 @@ def _ctx_with(multimodal: bool) -> None:
 async def test_browse_offers_see_when_the_model_can_look():
     _ctx_with(True)
     out = await web.browse.handler({"url": "https://x.test", "screenshot": True})
-    assert "call `see`" in out["content"][0]["text"]
+    assert "call `view_image`" in out["content"][0]["text"]
 
 
 async def test_browse_does_not_offer_see_to_a_text_only_model():
-    """MachX isn't multimodal, so `see` is stripped from the toolset — but the
+    """MachX isn't multimodal, so `view_image` is stripped from the toolset — but the
     browse result still told DeepSeek to call it, and the call went nowhere."""
     _ctx_with(False)
     text = (await web.browse.handler({"url": "https://x.test", "screenshot": True}))["content"][0]["text"]
-    assert "call `see`" not in text
+    assert "call `view_image`" not in text
     assert "/var/shot.png" in text  # the path is still worth reporting
 
 

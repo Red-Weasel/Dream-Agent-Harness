@@ -363,7 +363,7 @@ SHOTS = os.environ.get("DREAM_FRESH_SHOTS")
 
 
 @pytest.mark.parametrize("layout", ["", "?companion=1"])
-async def test_the_chat_pane_control_appears_waits_for_the_turn_and_hits_the_route(tmp_path, monkeypatch, layout):
+async def test_handoff_control_or_command_waits_for_the_turn_and_hits_the_route(tmp_path, monkeypatch, layout):
     from playwright.async_api import async_playwright, expect
 
     monkeypatch.delenv("DREAM_DESKTOP_SESSION_FILE", raising=False)
@@ -389,7 +389,10 @@ async def test_the_chat_pane_control_appears_waits_for_the_turn_and_hits_the_rou
             page.set_default_timeout(4000)
             await page.goto(url.replace("/#", "/" + layout + "#"))
             control = page.locator("#fresh-start")
-            await expect(control).to_be_visible()
+            # Companion Chat deliberately hides the old Handoff button. Its
+            # explicit slash command remains available without changing layout.
+            if layout:await expect(control).to_be_hidden()
+            else:await expect(control).to_be_visible()
             await expect(control).to_be_enabled()
             if SHOTS:
                 await page.screenshot(path=os.path.join(SHOTS, f"fresh-idle{layout and '-companion'}.png"))
@@ -399,7 +402,10 @@ async def test_the_chat_pane_control_appears_waits_for_the_turn_and_hits_the_rou
                 await page.screenshot(path=os.path.join(SHOTS, f"fresh-busy{layout and '-companion'}.png"))
             srv.bus.publish(Event("turn_end", {}))
             await expect(control).to_be_enabled()
-            await control.click()
+            if layout:
+                await page.locator("#input").fill("/handoff")
+                await page.locator("#input").press("Enter")
+            else:await control.click()
             await expect(page.locator("#stream .sys", has_text="Handoff: the conversation")).to_have_count(1)
             assert [c for c in controls if c.get("action") == "fresh_start"] == [{"action": "fresh_start"}]
             await page.locator("#input").fill("/handoff")                     # the slash command, same route

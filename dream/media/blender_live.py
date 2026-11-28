@@ -223,14 +223,15 @@ def managed_servers(workspace: str | Path) -> tuple[list[dict], list[str]]:
     if reason or problem:
         return [], [f"live Blender is off: {reason or problem}"]
     display, _ = x11_display()
-    return [{
+    from ..mcp_registry import OwnConfig     # the type is what lets this entry keep its reserved name
+    return [OwnConfig({
         "name": SERVER_NAME,
         "command": sys.executable,
         "args": ["-I", "-m", "dream.media.blender_live",
                  "--workspace", str(Path(workspace).resolve()), "--display", display,
                  "--blender", str(blender)],
         "_dream_source": "Dream live Blender (DREAM-109)",
-    }], []
+    })], []
 
 
 def sandbox_command(control_fd: int, background: bool = False) -> list[str]:

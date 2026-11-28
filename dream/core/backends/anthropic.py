@@ -17,8 +17,10 @@ from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    CLIConnectionError,
     PermissionResultAllow,
     PermissionResultDeny,
+    ProcessError,
     ResultMessage,
     StreamEvent,
     SystemMessage,
@@ -34,7 +36,7 @@ from claude_agent_sdk import (
 
 from ... import __version__, config
 from ...agent_activity import bounded_agent_activity
-from .base import Backend, Event, PermissionCallback, content_to_text
+from .base import Backend, Event, PermissionCallback, ProviderDisconnectedError, content_to_text
 
 SAFE_BUILTINS = ["Read", "Glob", "Grep", "LS", "NotebookRead", "TodoWrite"]
 DISALLOWED_BUILTINS = ["WebSearch", "WebFetch", "Bash"]
@@ -51,10 +53,11 @@ _LOG = logging.getLogger(__name__)
 # an "ask" rule for the launch tool (Agent; Task its older name), so each launch comes to can_use_tool, where the
 # lead's launch waits in line while `limit` of them run (_AgentSlots). Never refused for count.
 AGENT_ASK_RULES = ("Agent", "Task")
+SESSION_AUTOMATION_TOOLS = frozenset({"cron_create", "cron_list", "cron_delete", "schedule_wakeup"})
 _SETTINGS = '{"disableAllHooks":true}'
 # The SDK reads the Claude CLI's JSON messages up to max_buffer_size (1 MiB by default) and fails the turn past it
 # ("CLIJSONDecodeError: ... JSON message exceeded maximum buffer size of 1048576 bytes", the owner's Claude session of
-# 2026-10-13, a `see` of a page screenshot). One `see` result carries its images base64 in one message: up to
+# 2026-10-13, a `view_image` of a page screenshot). One `view_image` result carries its images base64 in one message: up to
 # tools/vision._MAX_IMAGES x _MAX_BYTES (6 x 8 MB, 64 MB as base64). This leaves room for that and the text around it;
 # the SDK grows its buffer only as far as a message needs.
 SDK_MAX_BUFFER = 96 * 1024 * 1024
@@ -449,6 +452,9 @@ def sdk_options(*, system_prompt, mcp_servers, preapproved_tool_ids, agents, can
     here too (DREAM-137), so their posture cannot drift from the main path's. `agent_limit` (the main path only, with
     the owner's max agents set) adds the ask rule that brings each sub-agent launch to can_use_tool; without it the
     settings are today's, byte for byte."""
+    from ..policy import _short
+    automation_ids = [name for name in preapproved_tool_ids if _short(name) in SESSION_AUTOMATION_TOOLS]
+    ask_rules = (list(AGENT_ASK_RULES) if agent_limit is not None else []) + automation_ids
     return ClaudeAgentOptions(
         system_prompt=system_prompt,
         mcp_servers=mcp_servers,
@@ -456,7 +462,7 @@ def sdk_options(*, system_prompt, mcp_servers, preapproved_tool_ids, agents, can
         max_buffer_size=SDK_MAX_BUFFER,
         # Only the exempt subset is pre-approved; everything else (Write/Edit/
         # Bash, mutating Dream tools, custom tools) routes through can_use_tool.
-        allowed_tools=list(preapproved_tool_ids) + SAFE_BUILTINS,
+        allowed_tools=[name for name in preapproved_tool_ids if name not in automation_ids] + SAFE_BUILTINS,
         disallowed_tools=DISALLOWED_BUILTINS + list(disallowed_tools),
         # "default" routes the rest through can_use_tool, making the TUI's mode
         # cycle + workspace boundary the single permission authority.
@@ -469,9 +475,13 @@ def sdk_options(*, system_prompt, mcp_servers, preapproved_tool_ids, agents, can
         # Importing a second settings tree would reintroduce independent
         # hooks and automatic permission grants behind those controls.
         setting_sources=[],
-        settings=_SETTINGS if agent_limit is None else json.dumps(
-            {"disableAllHooks": True, "permissions": {"ask": list(AGENT_ASK_RULES)}}, separators=(",", ":")),
+        settings=_SETTINGS if not ask_rules else json.dumps(
+            {"disableAllHooks": True, "permissions": {"ask": ask_rules}}, separators=(",", ":")),
         include_partial_messages=True,
+        # DREAM-447: current models return thinking as an empty block unless a summary is asked for (the owner,
+        # 2026-11-14: [feedback]); and the CLI echoes each user message when the model is
+        # given it, which is how Dream knows a message sent mid-turn was read (steer_live).
+        extra_args={"thinking-display": "summarized", "replay-user-messages": None},
         model=model,
         effort=effort,
         env={
@@ -487,6 +497,9 @@ def sdk_options(*, system_prompt, mcp_servers, preapproved_tool_ids, agents, can
     )
 
 
+_STEER_PENDING = "Sent. Claude reads it as soon as its current step finishes."
+
+
 # DREAM-137: a consultation may not convene the Council again from inside itself.
 CONSULT_DISALLOWED = [config.tool_id("consult"), config.tool_id("council")]
 
@@ -495,14 +508,15 @@ CONSULT_DISALLOWED = [config.tool_id("consult"), config.tool_id("council")]
 # session's next prompt, a page, card or widget in the owner's Studio, JS in the owner's open
 # view, the Studio's shared hidden frame. Read-only on the main path, refused in every consult.
 CONSULT_OWNER_FACING = frozenset({
+    *SESSION_AUTOMATION_TOOLS,
     "questions_v2", "ask_user_input", "suggest_research", "visual_check", "image_search",
     "eval_js_user_view", "screenshot_user_view", "done", "show_html", "show_to_user", "eval_js",
     "get_webview_logs", "multi_screenshot", "present_fs_item_for_download", "visualize_show_widget",
     "save_screenshot", "end_conversation",
     # offer cards: they also spend the main session's once-per-session offer (plugin_tools._OFFERED)
     "suggest_plugin_install", "suggest_skills",
-    # see mirrors what it looks at into the owner's pane; a consult views images with Read
-    "see",
+    # view_image mirrors what it looks at into the owner's pane; a consult views images with Read
+    "view_image",
     "chart_display_v0", "comparison_card_display_v0", "featured_card_display_v0", "itinerary_display_v0",
     "link_preview_display_v0", "options_card_display_v0", "places_list_display_v0",
     "product_carousel_display_v0", "quiz_display_v0", "step_card_display_v0", "translation_display_v0",
@@ -718,9 +732,32 @@ def claude_code_provenance(cwd: str, mode: str | None) -> dict:
     }
 
 
+def _merged_usage(first, second):
+    """Token usage of two SDK turns added up (DREAM-572): counts are summed, anything else is the later turn's."""
+    if not isinstance(first, dict):
+        return second
+    if not isinstance(second, dict):
+        return dict(first)
+    merged = dict(second)
+    for key, value in first.items():
+        other = merged.get(key)
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and isinstance(other, (int, float)) and not isinstance(other, bool)):
+            merged[key] = value + other
+        elif key not in merged:
+            merged[key] = value
+    return merged
+
+
 class AnthropicBackend(Backend):
     provider_label = "Claude · Anthropic"
+    supports_reconnect = True
     _agent_slots: "_AgentSlots | None" = None   # no limit, no hold, for an instance built without __init__
+    _retired_client = None
+    _connection_owner = None
+    _lifecycle_busy = False
+    _turn_active = False
+    provider_session_id: str | None = None
 
     def __init__(
         self,
@@ -768,11 +805,23 @@ class AnthropicBackend(Backend):
         self.client: ClaudeSDKClient | None = None
         self._effort = None
         self._budget_failures: list[str] | None = None
+        # DREAM-447: messages the owner sent while Claude was working, by the uuid Claude echoes when it reads each
+        # ({uuid: (receipt id, text)}); whether the running turn still takes one; turns Dream stopped reading before
+        # their result (drained before the next prompt); and messages a stop cancelled unread (said next turn).
+        self._steers: dict[str, tuple[str, str]] = {}
+        self._accepting_steers = False
+        self._unread_turns = 0
+        self._maybe_followup = False
+        self._undelivered: list[str] = []
         # The owner's max agents, taken when the session connects (_agent_slots); None: no limit, no hold.
         self._agent_slots: _AgentSlots | None = None
 
     async def _permission_handler(self, tool_name, tool_input, context):
         from ...telemetry.runtime import RunLimit
+        from ..policy import _short
+        if _short(tool_name) in SESSION_AUTOMATION_TOOLS:
+            if getattr(context, 'agent_id', None) is not None:
+                return PermissionResultDeny(message='Session scheduling is available to the lead only, not a delegated worker.')
         slots = self._agent_slots
         if slots is not None and tool_name in SUBAGENT_TOOLS:
             # Dream's own ask rule brought this launch here (max agents): the CLI allows a launch without asking in this
@@ -840,9 +889,79 @@ class AnthropicBackend(Backend):
         return options
 
     async def connect(self) -> None:
+        if self._lifecycle_busy or self._turn_active:
+            raise RuntimeError("Claude connection is busy; wait for the current operation to finish.")
+        if self.client is not None or self._retired_client is not None:
+            raise RuntimeError("Claude already owns a connection. Use /reconnect to repair it.")
+        self._lifecycle_busy = True
+        try:
+            await self._connect_client()
+        finally:
+            self._lifecycle_busy = False
+
+    @property
+    def connection_state(self) -> str:
+        if self._lifecycle_busy:
+            return "connecting"
+        return "connected" if self.client is not None else "disconnected"
+
+    def _connection_lost(self) -> None:
+        # Keep the resource for explicit cleanup in its owning task, but never
+        # offer the dead client to another prompt/model-control request.
+        if self.client is not None:
+            self._retired_client, self.client = self.client, None
+
+    def _check_connection_owner(self) -> None:
+        if self._connection_owner is not None and self._connection_owner is not asyncio.current_task():
+            raise RuntimeError("Reconnect must run in the task that opened Claude's connection.")
+
+    async def _connect_client(self, *, resume: str | None = None) -> None:
         self._agent_slots = _agent_slots()      # the owner's max agents for this session's CLI (its ask rule)
-        self.client = ClaudeSDKClient(self._build_options())
-        await self.client.connect()
+        options = self._build_options()
+        if resume:
+            options.resume = resume
+        candidate = ClaudeSDKClient(options)
+        self._connection_owner = asyncio.current_task()
+        try:
+            await candidate.connect()
+        except BaseException as exc:
+            self._retired_client = candidate
+            try:
+                await candidate.disconnect()
+            except BaseException as cleanup:
+                exc.add_note(f"Claude connection cleanup failed ({type(cleanup).__name__}); /reconnect can retry cleanup.")
+            else:
+                self._retired_client = None
+                self._connection_owner = None
+            raise
+        self.client = candidate
+
+    async def reconnect(self, *, allow_fresh: bool = False) -> dict[str, Any]:
+        """Repair the transport; allow_fresh is the owner's explicit fresh-context choice."""
+        if self._lifecycle_busy or self._turn_active:
+            raise RuntimeError("Claude is still processing a turn or connection operation; stop it before reconnecting.")
+        self._check_connection_owner()
+        session_id = None if allow_fresh else self.provider_session_id
+        if not session_id and not allow_fresh:
+            raise ValueError("Claude has not reported a resumable session ID. Use /reconnect fresh to open a new "
+                             "provider context. Dream history is retained; no previous prompt is replayed.")
+        self._lifecycle_busy = True
+        try:
+            await self._disconnect_client()
+            await self._connect_client(resume=session_id)
+            if allow_fresh:
+                self.provider_session_id = None
+        finally:
+            self._lifecycle_busy = False
+        return {
+            "resumed": False,
+            "resume_requested": bool(session_id),
+            "provider_session_id": session_id,
+            "message": ("Claude reconnected; resuming the recorded provider session was requested. "
+                        "Continuity is not confirmed until Claude reports that session again. "
+                        if session_id else "Claude reconnected with a fresh provider context. Dream history is retained. ")
+                       + "No prompt or tool action was replayed. Send your next instruction when ready.",
+        }
 
     def apply_worker_cap(self) -> None:
         """The owner saved max agents (Studio, /settings): a session that started with a limit holds its launches by
@@ -857,262 +976,439 @@ class AnthropicBackend(Backend):
             return
 
     async def ask(self, prompt: str) -> AsyncIterator[Event]:
-        import types
+        if self._lifecycle_busy or self._turn_active:
+            raise RuntimeError("Claude is already processing a turn or connection operation.")
         if self.client is None:
-            raise RuntimeError("Backend not connected.")
-        inherited_exception = sys.exception()
-        budget_failures: list[str] = []
-        self._budget_failures = budget_failures
+            raise ProviderDisconnectedError("Claude is disconnected. Use /reconnect; no prompt was sent.")
+        self._turn_active = True
+        sent = settled = False
         try:
-            await self.client.query(prompt)
-        except BaseException:
-            if self._budget_failures is budget_failures:
-                self._budget_failures = None
-            raise
-        tool_by_id: dict[str, str] = {}
-        last_request_context = None
-        # DREAM-212: this turn's sub-agents as Nested cards. Display only (gate round 1, finding 3): a fault in them is
-        # logged and that update dropped, never raised into the lead's turn; a cancellation, not an Exception, still
-        # goes through.
-        try:
-            cards = self._cards = _SubagentCards(self.activity_emit)
-        except Exception:
-            _LOG.exception("Nested cards unavailable for this turn")
-            cards = self._cards = None
-
-        def mapped(update, *args):
-            if cards is None:
-                return
+            import types
+            inherited_exception = sys.exception()
+            if self._unread_turns or self._maybe_followup:
+                await self._drain_unread()
+            if self._undelivered:
+                missed, self._undelivered = self._undelivered, []
+                for text in missed:
+                    yield Event("system", "Claude was stopped before it read your message: \u201c"
+                                + (text if len(text) <= 200 else text[:199] + "\u2026")
+                                + "\u201d. It was not delivered; send it again if you still want it.")
+            budget_failures: list[str] = []
+            self._budget_failures = budget_failures
             try:
-                getattr(cards, update)(*args)
-            except Exception:
-                _LOG.exception("Nested card update %s failed; dropped", update)
-
-        slots = self._agent_slots
-
-        def slot_done(block, result) -> None:
-            """Max agents: a launch's result frees its slot -- unless it is a background receipt, whose task's end
-            does (slot_task). Not display: a launch in line waits for this."""
-            if slots is None or block.tool_use_id not in slots.running:
-                return
-            if not block.is_error and (result.get("status") == "async_launched" if isinstance(result, dict)
-                                       else content_to_text(block.content).startswith("Async agent launched successfully")):
-                slots.background(block.tool_use_id, result.get("agentId") if isinstance(result, dict) else None)
-            else:
-                slots.release(block.tool_use_id)
-
-        def slot_task(msg) -> None:
-            """Max agents: which launch an SDK task is, and a background launch's end."""
-            if slots is None:
-                return
-            if isinstance(msg, TaskStartedMessage):
-                slots.task_started(msg.task_id, msg.tool_use_id)
-            elif isinstance(msg, (TaskNotificationMessage, TaskUpdatedMessage)):
-                status = (msg.status if isinstance(msg, TaskNotificationMessage)
-                          else msg.status or (msg.patch or {}).get("status"))
-                if status in ("completed", "failed", "stopped", "killed"):
-                    slots.task_ended(getattr(msg, "task_id", None), getattr(msg, "tool_use_id", None))
-        response = self.client.receive_response()
-        result = None
-        failure = None
-        failures = []
-        closing = False
-        read_cancels = []
-
-        @types.coroutine
-        def observe(awaitable, cancellations):
-            iterator = awaitable.__await__()
-            try:
-                value = next(iterator)
-                while True:
-                    pending = None
-                    try:
-                        sent = yield value
-                    except BaseException as exc:
-                        pending = exc
-                    # Forward outside the handler to preserve provider contexts.
-                    if isinstance(pending, GeneratorExit):
-                        close = getattr(iterator, 'close', None)
-                        if close is not None:
-                            close()
-                        raise pending
-                    if pending is not None:
-                        if isinstance(pending, asyncio.CancelledError):
-                            cancellations[:] = [pending]
-                        throw = getattr(iterator, 'throw', None)
-                        if throw is None:
-                            raise pending
-                        value = throw(pending)
-                    else:
-                        value = next(iterator) if sent is None else iterator.send(sent)
-            except StopIteration as finished:
-                return finished.value
-
-        try:
-            iterator = aiter(response)
-            while True:
-                read_cancels = []
-                try:
-                    msg = await observe(anext(iterator), read_cancels)
-                except StopAsyncIteration:
-                    break
-                read_cancels = []
-                if getattr(msg, "parent_tool_use_id", None):
-                    mapped("message", msg)   # a sub-agent's output: its Nested card, never the lead's events
-                    continue
-                if isinstance(msg, StreamEvent):
-                    ev = msg.event or {}
-                    if ev.get("type") == "content_block_delta":
-                        d = ev.get("delta", {})
-                        if d.get("type") == "text_delta":
-                            yield Event("text_delta", d.get("text", ""))
-                        elif d.get("type") == "thinking_delta":
-                            yield Event("thinking_delta", d.get("thinking", ""))
-                elif isinstance(msg, AssistantMessage):
-                    # ResultMessage usage covers every tool round; only an
-                    # individual assistant response describes one context window.
-                    usage = getattr(msg, "usage", None)
-                    counts = [usage.get(key, 0) for key in (
-                        "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"
-                    )] if isinstance(usage, dict) and "input_tokens" in usage else []
-                    last_request_context = (sum(counts) if counts and all(
-                        type(value) is int and value >= 0 for value in counts) else None)
-                    text_parts: list[str] = []
-                    for block in msg.content:
-                        if isinstance(block, TextBlock):
-                            text_parts.append(block.text)
-                        elif isinstance(block, ToolUseBlock):
-                            tool_by_id[block.id] = block.name
-                            mapped("tool_use", block)    # a launch's card opens before this event can close the turn
-                            yield Event("tool_use", {"name": block.name, "input": block.input, "id": block.id})
-                        elif isinstance(block, ThinkingBlock):
-                            pass
-                    full = "".join(text_parts).strip()
-                    if full:
-                        yield Event("assistant_done", full)
-                elif isinstance(msg, UserMessage):
-                    if isinstance(msg.content, list):
-                        answers = sum(isinstance(block, ToolResultBlock) for block in msg.content)
-                        for block in msg.content:
-                            if isinstance(block, ToolResultBlock):
-                                # A sub-agent's card ends before the lead reads its result -- or, for the receipt of a
-                                # background launch (the message's tool_use_result), stays open (gate round 1).
-                                mapped("tool_result", block, msg.tool_use_result if answers == 1 else None)
-                                slot_done(block, msg.tool_use_result if answers == 1 else None)
-                                name = tool_by_id.get(block.tool_use_id, "tool")
-                                yield Event("tool_result", {
-                                    "name": name,
-                                    "content": content_to_text(block.content),
-                                    "is_error": bool(block.is_error),
-                                    "id": block.tool_use_id,  # correlate to its tool_use
-                                })
-                elif isinstance(msg, ResultMessage):
-                    result = {
-                        "is_error": msg.is_error,
-                        "num_turns": msg.num_turns,
-                        "duration_ms": msg.duration_ms,
-                        "total_cost_usd": msg.total_cost_usd,
-                        "subtype": msg.subtype,
-                        "usage": msg.usage,
-                        "usage_scope": "turn",
-                        "context_tokens": last_request_context,
-                        "api_error_status": getattr(msg, "api_error_status", None),
-                        "terminal_reason": getattr(msg, "terminal_reason", None),
-                    }
-                    if msg.is_error:
-                        details = getattr(msg, 'errors', None)
-                        if not isinstance(details, list):
-                            details = []
-                        details = [value[:1000] for value in details[:3] if isinstance(value, str) and value.strip()]
-                        report = getattr(msg, 'result', None)
-                        if not details and isinstance(report, str) and report.strip():
-                            details = [report[:1000]]
-                        if details:
-                            result['provider_errors'] = details
-                elif isinstance(msg, SystemMessage):
-                    mapped("system", msg)   # the SDK's task messages end background sub-agents' cards (gate round 1)
-                    slot_task(msg)
-        except BaseException as exc:
-            failure = exc
-            failures.append((exc, read_cancels[0] if read_cancels else None))
-            closing = isinstance(exc, GeneratorExit)
-        finally:
-            # Own just this response, in the task that entered it. The connected
-            # SDK client survives turns; receive_response stops at its first result.
-            close_cancels = []
-            try:
-                await observe(response.aclose(), close_cancels)
-            except BaseException as exc:
-                failures.append((exc, close_cancels[0] if close_cancels else None))
-                if failure is None or isinstance(failure, GeneratorExit):
-                    failure = exc
-            finally:
+                await self.client.query(prompt)
+            except BaseException:
                 if self._budget_failures is budget_failures:
                     self._budget_failures = None
-                if slots is not None:
-                    slots.reset()                # max agents: nothing of this turn holds a slot into the next
-                # DREAM-212: every sub-agent card ends with the turn -- interrupted when the turn was cancelled or
-                # closed, failed when it ended before that sub-agent's result came back.
-                mapped("close", failure is not None and not isinstance(failure, Exception))
+                raise
+            sent = True
+            self._accepting_steers = True
+            tool_by_id: dict[str, str] = {}
+            last_request_context = None
+            # DREAM-212: this turn's sub-agents as Nested cards. Display only (gate round 1, finding 3): a fault in them is
+            # logged and that update dropped, never raised into the lead's turn; a cancellation, not an Exception, still
+            # goes through.
+            try:
+                cards = self._cards = _SubagentCards(self.activity_emit)
+            except Exception:
+                _LOG.exception("Nested cards unavailable for this turn")
+                cards = self._cards = None
 
-        if failure is not None:
-            # Keep both boundary exceptions: explicit close can replace a new
-            # cancellation even after an earlier read fault. Context inherited
-            # from a caller's recovery handler belongs to the previous request.
-            seen = set()
-            # Reserve room for both boundary failures before their contexts,
-            # so a long read error cannot hide a later cleanup failure.
-            details = [f"{type(exc).__name__}: {str(exc)[:120]}" for exc, _ in failures]
-            cancellation = None
-            for boundary_error, injected in failures:
-                if cancellation is None and isinstance(boundary_error, asyncio.CancelledError):
-                    cancellation = boundary_error
-                cause = boundary_error
-                while (cause is not None and cause is not inherited_exception
-                       and id(cause) not in seen):
-                    seen.add(id(cause))
-                    if cancellation is None and cause is injected:
-                        cancellation = cause
-                    if cause is not boundary_error:
-                        details.append(f"{type(cause).__name__}: {str(cause)[:120]}")
-                    details.extend(str(note)[:120] for note in getattr(cause, "__notes__", ()))
-                    cause = cause.__context__
-            diagnostic = json.dumps("; ".join(details)[:500])
-            if cancellation is not None:
-                if any(exc is not cancellation for exc, _ in failures):
-                    cancellation.add_note("SDK response cleanup failed: " + diagnostic)
-                raise cancellation
-            if closing or not isinstance(failure, Exception):
-                raise failure
-            error = "SDK response failed: " + diagnostic
-        elif result is None:
-            error = "SDK response ended without a terminal result. Review the partial results before continuing."
-        elif (result["is_error"] or result["subtype"] != "success"
-              or result["terminal_reason"] not in (None, "completed")):
-            subtype = json.dumps(str(result["subtype"])[:120])
-            reason = json.dumps(str(result["terminal_reason"])[:120])
-            error = (f"SDK turn incomplete. Reported subtype: {subtype}; terminal reason: {reason}. "
-                     "Review the partial results before continuing.")
-            if result.get('provider_errors'):
-                error += ' Provider report: ' + json.dumps(result['provider_errors'], ensure_ascii=True)
-        else:
-            error = None
-        if budget_failures:
-            budget_error = budget_failures[0]
-            error = f"{error} {budget_error}" if error else budget_error
-        if result is not None:
+            def mapped(update, *args):
+                if cards is None:
+                    return
+                try:
+                    getattr(cards, update)(*args)
+                except Exception:
+                    _LOG.exception("Nested card update %s failed; dropped", update)
+
+            slots = self._agent_slots
+
+            def slot_done(block, result) -> None:
+                """Max agents: a launch's result frees its slot -- unless it is a background receipt, whose task's end
+                does (slot_task). Not display: a launch in line waits for this."""
+                if slots is None or block.tool_use_id not in slots.running:
+                    return
+                if not block.is_error and (result.get("status") == "async_launched" if isinstance(result, dict)
+                                           else content_to_text(block.content).startswith("Async agent launched successfully")):
+                    slots.background(block.tool_use_id, result.get("agentId") if isinstance(result, dict) else None)
+                else:
+                    slots.release(block.tool_use_id)
+
+            def slot_task(msg) -> None:
+                """Max agents: which launch an SDK task is, and a background launch's end."""
+                if slots is None:
+                    return
+                if isinstance(msg, TaskStartedMessage):
+                    slots.task_started(msg.task_id, msg.tool_use_id)
+                elif isinstance(msg, (TaskNotificationMessage, TaskUpdatedMessage)):
+                    status = (msg.status if isinstance(msg, TaskNotificationMessage)
+                              else msg.status or (msg.patch or {}).get("status"))
+                    if status in ("completed", "failed", "stopped", "killed"):
+                        slots.task_ended(getattr(msg, "task_id", None), getattr(msg, "tool_use_id", None))
+            response = self.client.receive_response()
+            result = None
+            earlier = None      # DREAM-447: the result before a follow-up turn for a message Claude had not read
+            failure = None
+            failures = []
+            closing = False
+            read_cancels = []
+
+            @types.coroutine
+            def observe(awaitable, cancellations):
+                iterator = awaitable.__await__()
+                try:
+                    value = next(iterator)
+                    while True:
+                        pending = None
+                        try:
+                            sent = yield value
+                        except BaseException as exc:
+                            pending = exc
+                        # Forward outside the handler to preserve provider contexts.
+                        if isinstance(pending, GeneratorExit):
+                            close = getattr(iterator, 'close', None)
+                            if close is not None:
+                                close()
+                            raise pending
+                        if pending is not None:
+                            if isinstance(pending, asyncio.CancelledError):
+                                cancellations[:] = [pending]
+                            throw = getattr(iterator, 'throw', None)
+                            if throw is None:
+                                raise pending
+                            value = throw(pending)
+                        else:
+                            value = next(iterator) if sent is None else iterator.send(sent)
+                except StopIteration as finished:
+                    return finished.value
+
+            try:
+                iterator = aiter(response)
+                while True:
+                    read_cancels = []
+                    try:
+                        msg = await observe(anext(iterator), read_cancels)
+                    except StopAsyncIteration:
+                        if result is not None and self._steers and self.client is not None:
+                            # DREAM-447: the turn ended before Claude read a message the owner sent; the CLI now
+                            # runs a follow-up turn for it. That turn is the rest of this one.
+                            if result.get("is_error"):
+                                yield Event("system", "Claude's turn ended with a problem; it is now answering the "
+                                                      "message you sent while it worked.")
+                            await observe(response.aclose(), read_cancels)
+                            response = self.client.receive_response()
+                            iterator = aiter(response)
+                            earlier, result, settled = result, None, False
+                            continue
+                        break
+                    read_cancels = []
+                    if getattr(msg, "parent_tool_use_id", None):
+                        mapped("message", msg)   # a sub-agent's output: its Nested card, never the lead's events
+                        continue
+                    if isinstance(msg, StreamEvent):
+                        self._remember_session(getattr(msg, "session_id", None))
+                        ev = msg.event or {}
+                        if ev.get("type") == "content_block_delta":
+                            d = ev.get("delta", {})
+                            if d.get("type") == "text_delta":
+                                yield Event("text_delta", d.get("text", ""))
+                            elif d.get("type") == "thinking_delta":
+                                yield Event("thinking_delta", d.get("thinking", ""))
+                    elif isinstance(msg, AssistantMessage):
+                        # DREAM-640: the model the provider says produced this reply. The lead's own only: a
+                        # sub-agent's reply has a parent tool call, and the SDK's synthetic messages name none.
+                        if getattr(msg, "parent_tool_use_id", None) is None:
+                            self._note_reported_model(getattr(msg, "model", None))
+                        # ResultMessage usage covers every tool round; only an
+                        # individual assistant response describes one context window.
+                        usage = getattr(msg, "usage", None)
+                        counts = [usage.get(key, 0) for key in (
+                            "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"
+                        )] if isinstance(usage, dict) and "input_tokens" in usage else []
+                        last_request_context = (sum(counts) if counts and all(
+                            type(value) is int and value >= 0 for value in counts) else None)
+                        text_parts: list[str] = []
+                        for block in msg.content:
+                            if isinstance(block, TextBlock):
+                                text_parts.append(block.text)
+                            elif isinstance(block, ToolUseBlock):
+                                tool_by_id[block.id] = block.name
+                                mapped("tool_use", block)    # a launch's card opens before this event can close the turn
+                                yield Event("tool_use", {"name": block.name, "input": block.input, "id": block.id})
+                            elif isinstance(block, ThinkingBlock):
+                                pass
+                        full = "".join(text_parts).strip()
+                        if full:
+                            yield Event("assistant_done", full)
+                    elif isinstance(msg, UserMessage):
+                        echoed = getattr(msg, "uuid", None)
+                        read = self._steers.pop(echoed, None) if isinstance(echoed, str) else None
+                        if read is not None:
+                            # The CLI's echo: the model has now been given this message.
+                            yield Event("steering", {"id": read[0], "status": "submitted",
+                                                     "say": f"Claude has read {read[2]}."})
+                        if isinstance(msg.content, list):
+                            answers = sum(isinstance(block, ToolResultBlock) for block in msg.content)
+                            for block in msg.content:
+                                if isinstance(block, ToolResultBlock):
+                                    # A sub-agent's card ends before the lead reads its result -- or, for the receipt of a
+                                    # background launch (the message's tool_use_result), stays open (gate round 1).
+                                    mapped("tool_result", block, msg.tool_use_result if answers == 1 else None)
+                                    slot_done(block, msg.tool_use_result if answers == 1 else None)
+                                    name = tool_by_id.get(block.tool_use_id, "tool")
+                                    yield Event("tool_result", {
+                                        "name": name,
+                                        "content": content_to_text(block.content),
+                                        "is_error": bool(block.is_error),
+                                        "id": block.tool_use_id,  # correlate to its tool_use
+                                    })
+                    elif isinstance(msg, ResultMessage):
+                        self._remember_session(getattr(msg, "session_id", None))
+                        settled = True
+                        if not self._steers:
+                            self._accepting_steers = False   # in the same step as reading the result: none arrives late
+                        result = {
+                            "is_error": msg.is_error,
+                            "num_turns": msg.num_turns,
+                            "duration_ms": msg.duration_ms,
+                            "total_cost_usd": msg.total_cost_usd,
+                            "subtype": msg.subtype,
+                            "usage": msg.usage,
+                            "usage_scope": "turn",
+                            "context_tokens": last_request_context,
+                            "api_error_status": getattr(msg, "api_error_status", None),
+                            "terminal_reason": getattr(msg, "terminal_reason", None),
+                        }
+                        if earlier is not None:
+                            for key in ("num_turns", "duration_ms", "total_cost_usd"):
+                                if (isinstance(result.get(key), (int, float)) and isinstance(earlier.get(key), (int, float))
+                                        and not isinstance(result[key], bool) and not isinstance(earlier[key], bool)):
+                                    result[key] += earlier[key]
+                            # DREAM-572: the tokens of the turn before the follow-up were dropped; they are spent.
+                            result["usage"] = _merged_usage(earlier.get("usage"), result.get("usage"))
+                        if msg.is_error:
+                            details = getattr(msg, 'errors', None)
+                            if not isinstance(details, list):
+                                details = []
+                            details = [value[:1000] for value in details[:3] if isinstance(value, str) and value.strip()]
+                            report = getattr(msg, 'result', None)
+                            if not details and isinstance(report, str) and report.strip():
+                                details = [report[:1000]]
+                            if details:
+                                result['provider_errors'] = details
+                    elif isinstance(msg, SystemMessage):
+                        if msg.subtype == "init" and isinstance(msg.data, dict):
+                            self._remember_session(msg.data.get("session_id"))
+                            self._note_reported_model(msg.data.get("model"))    # what the Claude runtime resolved
+                        mapped("system", msg)   # the SDK's task messages end background sub-agents' cards (gate round 1)
+                        slot_task(msg)
+            except BaseException as exc:
+                failure = exc
+                failures.append((exc, read_cancels[0] if read_cancels else None))
+                closing = isinstance(exc, GeneratorExit)
+            finally:
+                # Own just this response, in the task that entered it. The connected
+                # SDK client survives turns; receive_response stops at its first result.
+                close_cancels = []
+                try:
+                    await observe(response.aclose(), close_cancels)
+                except BaseException as exc:
+                    failures.append((exc, close_cancels[0] if close_cancels else None))
+                    if failure is None or isinstance(failure, GeneratorExit):
+                        failure = exc
+                finally:
+                    if self._budget_failures is budget_failures:
+                        self._budget_failures = None
+                    if slots is not None:
+                        slots.reset()                # max agents: nothing of this turn holds a slot into the next
+                    # DREAM-212: every sub-agent card ends with the turn -- interrupted when the turn was cancelled or
+                    # closed, failed when it ended before that sub-agent's result came back.
+                    mapped("close", failure is not None and not isinstance(failure, Exception))
+
+            if failure is not None:
+                connection_lost = any(isinstance(exc, (CLIConnectionError, ProcessError)) for exc, _ in failures)
+                if connection_lost:
+                    self._connection_lost()
+                # Keep both boundary exceptions: explicit close can replace a new
+                # cancellation even after an earlier read fault. Context inherited
+                # from a caller's recovery handler belongs to the previous request.
+                seen = set()
+                # Reserve room for both boundary failures before their contexts,
+                # so a long read error cannot hide a later cleanup failure.
+                details = [f"{type(exc).__name__}: {str(exc)[:120]}" for exc, _ in failures]
+                cancellation = None
+                for boundary_error, injected in failures:
+                    if cancellation is None and isinstance(boundary_error, asyncio.CancelledError):
+                        cancellation = boundary_error
+                    cause = boundary_error
+                    while (cause is not None and cause is not inherited_exception
+                           and id(cause) not in seen):
+                        seen.add(id(cause))
+                        if cancellation is None and cause is injected:
+                            cancellation = cause
+                        if cause is not boundary_error:
+                            details.append(f"{type(cause).__name__}: {str(cause)[:120]}")
+                        details.extend(str(note)[:120] for note in getattr(cause, "__notes__", ()))
+                        cause = cause.__context__
+                diagnostic = json.dumps("; ".join(details)[:500])
+                if cancellation is not None:
+                    if any(exc is not cancellation for exc, _ in failures):
+                        cancellation.add_note("SDK response cleanup failed: " + diagnostic)
+                    raise cancellation
+                if closing or not isinstance(failure, Exception):
+                    raise failure
+                error = "SDK response failed: " + diagnostic
+                if connection_lost:
+                    error += " Claude is disconnected. Use /reconnect; nothing was replayed."
+            elif result is None:
+                self._connection_lost()
+                error = ("SDK response ended without a terminal result. Review the partial results before continuing. "
+                         "Claude is disconnected. Use /reconnect; nothing was replayed.")
+            elif (result["is_error"] or result["subtype"] != "success"
+                  or result["terminal_reason"] not in (None, "completed")):
+                subtype = json.dumps(str(result["subtype"])[:120])
+                reason = json.dumps(str(result["terminal_reason"])[:120])
+                error = (f"SDK turn incomplete. Reported subtype: {subtype}; terminal reason: {reason}. "
+                         "Review the partial results before continuing.")
+                if result.get('provider_errors'):
+                    error += ' Provider report: ' + json.dumps(result['provider_errors'], ensure_ascii=True)
+            else:
+                error = None
+            if budget_failures:
+                budget_error = budget_failures[0]
+                error = f"{error} {budget_error}" if error else budget_error
+            if result is not None:
+                if error:
+                    # Keep raw provider fields and accounting, but make contradictory
+                    # or unsettled completion rejectable by existing consumers.
+                    result["is_error"] = True
+                    result["completion_error"] = error
+                yield Event("result", result)
             if error:
-                # Keep raw provider fields and accounting, but make contradictory
-                # or unsettled completion rejectable by existing consumers.
-                result["is_error"] = True
-                result["completion_error"] = error
-            yield Event("result", result)
-        if error:
-            yield Event("error", error)
+                yield Event("error", error)
+        except (CLIConnectionError, ProcessError) as exc:
+            self._connection_lost()
+            raise ProviderDisconnectedError("Claude's connection ended. Use /reconnect to repair it. "
+                                            "Review partial results before continuing; nothing was replayed.") from exc
+        finally:
+            self._turn_active = False
+            self._accepting_steers = False
+            if self._steers:
+                # Sent to Claude but not read when this turn stopped: cancelled with the interrupt, said next turn.
+                self._undelivered.extend(entry[1] for entry in self._steers.values())
+                self._steers.clear()
+                self._maybe_followup = self.client is not None
+            if sent and not settled and self.client is not None:
+                self._unread_turns += 1      # stopped before its result: read off before the next prompt
+
+    async def steer_live(self, text: str, identifier: str, *, label: str = "your message") -> dict:
+        """DREAM-447: hand Claude a message from the owner while it is working.
+
+        The owner, 2026-11-14: [feedback]. A message sent during a Claude turn
+        waited in Dream until the whole turn ended, which can be half an hour. The CLI itself takes a user message
+        at any time and gives it to the model as soon as the running tool calls finish, or starts a follow-up turn
+        for it if the turn ends first (observed live 2026-11-14 on CLI 2.1.325, SDK 0.2.152: one result in the first
+        case, a second result in the other). Each message carries a uuid; with --replay-user-messages the CLI echoes
+        it back when the model has been given it, which is the receipt `ask` reports."""
+        import uuid
+        if not self._turn_active or not self._accepting_steers or self.client is None:
+            raise ValueError("Claude is not in a turn that can take a message now. Use Send.")
+        try:
+            key = str(uuid.UUID(hex=identifier))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Steering receipt ID is invalid.") from None
+        if key in self._steers:
+            if self._steers[key][1] != text:
+                raise ValueError("Steering receipt ID already belongs to different text.")
+            return {"id": identifier, "status": "pending", "duplicate": True, "say": _STEER_PENDING}
+        if len(self._steers) >= 8:
+            raise ValueError("Claude already has 8 unread messages from you. Wait for it to read them.")
+        # Registered before the write: the turn does not end while a message Claude has not read is on its way.
+        self._steers[key] = (identifier, text, label)
+
+        async def one():
+            yield {"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": None, "uuid": key}
+
+        try:
+            await self.client.query(one())
+        except BaseException as exc:
+            self._steers.pop(key, None)
+            if isinstance(exc, CLIConnectionError):
+                self._connection_lost()
+                raise ProviderDisconnectedError("Claude is disconnected. Use /reconnect; your message was not sent.") from exc
+            raise
+        return {"id": identifier, "status": "pending", "say": _STEER_PENDING}
+
+    async def _interrupt_client(self) -> None:
+        """Stop the running turn; with messages the model has not read, cancel those too (the CLI otherwise runs a
+        follow-up turn for them that nobody is reading). The Python SDK's interrupt() has no such option yet, so the
+        same control request is sent with it; an older CLI ignores the extra field."""
+        send = getattr(getattr(self.client, "_query", None), "_send_control_request", None)
+        if (self._steers or self._undelivered) and callable(send):
+            try:
+                await send({"subtype": "interrupt", "cancel_queued": True})
+                return
+            except CLIConnectionError:
+                raise
+            except Exception:
+                _LOG.exception("Interrupt with cancel_queued failed; sending a plain interrupt")
+        await self.client.interrupt()
+
+    async def _drain_unread(self) -> None:
+        """Read off what a stopped turn left behind before the next prompt is sent.
+
+        Dream stops reading a turn the owner stops, then interrupts it; the CLI still ends that turn with a result,
+        which stays in the SDK's buffer. Left there, the next turn read that stale result as its own and ended at
+        once, and every later reply arrived one message late (observed live 2026-11-14)."""
+        from contextlib import aclosing
+        turns, self._unread_turns = self._unread_turns, 0
+        followup, self._maybe_followup = self._maybe_followup, False
+        client = self.client
+
+        async def until_result(timeout, *, any_message=False):
+            async def read():
+                async with aclosing(client.receive_messages()) as stream:
+                    async for message in stream:
+                        if any_message or isinstance(message, ResultMessage):
+                            return isinstance(message, ResultMessage)
+                return None
+            try:
+                return await asyncio.wait_for(read(), timeout)
+            except asyncio.TimeoutError:
+                return None
+
+        async def settle():
+            if await until_result(4) is None:
+                await self._interrupt_client()        # the stopped turn was never told to stop, or is slow to
+                if await until_result(20) is None:
+                    raise TimeoutError
+
+        try:
+            for _ in range(turns):
+                await settle()
+            if followup:
+                # A message the model had not read may still have started a turn of its own (a CLI that does not
+                # cancel queued messages): anything arriving now belongs to it.
+                seen = await until_result(1.5, any_message=True)
+                if seen is False:
+                    await settle()
+        except (CLIConnectionError, ProcessError) as exc:
+            self._connection_lost()
+            raise ProviderDisconnectedError("Claude's connection ended. Use /reconnect to repair it; "
+                                            "nothing was replayed.") from exc
+        except TimeoutError:
+            self._connection_lost()
+            raise ProviderDisconnectedError("Claude did not confirm that the stopped turn ended. Use /reconnect; "
+                                            "no prompt was sent.") from None
 
     async def interrupt(self) -> None:
         if self.client is not None:
-            await self.client.interrupt()
+            try:
+                await self._interrupt_client()
+            except CLIConnectionError as exc:
+                self._connection_lost()
+                raise ProviderDisconnectedError("Claude is disconnected. Use /reconnect; nothing was replayed.") from exc
 
     def worker_control(self, action: str, run_id: Any = None, text: Any = None) -> dict[str, Any]:
         """DREAM-212: the SDK runs a Claude-led session's sub-agents itself, so Dream shows them (read-only cards) but
@@ -1141,9 +1437,27 @@ class AnthropicBackend(Backend):
                              "ran here.")
         raise ValueError(WORKER_REFUSAL)
 
+    def _note_reported_model(self, said) -> None:
+        """DREAM-640: keep the model the provider named, with the requested name it was named for."""
+        from ..model_identity import usable
+        said = usable(said)
+        if said:
+            self.reported_model, self.reported_for = said, self.model
+
+    def model_identity(self) -> dict:
+        """DREAM-640: {requested, reported, agrees}; see dream/core/model_identity.py."""
+        from ..model_identity import identity
+        return identity(self.model, getattr(self, "reported_model", None), getattr(self, "reported_for", None))
+
     async def set_model(self, model: str | None) -> None:
+        if self._lifecycle_busy:
+            raise RuntimeError("Wait for Claude's connection operation before changing its model.")
         if self.client is not None:
-            await self.client.set_model(model)
+            try:
+                await self.client.set_model(model)
+            except CLIConnectionError as exc:
+                self._connection_lost()
+                raise ProviderDisconnectedError("Claude is disconnected. Use /reconnect before changing its model.") from exc
         self.model = model
 
     def set_effort(self, level: str | None) -> None:
@@ -1157,10 +1471,30 @@ class AnthropicBackend(Backend):
         try:
             usage = await self.client.get_context_usage()
             return usage if isinstance(usage, dict) else getattr(usage, "__dict__", None)
+        except CLIConnectionError:
+            self._connection_lost()
+            return None
         except Exception:
             return None
 
     async def disconnect(self) -> None:
-        if self.client is not None:
-            await self.client.disconnect()
-            self.client = None
+        if self._lifecycle_busy or self._turn_active:
+            raise RuntimeError("Stop the active Claude turn before disconnecting.")
+        self._check_connection_owner()
+        self._lifecycle_busy = True
+        try:
+            await self._disconnect_client()
+        finally:
+            self._lifecycle_busy = False
+
+    async def _disconnect_client(self) -> None:
+        self._connection_lost()
+        if self._retired_client is not None:
+            await self._retired_client.disconnect()
+            self._retired_client = None
+        self._connection_owner = None
+
+    def _remember_session(self, value: Any) -> None:
+        if (isinstance(value, str) and value and value.strip() == value and len(value) <= 256
+                and not any(ord(c) < 32 or ord(c) == 127 for c in value)):
+            self.provider_session_id = value

@@ -15,7 +15,7 @@ from test_chat_artifact_panel import COFFEE, build  # noqa: F401
 from test_desktop_chat import chat  # noqa: F401
 
 STATIC = Path(__file__).resolve().parents[1] / "dream" / "gui" / "static"
-ROSE, CARD = "rgb(255, 122, 168)", "rgb(21, 19, 24)"          # --nd-rose, --nd-card
+ROSE, CARD = "rgb(240, 96, 158)", "rgb(16, 16, 16)"          # approved Rose, neutral card
 
 BOXES = """ids => Object.fromEntries(ids.map(s => { const e = document.querySelector(s); if(!e) return [s, null];
   const r = e.getBoundingClientRect();
@@ -31,68 +31,74 @@ def test_the_palette_is_the_nested_views_own_values():
 
 
 async def test_no_view_has_bars_above_the_work_area_and_the_controls_sit_under_the_composer(chat):
-    srv, page, _, _ = chat
-    composer = {"home", "memory", "files", "optimizer", "studio", "chat"}          # the views that show the composer
-    for view in ("home", "projects", "skills", "memory", "files", "sleepwalk", "optimizer", "studio", "chat"):
+    _, page, _, _ = chat
+    composers = {'memory', 'files', 'chat'}
+    floating_views = {'projects', 'skills', 'sleepwalk', 'studio'}
+    for view in ('home', 'projects', 'skills', 'memory', 'files', 'sleepwalk', 'studio', 'chat'):
         await page.evaluate("v => document.getElementById('dream-nav-' + v).click()", view)
-        await expect(page.locator("html")).to_have_attribute("data-dream-view", view)
-        box = await page.evaluate(BOXES, ["body>header", "#dream-workbar", ".split", "#chat-menu", "#cn-stat", "#cn-float"])
-        assert not box["body>header"]["shown"] and not box["#dream-workbar"]["shown"], (view, box)
-        assert box[".split"]["y"] <= 16, (view, box[".split"])                       # the work area starts at the window's top
-        assert box["#chat-menu"]["shown"] == (view in composer) and box["#cn-stat"]["shown"] == (view in composer), (view, box)
-        assert await page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(11, 10, 14)", view   # --nd-bg, every view
-    # A view without the composer: a recording in progress still shows, floating at the work area's lower right.
-    await page.evaluate("document.getElementById('dream-nav-projects').click()")
-    floating = page.locator("#cn-recording-float")
-    await expect(floating).to_be_hidden()
-    await page.evaluate("(() => { const r = document.getElementById('dream-recording'); r.textContent = 'Recording'; r.hidden = false; })()")
-    await expect(floating).to_be_visible()
-    await expect(floating).to_have_text("Recording")
-    box = await page.evaluate(BOXES, ["#cn-recording-float", ".split"])
-    assert box[".split"]["r"] - box["#cn-recording-float"]["r"] <= 24 and box[".split"]["b"] - box["#cn-recording-float"]["b"] <= 24, box
+        await expect(page.locator('html')).to_have_attribute('data-dream-view', view)
+        box = await page.evaluate(BOXES, [
+            'body>header', '#dream-workbar', '.split', '#chat-menu', '#studio-composer', '#cn-stat',
+        ])
+        assert not box['body>header']['shown'] and not box['#dream-workbar']['shown'], (view, box)
+        assert box['.split']['y'] <= 16, (view, box['.split'])
+        assert not box['#chat-menu']['shown'], (view, box)
+        assert box['#studio-composer']['shown'] == (view in composers), (view, box)
+        assert box['#cn-stat']['shown'] == (view in composers and view != 'chat'), (view, box)
+        if view == 'chat':
+            await expect(page.locator('#cw-phase')).to_have_text('Ready')
+            await expect(page.locator('#cw-live')).to_be_visible()
+            await expect(page.locator('#cw-live')).to_have_text('Idle · waiting for your message')
+            await expect(page.locator('footer > .hint')).to_be_hidden()
+            await expect(page.locator('footer .cw-measures')).to_be_visible()
+        assert await page.evaluate('getComputedStyle(document.body).backgroundColor') == 'rgb(0, 0, 0)', view
+        if view in floating_views:
+            floating = page.locator('#cn-recording-float')
+            await expect(floating).to_be_hidden()
+            await page.evaluate("""() => {
+                const r = document.getElementById('dream-recording');
+                r.textContent = 'Recording';
+                r.hidden = false;
+            }""")
+            await expect(floating).to_be_visible()
+            await expect(floating).to_have_text('Recording')
+            rect = await page.evaluate(BOXES, ['#cn-recording-float', '.split'])
+            assert 0 <= rect['.split']['r'] - rect['#cn-recording-float']['r'] <= 24, rect
+            assert 0 <= rect['.split']['b'] - rect['#cn-recording-float']['b'] <= 24, rect
+            await page.evaluate("document.getElementById('dream-recording').hidden = true")
+            await expect(floating).to_be_hidden()
+
+    await page.evaluate("document.getElementById('dream-recording').hidden = false")
+    await expect(page.locator('#cn-recording')).to_be_visible()
+    await expect(page.locator('#cn-recording-float')).to_be_hidden()
     await page.evaluate("document.getElementById('dream-recording').hidden = true")
-    await expect(floating).to_be_hidden()
-    await page.evaluate("document.getElementById('dream-nav-chat').click()")
-    await expect(page.locator("#cn-recording-float")).to_be_hidden()                  # in Chat the row under the composer says it
-    # The work bar no longer has the session's model (DREAM-251..285), so there is no model chip here.
-    await expect(page.locator("#cn-model")).to_have_count(0)
+    await expect(page.locator('#cn-model')).to_have_count(0)
+    await page.locator('#cw-tools-toggle').click()
+    await expect(page.locator('#chat-tools-dock')).to_be_visible()
+    tabs = await page.locator('#chat-tools-dock [role=tab]').all_text_contents()
+    assert {'Dream Agents', 'Prompt optimizer', 'Design', 'Checkpoints', 'Metrics'} <= set(tabs)
+    assert 'Council' not in tabs and 'Automation' not in tabs
+    await page.locator('#ct-tab-metrics').click()
+    await expect(page.locator('#chat-tools-dock #rail')).to_be_visible()
+    await page.locator('#ct-tab-metrics').press('Escape')
+    await expect(page.locator('#chat-tools-dock')).to_be_hidden()
+    await expect(page.locator('#cw-tools-toggle')).to_be_focused()
 
-    # The More menu: one row per control of the hidden bars; a row clicks the page's own control.
-    menu = page.locator("#chat-menu")
-    await menu.locator("summary").click()
-    rows = await menu.locator("[data-proxy]:visible").all_text_contents()
-    assert rows[:2] == ["New chat", "Controls"] and {"Context", "Design", "Checkpoints", "Metrics"} <= set(rows), rows
-    await menu.get_by_role("menuitem", name="Controls").click()
-    await expect(page.locator("#dream-controls")).to_have_attribute("open", "")
-    assert await menu.evaluate("m => m.open") is False
-    await page.keyboard.press("Escape")
-    await expect(menu.locator("summary")).to_be_focused()                         # the dialog gives the focus back to the menu
-    await menu.locator("summary").click()
-    await page.keyboard.press("Escape")
-    assert await menu.evaluate("m => m.open") is False
-    await menu.locator("summary").click()
-    await menu.get_by_role("menuitem", name="Metrics").click()
-    await expect(page.locator("#rail")).not_to_have_class(re.compile(r"\bhide\b"))
-    rail = (await page.evaluate(BOXES, ["#rail", ".split"]))
-    assert rail["#rail"]["w"] <= 560 and abs(rail["#rail"]["r"] - rail[".split"]["r"]) <= 2, rail   # a drawer at the right
-    await page.evaluate("document.getElementById('railtoggle').click()")
-
-    # The chips mirror the bars' own controls: the text is theirs, a click is a click on them.
     await page.evaluate("document.getElementById('dream-effort').textContent = 'Effort · high'")
-    await expect(page.locator("#cn-effort")).to_have_text("Effort · high")
+    await expect(page.locator('#cn-effort')).to_have_text('Effort · high')
+    await expect(page.locator('#cn-effort')).to_have_js_property('hidden', False)
     await page.evaluate("document.getElementById('dream-effort').textContent = 'Effort · unreported'")
-    await expect(page.locator("#cn-effort")).to_be_hidden()
-    net = page.locator("#cn-net")
-    await expect(net).to_have_attribute("data-state", "on")
+    await expect(page.locator('#cn-effort')).to_have_js_property('hidden', True)
+    net = page.locator('#cn-net')
+    await expect(net).to_have_attribute('data-state', 'on')
     await net.click()
-    await expect(page.locator("#netpill")).to_have_class(re.compile(r"\boff\b"))
-    await expect(net).to_have_attribute("data-state", "off")
+    await expect(page.locator('#netpill')).to_have_class(re.compile(r'\boff\b'))
+    await expect(net).to_have_attribute('data-state', 'off')
     await net.click()
-    await expect(net).to_have_attribute("data-state", "on")
-    await expect(page.locator("#cn-stat")).to_have_text("Ready")
-    # A phone-width window: the row wraps, nothing pushes the page sideways.
-    await page.set_viewport_size({"width": 390, "height": 800})
-    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    await expect(net).to_have_attribute('data-state', 'on')
+    await expect(page.locator('#cn-stat')).to_have_text('Ready')
+    await page.set_viewport_size({'width': 390, 'height': 800})
+    assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
 
 async def test_the_conversation_reads_as_the_nested_views_does(chat):
@@ -118,12 +124,12 @@ async def test_the_conversation_reads_as_the_nested_views_does(chat):
               think: {open: think.open, edge: cs(think).borderLeftColor, label: cs(think.querySelector('summary')).color, h: Math.round(r(think).height),
                       tail: tail.textContent, tailShown: r(tail).width > 200, src: cs(think.querySelector('.think-src')).display, live: cs(think.querySelector('.think-live')).display,
                       cut: tail.scrollWidth > tail.clientWidth}}; }""")
-    assert look["main"] == CARD, look
+    assert look["main"] == "rgba(0, 0, 0, 0)", look
     assert look["youWho"] == ["You", True] and look["dreamWho"] == ["Dream", True], look        # the names are shown
     assert look["youBubble"] == "rgba(0, 0, 0, 0)" and look["youLeft"] == 0, look               # no bubble: the text under its name
-    assert look["size"] == "14px" and look["bold"] == "Done.", look                             # markdown still renders
+    assert look["size"] == "16px" and look["bold"] == "Done.", look                             # markdown still renders
     think = look["think"]
-    assert not think["open"] and think["edge"] == ROSE and think["label"] == ROSE and think["h"] <= 34, think
+    assert not think["open"] and think["edge"] == "rgba(0, 0, 0, 0)" and think["label"] == "rgb(172, 172, 172)" and think["h"] <= 50, think
     assert think["tail"].endswith("and the newest words") and think["tailShown"] and think["cut"], think   # the END of the text, across the row
     assert think["src"] == "none" and think["live"] == "none", think
     await page.locator("#stream > .think summary").click()
@@ -134,7 +140,7 @@ async def test_the_conversation_reads_as_the_nested_views_does(chat):
     await expect(read.locator(".targ")).to_have_text("notes/plan.md")             # the one thing the call touched
     await expect(read).to_have_attribute("data-kind", "read")
     await expect(read.locator(".badge")).to_have_text("Completed")
-    assert await read.evaluate("t => !t.open && t.getBoundingClientRect().height <= 28 && getComputedStyle(t).borderTopWidth === '0px'")
+    assert await read.evaluate("t => !t.open && t.getBoundingClientRect().height <= 50 && getComputedStyle(t).borderTopColor === 'rgba(0, 0, 0, 0)'")
     await read.locator("summary").click()
     await expect(read.locator(".feed-preview")).to_be_visible()                   # opened, it shows its result's first lines
     await expect(read.locator(".feed-preview")).to_contain_text("Line one")
@@ -211,12 +217,12 @@ async def test_the_nested_view_keeps_the_recording_indicator_and_its_drawer_give
     srv, page, _, _ = chat
     await page.locator("#dream-nav-nested").click()
     await expect(page.locator("#dream-nested-page")).to_be_visible()
-    await expect(page.locator("#nd-recording")).to_be_hidden()
+    await expect(page.locator("#cn-recording")).to_be_hidden()
     await page.evaluate("(() => { const r = document.getElementById('dream-recording'); r.textContent = 'Recording'; r.hidden = false; })()")
-    await expect(page.locator("#nd-recording")).to_be_visible()
-    await expect(page.locator("#nd-recording")).to_have_text("Recording")
+    await expect(page.locator("#cn-recording")).to_be_visible()
+    await expect(page.locator("#cn-recording")).to_have_text("Recording")
     await page.evaluate("document.getElementById('dream-recording').hidden = true")
-    await expect(page.locator("#nd-recording")).to_be_hidden()
+    await expect(page.locator("#cn-recording")).to_be_hidden()
     for _ in range(2):                                                            # Metrics opens the drawer, Metrics again shuts it
         await page.locator("#nd-menu > summary").click()
         await page.locator('#nd-menu [data-proxy="railtoggle"]').click()

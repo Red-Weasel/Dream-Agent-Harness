@@ -52,8 +52,8 @@ async def test_real_engine_persists_tool_evidence_with_frozen_model_settings(tas
         async def ask(self, prompt):
             yield Event('tool_use', {'id': 'one', 'name': 'run_bash', 'input': {'command': 'PRIVATE_COMMAND'}})
             yield Event('tool_result', {'id': 'one', 'name': 'run_bash', 'is_error': True, 'content': 'PRIVATE_ERROR'})
-            yield Event('tool_use', {'id': 'two', 'name': 'see', 'input': {'path': 'PRIVATE_IMAGE'}})
-            yield Event('tool_result', {'id': 'two', 'name': 'see', 'content': 'PRIVATE_IMAGE_RESULT'})
+            yield Event('tool_use', {'id': 'two', 'name': 'view_image', 'input': {'path': 'PRIVATE_IMAGE'}})
+            yield Event('tool_result', {'id': 'two', 'name': 'view_image', 'content': 'PRIVATE_IMAGE_RESULT'})
             yield Event('result', {'subtype': 'success', 'delivery_review': {'status': 'not_requested'}})
     engine.backend = Transport()
     events = [event async for event in engine.ask('Fixture request')]

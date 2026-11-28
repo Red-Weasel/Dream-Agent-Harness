@@ -3,7 +3,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dream.desktop.protocol import toolbar_state
@@ -13,29 +13,38 @@ except (ImportError, ValueError):
     DreamWindow = None
 
 
+BUTTONS = ('add', 'node', 'templates', 'tile', 'group', 'connections', 'preview', 'menu')
+
+
 def snapshot(**updates):
-    value = {'session_id':'fixture', 'workspace':'/fixture', 'view':'deepsleep', 'controls':{
-        'provider': {'label':'Provider', 'disabled':False, 'value':'codex', 'options':[
-            {'value':'codex','label':'Codex','disabled':False},
-            {'value':'disabled','label':'Unavailable','disabled':True}]},
-        'name': {'label':'Terminal name', 'disabled':False, 'value':'Claude · Research'},
-        'add': {'label':'Add', 'disabled':False, 'pressed':False},
-        'layout': {'label':'Text layout', 'disabled':False, 'value':'terminal', 'options':[
-            {'value': value, 'label': value.title(), 'disabled':False}
-            for value in ('terminal', 'conversation', 'activity')]},
-        'characters': {'label':'Characters', 'disabled':False, 'pressed':True}}}
+    value = {'session_id': 'fixture', 'workspace': '/fixture', 'view': 'deepsleep',
+             'controls': {key: {'label': key.title(), 'disabled': False, 'pressed': False}
+                          for key in BUTTONS}}
     value.update(updates)
     return value
+
+
+def legacy_controls():
+    # Older clients may still send bounded selects/inputs; they are not native widgets.
+    return {
+        'provider': {'label': 'Provider', 'disabled': False, 'value': 'codex', 'options': [
+            {'value': 'codex', 'label': 'Codex', 'disabled': False},
+            {'value': 'disabled', 'label': 'Unavailable', 'disabled': True}]},
+        'name': {'label': 'Terminal name', 'disabled': False, 'value': 'Claude · Research'},
+        'layout': {'label': 'Text layout', 'disabled': False, 'value': 'terminal', 'options': [
+            {'value': value, 'label': value.title(), 'disabled': False}
+            for value in ('terminal', 'conversation', 'activity')]}}
 
 
 class ToolbarProtocol(unittest.TestCase):
     def test_current_snapshot_and_malformed_stale_oversized_refused(self):
         self.assertEqual(toolbar_state(json.dumps(snapshot()), 'fixture', '/fixture'), snapshot())
         for value in [None, [], {'controls':{}}, snapshot(workspace='/other'), snapshot(session_id='old'),
-                      snapshot(view='chat'), snapshot(controls={'shell':{}})]:
+                      snapshot(view='chat'), snapshot(controls={'shell':{}}),
+                      snapshot(controls={'characters': {'label': 'Characters', 'disabled': False}})]:
             self.assertIsNone(toolbar_state(json.dumps(value), 'fixture', '/fixture'))
         for invalid_name in (None, 5, 'x' * 101):
-            invalid = snapshot()
+            invalid = snapshot(controls=legacy_controls())
             invalid['controls']['name']['value'] = invalid_name
             self.assertIsNone(toolbar_state(json.dumps(invalid), 'fixture', '/fixture'))
         for raw in ['{', 'x' * 65537]:
@@ -43,6 +52,13 @@ class ToolbarProtocol(unittest.TestCase):
         invalid = snapshot()
         invalid['controls']['add']['disabled'] = 'false'
         self.assertIsNone(toolbar_state(json.dumps(invalid), 'fixture', '/fixture'))
+
+    def test_legacy_inputs_remain_valid_without_restoring_removed_controls(self):
+        legacy = snapshot(controls=legacy_controls())
+        self.assertEqual(toolbar_state(json.dumps(legacy), 'fixture', '/fixture'), legacy)
+        for key in ('refresh', 'settings', 'node', 'templates', 'menu'):
+            current = snapshot(controls={key: {'label': key, 'disabled': False, 'pressed': False}})
+            self.assertEqual(toolbar_state(json.dumps(current), 'fixture', '/fixture'), current)
 
 
 @unittest.skipIf(DreamWindow is None, 'System GTK bindings required')
@@ -59,8 +75,10 @@ class NativeToolbar(unittest.TestCase):
 
     def test_known_controls_dispatch_only_current_options_and_binding(self):
         window = self.window()
+        for control in BUTTONS:
+            self.assertTrue(DreamWindow._deepsleep_action(window, control))
+        window.ds_snapshot.update(legacy_controls())
         self.assertTrue(DreamWindow._deepsleep_action(window, 'provider', 'codex'))
-        self.assertTrue(DreamWindow._deepsleep_action(window, 'characters'))
         self.assertTrue(DreamWindow._deepsleep_action(window, 'name', 'Claude · Review'))
         self.assertTrue(DreamWindow._deepsleep_action(window, 'layout', 'conversation'))
         code = window.studio.run_javascript.call_args.args[0]
@@ -68,7 +86,7 @@ class NativeToolbar(unittest.TestCase):
         self.assertIn('"workspace": "/fixture"', code)
         self.assertNotIn('token', code)
         window.studio.run_javascript.reset_mock()
-        for control, value in [('shell',None),('provider','disabled'),('provider','unknown'),('add','extra'),('layout','invalid'),('name','x'*101),('name',None)]:
+        for control, value in [('shell',None),('characters',None),('provider','disabled'),('provider','unknown'),('add','extra'),('layout','invalid'),('name','x'*101),('name',None)]:
             self.assertFalse(DreamWindow._deepsleep_action(window, control, value))
         window.studio.run_javascript.assert_not_called()
 
@@ -125,12 +143,36 @@ class NativeToolbar(unittest.TestCase):
                 after = [(row.get_preferred_height(), row.get_allocation().height) for row in window.sidebar.get_children()]
                 self.assertEqual(before, after)
                 self.assertFalse(window.frontier_users['codex'].get_visible())
+            # DREAM-684: a provider with no sign-in whose own Factory terminal is working is green; without it, red
+            classes = lambda key: set(window.frontier_knobs[key].get_style_context().list_classes())
+            DreamWindow._show_frontier_state(window, {'controls': {
+                'grok': {'signed_in': False, 'terminal': True, 'status': 'signed_out', 'title': 'Grok'},
+                'antigravity': {'signed_in': False, 'status': 'signed_out', 'title': 'Gemini'}}})
+            self.assertIn('account-green', classes('grok'))
+            self.assertIn('account-red', classes('antigravity'))
+            DreamWindow._show_frontier_state(window, {'controls': {'grok': {'signed_in': False, 'status': 'signed_out'}}})
+            self.assertIn('account-red', classes('grok'))
+            # DREAM-688: the header gives a proof it shows its own expiry, and a newer state replaces it
+            DreamWindow._show_frontier_state(window, {'controls': {
+                'grok': {'signed_in': False, 'terminal': True, 'terminal_expires': 600, 'status': 'unknown'}}})
+            self.assertIn('account-green', classes('grok'))
+            self.assertIn('grok', window.frontier_terminal_timers)
+            self.assertFalse(DreamWindow._terminal_proof_expired(window, 'grok', 'unknown'))
+            self.assertIn('account-unknown', classes('grok'))
+            self.assertNotIn('account-green', classes('grok'))
+            DreamWindow._show_frontier_state(window, {'controls': {
+                'grok': {'signed_in': False, 'terminal': True, 'terminal_expires': 600, 'status': 'signed_out'}}})
+            first = window.frontier_terminal_timers['grok']
+            DreamWindow._show_frontier_state(window, {'controls': {'grok': {'signed_in': True, 'status': 'signed_in'}}})
+            self.assertNotIn('grok', window.frontier_terminal_timers)        # signed in: no expiry to wait for
+            self.assertTrue(first)
+            self.assertIn('account-green', classes('grok'))
         finally:
             host.destroy()
 
-    def test_real_name_entry_roundtrip_preserves_focused_typing(self):
+    def test_real_header_contains_only_action_buttons_and_dispatches_clicks(self):
         if not Gtk.init_check([])[0]:
-            self.skipTest('Display required for native name entry')
+            self.skipTest('Display required for native action buttons')
         window = self.window()
         window._layout_deepsleep_toolbar = lambda width: DreamWindow._layout_deepsleep_toolbar(window, width)
         window._deepsleep_action = lambda *args: DreamWindow._deepsleep_action(window, *args)
@@ -138,30 +180,22 @@ class NativeToolbar(unittest.TestCase):
         DreamWindow._add_deepsleep_toolbar(window, header)
         window.ds_snapshot = snapshot()['controls']
         window.ds_binding = window._deepsleep_binding()
-        window._layout_deepsleep_toolbar(2560)
-        host = Gtk.Window()
-        host.set_titlebar(header)
-        try:
-            host.show_all()
-            while Gtk.events_pending(): Gtk.main_iteration()
-            entry = window.ds_controls['name']
-            entry.set_sensitive(True)
-            entry.grab_focus()
-            entry.set_text('Claude · Drafting')
-            self.assertIn('"control": "name"', window.studio.run_javascript.call_args.args[0])
-            self.assertIn('Drafting', window.studio.run_javascript.call_args.args[0])
-            window.studio.run_javascript_finish.return_value.get_js_value.return_value.to_string.return_value = json.dumps(snapshot())
-            DreamWindow._deepsleep_state_read(window, window.studio, Mock(), window.ds_binding)
-            self.assertEqual(entry.get_text(), 'Claude · Drafting')
-            window.ds_controls['add'].grab_focus()
-            cleared = snapshot()
-            cleared['controls']['name']['value'] = ''
-            window.studio.run_javascript_finish.return_value.get_js_value.return_value.to_string.return_value = json.dumps(cleared)
-            DreamWindow._deepsleep_state_read(window, window.studio, Mock(), window.ds_binding)
-            self.assertEqual(entry.get_text(), '')
-            self.assertEqual(entry.get_max_length(), 100)
-        finally:
-            host.destroy()
+        self.assertEqual(tuple(window.ds_controls), BUTTONS)
+        for key, button in window.ds_controls.items():
+            self.assertIsInstance(button, Gtk.Button)
+            self.assertNotIsInstance(button, Gtk.ComboBox)
+            button.set_sensitive(True)
+            button.clicked()
+            payload = window.studio.run_javascript.call_args.args[0]
+            self.assertIn('"control": "' + key + '"', payload)
+        disabled = snapshot()
+        disabled['controls']['add']['disabled'] = True
+        window.studio.run_javascript_finish.return_value.get_js_value.return_value.to_string.return_value = json.dumps(disabled)
+        DreamWindow._deepsleep_state_read(window, window.studio, Mock(), window.ds_binding)
+        self.assertFalse(window.ds_controls['add'].get_sensitive())
+        window.studio.run_javascript.reset_mock()
+        self.assertFalse(DreamWindow._deepsleep_action(window, 'add'))
+        window.studio.run_javascript.assert_not_called()
 
     def test_real_toolbar_wide_inline_and_narrow_overflow(self):
         if not Gtk.init_check([])[0]:
@@ -171,11 +205,14 @@ class NativeToolbar(unittest.TestCase):
         header = Gtk.HeaderBar()
         DreamWindow._add_deepsleep_toolbar(window, header)
         window._layout_deepsleep_toolbar(2560)
-        self.assertEqual(len(window.ds_inline.get_children()), 12)
-        self.assertEqual(window.ds_controls['layout'].get_tooltip_text(), 'Text view')
+        self.assertEqual(len(window.ds_inline.get_children()), 8)
+        self.assertEqual(window.ds_controls['add'].get_tooltip_text(), 'Add terminal')
         self.assertFalse(window.ds_more.get_visible())
+        window._layout_deepsleep_toolbar(1600)
+        self.assertEqual(len(window.ds_inline.get_children()), 3)
+        self.assertEqual(len(window.ds_overflow.get_children()), 5)
         window._layout_deepsleep_toolbar(720)
-        self.assertEqual(len(window.ds_overflow.get_children()), 12)
+        self.assertEqual(len(window.ds_overflow.get_children()), 8)
         self.assertEqual(len(window.ds_inline.get_children()), 0)
         self.assertTrue(window.ds_more.get_visible())
         self.assertTrue(window.ds_more.get_child().get_visible())
@@ -191,48 +228,69 @@ class NativeToolbar(unittest.TestCase):
         import time
         import cairo
         from gi.repository import Gdk
-        if Gdk.Screen.get_default().get_resolution() <= 0:
-            Gdk.Screen.get_default().set_resolution(96)
+
+        screen = Gdk.Screen.get_default()
+        resolution = screen.get_resolution()
+        self.addCleanup(screen.set_resolution, resolution)
+        if resolution <= 0:
+            screen.set_resolution(96)
+        self.enterContext(patch('dream.desktop.engine_controls.served_model', return_value=None))
+        self.enterContext(patch.object(DreamWindow, '_opt_out_of_desktop_ping', return_value=False))
         with tempfile.TemporaryDirectory(prefix='dream-toolbar-workspace-') as workspace:
             window = DreamWindow(sys.executable, workspace, [], autostart=False)
             try:
-                window.studio_stack.set_visible_child_name('web')
-                window.navigate('deepsleep')
-                for key in ('provider', 'profile', 'model', 'layout'):
-                    window.ds_controls[key].append('fixture', 'Model-free fixture')
-                    window.ds_controls[key].set_active_id('fixture')
+                window.connected = True
+                self.assertTrue(window.navigate('deepsleep'))
+                self.assertEqual(window.native_view, 'deepsleep')
+                self.assertEqual(tuple(window.ds_controls), BUTTONS)
                 for width in (2560, 960):
                     window.resize(width, 900)
-                    for step in range(30):
-                        while Gtk.events_pending(): Gtk.main_iteration()
-                        # Continue the drag after GTK recomputes the previous
-                        # inline layout's minimum for the new overflow layout.
-                        if step == 10:
+                    for step in range(200):
+                        while Gtk.events_pending():
+                            Gtk.main_iteration()
+                        if step and step % 10 == 0:
                             window.resize(width, 900)
+                        if step >= 30 and window.get_size().width == width:
+                            break
                         time.sleep(.01)
                     allocation = window.get_allocation()
-                    self.assertLessEqual(window.get_size().width, width, {
+                    self.assertEqual(window.get_size().width, width, {
                         'header': tuple(window.get_titlebar().get_preferred_width()),
                         'body': tuple(window.get_child().get_preferred_width()),
                         'toolbar': tuple(window.ds_header.get_preferred_width()),
                         'inline': len(window.ds_inline.get_children()),
                         'overflow': len(window.ds_overflow.get_children()),
-                        'allocation': allocation.width})
+                        'allocation': allocation.width,
+                    })
+                    # the allocation also counts the frame GTK draws round the window (52 px on Broadway)
+                    self.assertTrue(0 <= allocation.width - width <= 60, (allocation.width, width))
+                    # DREAM-680: and every visible control of the toolbar lies inside the header
+                    header = window.ds_header.get_allocation()
+                    shown = [c for c in [*window.ds_inline.get_children(), window.ds_more] if c.get_visible() and c.get_mapped()]
+                    self.assertTrue(shown)
+                    for control in shown:
+                        place = control.translate_coordinates(window.ds_header, 0, 0)
+                        self.assertIsNotNone(place)
+                        self.assertTrue(-1 <= place[0] and place[0] + control.get_allocated_width() <= header.width + 1,
+                                        (place, control.get_allocated_width(), header.width))
                     self.assertTrue(window.ds_header.get_visible())
                     if width == 2560:
-                        self.assertEqual(len(window.ds_inline.get_children()), 12)
+                        self.assertEqual(len(window.ds_inline.get_children()), 8)
                     else:
-                        self.assertEqual(len(window.ds_overflow.get_children()), 12)
-                        self.assertTrue(window.ds_more.get_child().get_visible())
-                        self.assertGreater(window.ds_more.get_child().get_allocation().width, 20)
-                        self.assertGreaterEqual(window.ds_more.get_child().get_allocation().width,
-                                                window.ds_more.get_child().get_preferred_width().minimum_width)
+                        self.assertEqual(len(window.ds_overflow.get_children()), 8)
+                        label = window.ds_more.get_child()
+                        self.assertTrue(label.get_visible())
+                        self.assertGreater(label.get_allocation().width, 20)
+                        self.assertGreaterEqual(label.get_allocation().width,
+                                                label.get_preferred_width().minimum_width)
                     before = tuple(window.get_size())
                     for username in ('reader@example.test', '', 'Long identity ' * 30):
                         window._show_frontier_state({'controls': {'codex': {
-                            'signed_in': True, 'title': 'Verified', 'username': username}}})
+                            'signed_in': True, 'title': 'Verified', 'username': username,
+                        }}})
                         window.show_all()
-                        while Gtk.events_pending(): Gtk.main_iteration()
+                        while Gtk.events_pending():
+                            Gtk.main_iteration()
                         self.assertEqual(tuple(window.get_size()), before)
                         self.assertFalse(window.frontier_users['codex'].get_visible())
                     self.assertIsNone(window.child_pid)

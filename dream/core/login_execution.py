@@ -108,7 +108,8 @@ def login_supervised_command(argv: Sequence[str]) -> list[str]:
 
     Start it at once, from the calling thread, with its standard input, output and error on the slave end of a pty
     and start_new_session=True. `argv` is an absolute file and its fixed arguments. ExecutionRefused is raised when
-    this cannot be done safely; nothing has been started then.
+    this cannot be done safely; nothing has been started then. DeepSleep's terminals (dream/gui/deepsleep.py)
+    use this command. Bots execute Engine objects in their shared host and do not use it.
     """
     if sys.platform != 'linux':
         raise ExecutionRefused('the sign-in window currently requires Linux')

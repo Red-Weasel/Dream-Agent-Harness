@@ -58,9 +58,9 @@ async def test_saved_is_reported_after_markdown_and_session_commit(engine, monke
     original = longterm.write_markdown
     observed = []
 
-    def write(memory):
+    def write(memory, **kwargs):
         observed.append(save(engine)['state'])
-        return original(memory)
+        return original(memory, **kwargs)
 
     monkeypatch.setattr(longterm, 'write_markdown', write)
     summary = await engine.consolidate()
@@ -87,7 +87,7 @@ async def test_provider_failure_is_visible_and_retains_notes(engine):
 async def test_markdown_failure_cannot_report_saved(engine, monkeypatch):
     engine.backend = ScriptedBackend([Event('assistant_done', 'SUMMARY: Kept deployment instructions.')])
 
-    def fail(memory):
+    def fail(memory, **kwargs):
         raise OSError('fixture disk unavailable')
 
     monkeypatch.setattr(longterm, 'write_markdown', fail)

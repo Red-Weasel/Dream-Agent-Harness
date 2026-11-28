@@ -20,6 +20,7 @@ FIXTURES = (
     'tests/test_local_eval_skills_storage.py',
     'tests/test_local_eval_skills_races.py',
     'tests/test_local_eval_skill_order.py',
+    'tests/test_local_eval_setup_recovery.py',
 )
 SOURCES = ('dream/local_harness_eval.py', 'dream/harness_eval.py',
            'dream/eval_fixtures/harness_cases.json', 'dream/local_eval_catalog.py',
@@ -50,12 +51,13 @@ def test_named_local_fixture_gate_executes_exact_fixed_tests_and_pins_inputs(qua
         calls.append((argv, kwargs))
         assert {arg for arg in argv if arg.startswith('tests/')} == set(FIXTURES)
         assert kwargs['cwd'] == local_checkout and kwargs['timeout'] == 31
-        assert kwargs['check'] is False
+        assert kwargs['stdout'] == qualifier.subprocess.DEVNULL
+        assert kwargs['stderr'] == qualifier.subprocess.DEVNULL
         report = Path(next(arg.split('=', 1)[1] for arg in argv if arg.startswith('--junitxml=')))
         report.write_text('<testsuite tests="1" failures="0" errors="0" skipped="0">'
                          '<testcase classname="synthetic" name="local_contract"/></testsuite>')
         return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(qualifier.subprocess, 'run', fake_child)
+    monkeypatch.setattr(qualifier, '_run_fixture_process', fake_child)
     output = tmp_path/'report.json'
     assert qualifier.main(['--gate', 'local_fixture', '--gate', 'local_fixture',
         '--timeout', '31', '--output', str(output)]) == 0
@@ -152,7 +154,7 @@ def test_skipped_local_fixture_is_not_verified_or_live_and_does_not_publish_raw_
             '<testcase classname="synthetic" name="required"><skipped>' + marker + '</skipped>'
             '<system-out>' + marker + '</system-out></testcase></testsuite>')
         return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(qualifier.subprocess, 'run', fake_child)
+    monkeypatch.setattr(qualifier, '_run_fixture_process', fake_child)
     output = tmp_path/'report.json'
     assert qualifier.main(['--gate', 'local_fixture', '--output', str(output)]) == 1
     value = json.loads(output.read_text())

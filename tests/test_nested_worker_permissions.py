@@ -7,6 +7,7 @@ requests carry neither key, exactly as before. `/api/permission` answers as befo
 Scripted transports and an in-process ASGI client only: no engine, no model, no GPU.
 """
 import asyncio
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -113,34 +114,54 @@ async def test_the_leads_own_approval_carries_no_worker():
 
 def test_a_reconnecting_view_gets_the_waiting_worker_request_with_its_worker():
     from starlette.testclient import TestClient
+
+    def receive_json(ws):
+        async def receive():
+            return await asyncio.wait_for(ws._send_rx.receive(), timeout=3)
+        return json.loads(ws.portal.call(receive)['text'])
+
     srv = StudioServer(EventBus())
 
-    async def worker_asks():                       # a worker's tool call, in the worker's own context
-        token = _AGENT_ACTIVITY.set({"run_id": "r7", "agent": "builder", "phase": "subagent", "round": 1})
+    async def worker_asks():
+        token = _AGENT_ACTIVITY.set({'run_id': 'r7', 'agent': 'builder', 'phase': 'subagent', 'round': 1})
         try:
-            return await srv.request_permission("run_bash", {"command": "ls"}, "Run a command", CHOICES)
+            return await srv.request_permission('run_bash', {'command': 'ls'}, 'Run a command', CHOICES)
         finally:
             _AGENT_ACTIVITY.reset(token)
 
-    with TestClient(srv.app, base_url="http://127.0.0.1") as client:
+    with TestClient(srv.app, base_url='http://127.0.0.1') as client:
         pending = None
         try:
-            with client.websocket_connect(f"ws://127.0.0.1/ws?token={srv.token}") as ws:
-                assert ws.receive_json()["kind"] == "hello"
+            url = f'ws://127.0.0.1/ws?token={srv.token}'
+            with client.websocket_connect(url) as ws:
+                assert receive_json(ws)['kind'] == 'hello'
                 pending = client.portal.start_task_soon(worker_asks)
-                live = ws.receive_json()
-            assert live["kind"] == "permission" and live["data"]["run_id"] == "r7" and live["data"]["agent"] == "builder"
-            with client.websocket_connect(f"ws://127.0.0.1/ws?token={srv.token}&history=1") as ws:
-                assert ws.receive_json()["kind"] == "hello"
-                assert ws.receive_json()["kind"] == "history"
-                assert ws.receive_json() == live, "the waiting request is replayed as it was published"
-                reply = client.post("/api/permission", headers={"X-Dream-Token": srv.token},
-                                    json={"id": live["data"]["id"], "choice": "y"})
-                assert reply.status_code == 200 and pending.result(timeout=2) == "y"
-                assert ws.receive_json() == {"kind": "permission_done", "data": {"id": live["data"]["id"]}}
+                live = receive_json(ws)
+            seq = live['event_sequence']
+            identifier = live['data']['id']
+            assert type(seq) is int and seq > 0
+            assert isinstance(identifier, str) and identifier
+            request = {
+                'id': identifier, 'tool': 'run_bash', 'input': {'command': 'ls'},
+                'reason': 'Run a command', 'choices': CHOICES, 'run_id': 'r7', 'agent': 'builder',
+            }
+            assert live == {'kind': 'permission', 'data': request, 'event_sequence': seq}
+
+            with client.websocket_connect(url + '&history=1') as ws:
+                assert receive_json(ws)['kind'] == 'hello'
+                history = receive_json(ws)
+                assert history['kind'] == 'history' and history['data']['event_sequence'] == seq
+                assert receive_json(ws) == {'kind': 'permission', 'data': request}
+                reply = client.post('/api/permission', headers={'X-Dream-Token': srv.token},
+                                    json={'id': identifier, 'choice': 'y'})
+                assert reply.status_code == 200 and pending.result(timeout=2) == 'y'
+                done = receive_json(ws)
+                next_seq = done['event_sequence']
+                assert type(next_seq) is int and next_seq > seq
+                assert done == {'kind': 'permission_done', 'data': {'id': identifier}, 'event_sequence': next_seq}
         finally:
             if pending is not None and not pending.done():
-                pending.cancel()          # a failed assertion must not leave the portal waiting on the request
+                pending.cancel()
 
 
 def test_active_worker_reads_the_running_workers_context():

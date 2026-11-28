@@ -42,13 +42,14 @@ assert win.load_button.get_sensitive() and not win.unload_button.get_sensitive()
 
 asked = []
 win.onboarding.load_catalog = lambda: asked.append('catalog')
+win.onboarding.query = lambda *args: None
 win.load_button.clicked()
 drain()
 assert asked == ['catalog']
 assert win.onboarding.load_only and win.onboarding.headline.get_text() == 'Load a model'
 assert win.studio_stack.get_visible_child_name() == 'welcome'
 assert win.nav_buttons['home'].get_style_context().has_class('selected')
-assert not win.onboarding.council.get_visible()
+assert not win.onboarding.accounts.get_visible()
 
 loaded = []
 win.load_model = lambda request: loaded.append(request)       # the selector's button loads, it starts nothing
@@ -63,12 +64,14 @@ win.onboarding.fields = {}
 win.onboarding.launch()
 assert len(loaded) == 1 and loaded[0]['choice']['kind'] == 'local' and not win.launch_request
 
+win.connected = True
 win.navigate('chat')                                          # leaving without loading
-assert not win.onboarding.load_only and win.onboarding.headline.get_text() == 'Start a conversation'
+assert not win.onboarding.load_only and win.onboarding.headline.get_text() == 'Connect an agent'
 
-win.running = False                                           # no session: Load model waits for one
+win.running = False                                           # no session: the same local chooser is available
+win.connected = False
 win._show_engine_state()
-assert not win.load_button.get_sensitive() and 'Home' in win.load_button.get_tooltip_text()
+assert win.load_button.get_sensitive() and 'confirm' in win.load_button.get_tooltip_text()
 win.destroy()
 print('native engine controls ok')
 '''

@@ -13,6 +13,95 @@ from .base import Event
 from .cli_agent import CliAdapter
 
 
+_DIAGNOSTIC_LIMIT = 16_384
+_DIAGNOSTIC_MESSAGES = {
+    "unsupported_effort": "Antigravity rejected the effort option for this model; clear the effort setting or choose a model that supports it.",
+    "unsupported_model": "Antigravity rejected the selected model; run agy models and choose an available model ID.",
+    "auth_required": "Antigravity requires authentication; sign in with agy and retry.",
+    "quota_or_access": "Antigravity reported a quota or model-access restriction; check account quota and model access in agy before retrying.",
+    "native_permission": "Antigravity denied required actions; review native permissions in agy.",
+}
+
+
+def _diagnostic_lines(value: object) -> list[str]:
+    if isinstance(value, bytes):
+        value = value[-_DIAGNOSTIC_LIMIT:].decode("utf-8", "replace")
+    if not isinstance(value, str):
+        return []
+    return value[-_DIAGNOSTIC_LIMIT:].lower().splitlines()
+
+
+def _payload_diagnostics(payload: dict) -> list[str]:
+    """Read only diagnostic fields with fixed size, depth and traversal budgets."""
+    lines = []
+    remaining = _DIAGNOSTIC_LIMIT
+    visits = 32
+
+    def collect(value: object, depth: int = 0) -> None:
+        nonlocal remaining, visits
+        if remaining <= 0 or visits <= 0 or depth > 4:
+            return
+        visits -= 1
+        if isinstance(value, str):
+            chunk = value[-remaining:]
+            remaining -= len(chunk)
+            lines.extend(reversed(_diagnostic_lines(chunk)))
+        elif isinstance(value, dict):
+            for key in ("error", "message", "code", "details", "status"):
+                collect(value.get(key), depth + 1)
+        elif isinstance(value, list):
+            for item in value[:16]:
+                collect(item, depth + 1)
+
+    # Native error fields take precedence over response text or stderr warnings.
+    for key in ("error", "message", "details", "response", "status"):
+        collect(payload.get(key))
+    return lines
+
+
+def _diagnostic_category(line: str) -> str | None:
+    # Keep argument failures ahead of broad model/auth text on the same line.
+    rejection = r"(?:not supported|unsupported|unknown (?:option|argument)|unrecognized (?:option|argument)|invalid (?:value|effort))"
+    if re.search(r"\bunsupported_effort\b|--effort\b.{0,320}" + rejection + "|" + rejection + r".{0,320}--effort\b", line):
+        return "unsupported_effort"
+    if re.search(r"\bmodel_not_found\b|invalid model selection|(?:unknown|unsupported|invalid) model\b|\bmodel\b.{0,160}(?:not found|not supported|does not exist)", line):
+        return "unsupported_model"
+    if re.search(r"\bresource_exhausted\b|quota.{0,80}(?:exceeded|exhausted)|rate limit(?:ed| exceeded)|too many requests|(?:no|do not have|don't have).{0,40}access to (?:this |the )?model|model.{0,80}access denied", line):
+        return "quota_or_access"
+    if re.search(r"\bauth_required\b|not logged in(?:to)?\b|not authenticated|authentication[ _](?:required|failed)|sign[- ]in required|login required|\bunauthenticated\b|\binvalid_grant\b", line):
+        return "auth_required"
+    if re.search(r"\bpermission_denied\b", line) or denied_diagnostic(line.encode("utf-8")):
+        return "native_permission"
+    return None
+
+
+def classify_diagnostic(output: bytes | str = b"", *, payload: dict | None = None) -> dict[str, str] | None:
+    """Return fixed safe diagnostics, never native text, or None for unknowns.
+
+    Call stderr classification only on a failed/invalid native completion, since
+    startup warnings alone do not establish failure. Prefer explicit terminal
+    errors to stderr, and the latest recognized stderr line to earlier warnings.
+    This helper does not authorize actions, retry, or change account/model state.
+    """
+    category = None
+    if isinstance(payload, dict):
+        if payload.get("denied_actions"):
+            category = "native_permission"
+        elif payload.get("status") != "SUCCESS" or payload.get("error"):
+            for line in _payload_diagnostics(payload):
+                category = _diagnostic_category(line)
+                if category:
+                    break
+    if category is None:
+        for line in reversed(_diagnostic_lines(output)):
+            category = _diagnostic_category(line)
+            if category:
+                break
+    if category is None:
+        return None
+    return {"error_category": category, "error": _DIAGNOSTIC_MESSAGES[category]}
+
+
 def denied_diagnostic(output: bytes) -> bool:
     """Classify native soft-denial diagnostics without exposing stderr contents.
 
@@ -57,6 +146,8 @@ class AntigravityAdapter(CliAdapter):
         return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}", value) is not None
 
     def capture_session(self, obj: dict) -> str | None:
+        # DREAM-514: init comes before every step_update. The backend relies on that to stop and re-prime a
+        # turn that came back in a conversation other than the one it asked to continue.
         if obj.get("event") != "init":
             return None
         payload = obj.get("init")
@@ -136,12 +227,12 @@ class AntigravityAdapter(CliAdapter):
             if not isinstance(payload, dict):
                 payload = {}
             events = self._flush(state)
-            response = payload.get("response")
-            if not state.get("had_text") and isinstance(response, str) and response.strip():
-                events += [Event("text_delta", response), Event("assistant_done", response.strip())]
-                state["had_text"] = True
             failed = (payload.get("status") != "SUCCESS" or bool(payload.get("error"))
                       or bool(payload.get("denied_actions")))
+            response = payload.get("response")
+            if not failed and not state.get("had_text") and isinstance(response, str) and response.strip():
+                events += [Event("text_delta", response), Event("assistant_done", response.strip())]
+                state["had_text"] = True
             self._usage_session(payload.get("conversation_id"))
             usage, totals, reset = self._usage(payload.get("usage"))
             data = {"is_error": failed, "subtype": "error" if failed else "success",
@@ -150,9 +241,8 @@ class AntigravityAdapter(CliAdapter):
                     "provider_usage": totals, "provider_usage_scope": "session",
                     "usage_counter_reset": reset}
             if failed:
-                data["error"] = ("Antigravity denied required actions; review native permissions in agy."
-                                 if payload.get("denied_actions") else
-                                 "Antigravity returned an incomplete or failed terminal result; check sign-in and model access.")
+                data.update(classify_diagnostic(payload=payload) or {
+                    "error": "Antigravity returned an incomplete or failed terminal result; check sign-in and model access."})
             events.append(Event("result", data))
             return events
         if obj.get("event") != "step_update" or not isinstance(obj.get("step_update"), dict):

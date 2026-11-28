@@ -14,14 +14,11 @@ PREFERRED = ("codex", "xai", "anthropic")    # Codex, the Grok API, Claude: runn
 
 
 def default_runner(choices: list[dict]) -> dict | None:
-    """The first available of Codex, the Grok API, Claude, with its first listed model and effort 'high' when offered."""
+    """Suggest a provider only; the model picker discovers actual model and effort choices."""
     row = next((c for key in PREFERRED for c in choices if c["key"] == key and c.get("available")), None)
     if row is None:
         return None
-    model = next(iter(row.get("models") or []), None)
-    efforts = model["efforts"] if model else row.get("efforts") or []
-    return {"provider": row["key"], "model": model["id"] if model else None,
-            "effort": "high" if "high" in efforts else None}
+    return {"provider": row["key"], "model": None, "effort": None}
 
 
 def _choices() -> list[dict]:

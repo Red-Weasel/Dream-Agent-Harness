@@ -3,6 +3,9 @@
   'use strict';
   if(!COMPANION) return;
   const root=document.documentElement, $=id=>document.getElementById(id);
+  const query=new URLSearchParams(location.search);
+  let startup=query.get('startup')==='1';
+  root.dataset.startup=String(startup);
   let sessionGeneration=0,sessionKey='';
   let classic=false; try{classic=localStorage.getItem('dream.presentation')==='classic';}catch{}
   if(new URLSearchParams(location.search).get('design')==='classic') classic=true;
@@ -17,13 +20,14 @@
   const nav=el('nav',null,{id:'dream-nav','aria-label':'Workspace'});
   const brand=el('div',null,{class:'dream-nav-brand'});
   const brandText=el('div','DREAM');brandText.append(el('small','Build · Explore · Align'));
-  brand.append(el('img',null,{src:'/assets/dream-mark.svg',alt:'',width:'44',height:'44'}),brandText);nav.append(brand);
-  const views=[['home','◉','Home'],['chat','◌','Chat'],['nested','▦','Nested Dream'],['deepsleep','✦','DeepSleep'],['council','◎','Council'],['studio','◇','Artifacts'],['projects','▱','Projects'],['optimizer','✎','Prompt Optimizer'],['skills','✧','Skills'],['memory','▧','Lucid Control'],['files','▤','Files'],['sleepwalk','☾','Sleepwalk'],['settings','⚙','Settings']];
+  brand.append(el('img',null,{src:'/assets/dream-app-icon.png',alt:'',width:'44',height:'44'}),brandText);nav.append(brand);
+  const views=[['home','◉','Home'],['chat','◌','Chat'],['agents','❖','Agents'],['nested','▦','Lucid Dream'],['deepsleep','✦','Factory'],['studio','◇','Artifacts'],['projects','▱','Projects'],['skills','✧','Skills'],['memory','▧','Memories'],['files','▤','Files'],['sleepwalk','☾','Sleepwalk'],['artex','◈','ARTEX'],['settings','⚙','Settings']];
   const toggles=[['understand','⌬','Understand']];   // panels beside the chat: switches, not pages
   for(const [view,icon,label] of views){const b=button('',()=>navigate(view),'dream-nav-'+view);b.title=label;b.setAttribute('aria-label','Go to '+label);b.append(el('i',icon,{'aria-hidden':'true'}),el('span',label));nav.append(b);}
   // Below a divider, panels that open beside the chat: switches, not places (owner, 2026-09-28).
   nav.append(el('div',null,{class:'dream-nav-divider',role:'separator'}));
   for(const [view,icon,label] of toggles){const b=button('',()=>navigate(view),'dream-nav-'+view);b.className='dream-nav-toggle';b.title=label+': show or hide it beside the chat';b.setAttribute('aria-label',label+' panel');b.setAttribute('aria-pressed','false');b.append(el('i',icon,{'aria-hidden':'true'}),el('span',label));nav.append(b);}
+  {const sandman=window.DreamSandman?.railToggle();if(sandman)nav.append(sandman);}   // Auto Sandman, directly under Understand (DREAM-739)
   const frontiers=el('div',null,{id:'dream-frontiers','aria-label':'Frontier models'});
   for(const [key,label] of [['anthropic','Claude'],['grok','Grok'],['antigravity','Gemini'],['codex','Codex']]){
     const row=el('div',null,{class:'dream-frontier-row'});
@@ -40,8 +44,10 @@
       const pill=$('dream-frontier-'+key);if(!pill)continue;
       pill.disabled=state.enabled===false;pill.title=state.title;
       pill.dataset.accountStatus=state.signed_in===true?'signed_in':(state.status||'unknown');
+      // DREAM-684: its own Factory terminal is working. A separate fact: the status above stays the sign-in.
+      if(state.terminal===true)pill.dataset.accountTerminal='working';else delete pill.dataset.accountTerminal;
       const label=pill.querySelector('.dream-account-label').textContent;
-      const statusLabel=state.signed_in===true?'signed in':state.status==='signed_out'?'signed out':state.status==='unavailable'?'CLI unavailable':'account unverified';
+      const statusLabel=state.terminal===true?'working in its Factory terminal':event.detail?.statusReadFailed?'account status could not be refreshed':state.signed_in===true?'signed in':state.status==='signed_out'?'signed out':state.status==='unavailable'?'CLI unavailable':'account unverified';
       pill.setAttribute('aria-label','Sign in to '+label+' · '+statusLabel);
       const identity=$('dream-account-'+key);identity.textContent='';identity.hidden=true;
       if(state.signed_in===true&&state.username)pill.title+=' · '+String(state.username).slice(0,200);
@@ -52,15 +58,12 @@
   document.body.prepend(nav);$('dream-command-open').setAttribute('aria-label','Command palette');
   window.DreamFrontiers?.refresh();
   const welcome=$('studio-interactions-empty');
-  welcome.innerHTML='<div class="dream-welcome-copy"><span class="dream-eyebrow">Welcome to Dream</span><h2>Your ideas.<br>A higher state.</h2><p>A place to think, build, and create.<br>Your models. Your workspace.</p><div class="dream-welcome-actions"></div></div>';
-  for(const [label,draft] of [['Research','Help me research '],['Build','Help me build '],['Create','Help me create ']]){
-    welcome.querySelector('.dream-welcome-actions').append(button(label,()=>{const input=$('input');if(!input.value)input.value=draft;input.dispatchEvent(new Event('input',{bubbles:true}));input.focus();}));
-  }
+  welcome.innerHTML="<div class=\"dream-welcome-copy\"><h2>Whats the Dream</h2></div>";
   $('input').placeholder='Type / for skills and commands — or ask Dream…';
   const workbar=el('div',null,{id:'dream-workbar','aria-label':'Current workspace and model'});
   const workspace=button('Workspace unreported',()=>{workspace.classList.toggle('full-path');workspace.textContent=workspace.classList.contains('full-path')?workspace.title:shortWorkspace();},'dream-workspace');
   let performanceSupported=false;
-  const effort=button('Effort · unreported',()=>{$(performanceSupported?'dream-controls-open':'dream-council-open').click();},'dream-effort');
+  const effort=button('Effort · unreported',()=>{$('dream-controls-open')?.click();},'dream-effort');
   effort.title='Adjust supported reasoning settings; provider handoffs apply between turns';
   // Whether this session sends images to the model, and why (DREAM-093): a model that cannot see should not be the
   // last to say so. Click opens Controls, where the session's vision setting lives.
@@ -76,14 +79,26 @@
   function toolLayout(){utilityMenu.open=!narrowTools.matches;}
   narrowTools.addEventListener('change',toolLayout);toolLayout();
   utilityMenu.addEventListener('keydown',e=>{if(e.key==='Escape'&&narrowTools.matches){e.preventDefault();utilityMenu.open=false;utilityMenu.querySelector('summary').focus();}});
-  workbar.append(workspace,effort,vision,context,utilityMenu);utilityNav.after(workbar);
-  const home=el('section',null,{id:'dream-home','aria-label':'Dream Home'});home.hidden=true;
-  home.innerHTML='<div class="dream-hero"><div class="dream-hero-copy"><span class="dream-eyebrow">Welcome to Dream</span><h1>Your ideas<br>have a <em>higher state.</em></h1><p>Your models. Your workspace.<br>A place to think, build, and create.</p><div class="dream-actions"></div></div></div><div class="dream-home-grid"><section class="dream-home-card"><h2>YOUR WORKSPACE</h2><p id="dream-home-path">Workspace unreported</p><p id="dream-home-session"></p><div id="dream-home-project"></div></section><section class="dream-home-card"><h2>RECENT WORK</h2><div id="dream-recovery">Open Home to read saved run records.</div></section></div>';
-  home.querySelector('.dream-actions').append(button('Resume work →',()=>navigate('chat'),'dream-resume'),button('Open project',()=>navigate('projects')));
-  home.querySelector('#dream-home-project').append(button('Browse files',()=>navigate('projects')));
+  const optimize=button('Optimize prompt',()=>window.PromptOptimizer?.show(),'dream-optimize-open');
+  optimize.title='Shape a request in the side drawer';
+  workbar.append(workspace,effort,vision,context,optimize,utilityMenu);utilityNav.after(workbar);
+  const homeController=window.DreamHome.create({navigate});
+  const home=homeController.element;
   document.querySelector('.split').append(home);
+  const startupChat=el('div',null,{id:'dream-startup-chat'});
+  startupChat.append(el('span','Connect an agent to send your first message.'),button('Choose an agent',()=>homeController.setup('setup')));
+  document.querySelector('body>footer').append(startupChat);
+  function startupState(){
+    startup=query.get('startup')==='1'||window.DREAM_SESSION?.startup_only===true;
+    root.dataset.startup=String(startup);startupChat.hidden=!startup;
+    // Before a connection, show the same Chat scene with one useful next action.
+    // The helper has no prompt route, and this form cannot pretend to send one.
+    $('input').disabled=startup;$('send').disabled=startup;
+    for(const [view] of views){const item=$('dream-nav-'+view);if(item)item.disabled=startup&&!['home','chat','settings'].includes(view);}
+  }
+  startupState();
   const inspector=el('aside',null,{id:'dream-inspector','aria-label':'Session context'});inspector.hidden=true;
-  inspector.append(button('Close context',()=>{inspector.hidden=true;context.focus();}),el('h2','Session context'),el('p','Not yet observed',{id:'dream-observed'}),el('dl',null,{id:'dream-facts'}),el('h2','Recent failed tools'),el('div',null,{id:'dream-failures'}),el('h2','Environment readiness'),el('p','Not yet observed',{id:'dream-environment'}),el('h2','Pinned context'),el('div',null,{id:'dream-pins'}),el('h2','Memory saving'),el('p','No save status reported',{id:'dream-memory-state'}),el('h2','Council activity'),el('div',null,{id:'dream-council-activity'}),button('Detailed controls',()=>$('dream-controls-open').click()),button('Quiet / atmospheric',()=>{root.dataset.atmosphere=root.dataset.atmosphere==='quiet'?'full':'quiet';savePreference('atmosphere',root.dataset.atmosphere);}),button('Use classic presentation',()=>presentation(false)));
+  inspector.append(button('Close context',()=>{inspector.hidden=true;context.focus();}),el('h2','Session context'),el('p','Not yet observed',{id:'dream-observed'}),el('dl',null,{id:'dream-facts'}),el('h2','Recent failed tools'),el('div',null,{id:'dream-failures'}),el('h2','Environment readiness'),el('p','Not yet observed',{id:'dream-environment'}),el('h2','Pinned context'),el('div',null,{id:'dream-pins'}),el('h2','Memory saving'),el('p','No save status reported',{id:'dream-memory-state'}),button('Detailed controls',()=>$('dream-controls-open').click()),button('Quiet / atmospheric',()=>{root.dataset.atmosphere=root.dataset.atmosphere==='quiet'?'full':'quiet';savePreference('atmosphere',root.dataset.atmosphere);}),button('Use classic presentation',()=>presentation(false)));
   const displayOptions=el('fieldset',null,{class:'dream-display-options'});displayOptions.append(el('legend','Presentation'));
   const densityLabel=el('label','Spacing'),density=el('select',null,{'aria-label':'Workspace spacing'});
   for(const [value,label] of [['comfortable','Comfortable'],['compact','Compact']])density.append(el('option',label,{value}));
@@ -94,17 +109,18 @@
   document.querySelector('.split').append(inspector);
   const palette=el('dialog',null,{id:'dream-palette','aria-label':'Command palette'});
   palette.append(el('input',null,{id:'dream-command-search',type:'search',placeholder:'Go to…','aria-label':'Find a destination'}),el('div',null,{id:'dream-command-list'}),button('Close',()=>palette.close()));document.body.append(palette);
-  function commands(){const q=$('dream-command-search').value.toLowerCase();$('dream-command-list').replaceChildren(...views.filter(v=>v[2].toLowerCase().includes(q)).map(v=>button(v[2],()=>{palette.close();navigate(v[0]);})));}
+  function commands(){const q=$('dream-command-search').value.toLowerCase();$('dream-command-list').replaceChildren(...[...views,['optimizer','✎','Optimize prompt']].filter(v=>v[2].toLowerCase().includes(q)).map(v=>button(v[2],()=>{palette.close();navigate(v[0]);})));}
   $('dream-command-search').oninput=commands;commands();
   $('dream-command-open').onclick=()=>{palette.showModal();$('dream-command-search').focus();};
   document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();palette.showModal();$('dream-command-search').focus();}if(e.key==='Escape'&&!inspector.hidden){inspector.hidden=true;context.focus();}});
   const destinations={chat:'studio-interactions',studio:'studio-preview',projects:'studio-project',skills:'studio-skills',settings:'dream-controls-open'};
   function navigate(view){
-    if(!views.some(v=>v[0]===view)&&!toggles.some(v=>v[0]===view))return;
-    if(view==='settings'||view==='council'){
-      window.dispatchEvent(new CustomEvent('dream:'+view+'-open',{detail:{source:'dream-nav-'+view}}));
-      return;
+    if(new URLSearchParams(location.search).get('settings-only')==='1'&&view!=='settings'){
+      window.webkit?.messageHandlers?.dreamSettingsClose?.postMessage('close');return;
     }
+    if(startup&&!['home','chat','settings'].includes(view))return;
+    if(view==='optimizer'){window.PromptOptimizer?.show();return;}
+    if(!views.some(v=>v[0]===view)&&!toggles.some(v=>v[0]===view))return;
     if(view==='understand'){if(root.dataset.dreamView==='nested'){window.DreamUnderstand?.toggle();return;}   // in the Nested view it is the right-hand pane's Map (DREAM-243)
       window.DreamLibrary?.hide();window.PromptOptimizer?.hide(false);root.classList.remove('dream-expanded');home.hidden=true;inspector.hidden=true;root.dataset.dreamView='chat';$('studio-interactions')?.click();window.DreamUnderstand?.toggle();return;}   // a dock beside the chat, not a page (DREAM-087)
     window.DreamLibrary?.hide();
@@ -112,21 +128,29 @@
     root.classList.remove('dream-expanded');
     document.querySelectorAll('dialog[open]').forEach(dialog=>dialog.close());
     if(view==='chat'||view==='studio')inspector.hidden=true;
+    if(view==='settings'&&root.dataset.dreamView!=='settings')previousSettingsView=root.dataset.dreamView||'chat';
     root.dataset.dreamView=view;home.hidden=view!=='home';
     nav.querySelectorAll('[aria-current]').forEach(n=>n.removeAttribute('aria-current'));$('dream-nav-'+view)?.setAttribute('aria-current','page');
-    if(view==='optimizer'){inspector.hidden=true;$('studio-interactions')?.click();window.PromptOptimizer?.show();}
-    else if(view==='home'){inspector.hidden=true;loadHome();}
+    if(view==='home'){inspector.hidden=true;homeController.refresh();}
     else if(view==='memory'){inspector.hidden=true;window.DreamLibrary?.show('memory');}
     else if(view==='files'){inspector.hidden=true;window.DreamLibrary?.show('files');}
+    else if(view==='settings')window.dispatchEvent(new CustomEvent('dream:settings-open',{detail:{source:'workspace'}}));
     else if(destinations[view])$(destinations[view])?.click();
   }
+  let previousSettingsView='chat';
+  window.DreamWorkspace={navigate};
+  window.addEventListener('dream:settings-visible',()=>{
+    if(root.dataset.dreamView==='settings')return;
+    previousSettingsView=root.dataset.dreamView||'chat';
+    window.DreamLibrary?.hide();window.PromptOptimizer?.hide(false);window.DreamToolsDock?.close();
+    home.hidden=true;inspector.hidden=true;root.classList.remove('dream-expanded');root.dataset.dreamView='settings';
+  });
+  window.addEventListener('dream:settings-close',()=>{if(root.dataset.dreamView==='settings')navigate(previousSettingsView==='settings'?'chat':previousSettingsView);});
   let pendingNative=null;
-  window.addEventListener('dream:navigate',e=>{if(!window.DREAM_SESSION){pendingNative=e.detail;return;}if(e.detail?.session_id&&e.detail.session_id===window.DREAM_SESSION?.session_id)navigate(e.detail.view);});
-  window.addEventListener('dream:session',()=>{const key=[window.DREAM_SESSION?.session_id,window.DREAM_SESSION?.workspace].join('|');if(key!==sessionKey){sessionKey=key;sessionGeneration++;}environmentLoaded=false;if(pendingNative?.session_id && pendingNative.session_id===window.DREAM_SESSION?.session_id)navigate(pendingNative.view);pendingNative=null;workspace.title=window.DREAM_SESSION.workspace||'Workspace unreported';workspace.textContent=shortWorkspace();effort.textContent='Effort · '+(Object.hasOwn(window.DREAM_SESSION,'reasoning_effort')?(window.DREAM_SESSION.reasoning_effort||'provider default'):'unreported');showVision();$('dream-home-path').textContent=workspace.title;$('dream-home-session').textContent=window.DREAM_SESSION.session_id||'Session identity unreported';});
+  window.addEventListener('dream:navigate',e=>{if(!window.DREAM_SESSION){pendingNative=e.detail;return;}if((e.detail?.session_id&&e.detail.session_id===window.DREAM_SESSION?.session_id)||(startup&&e.detail?.startup===true))navigate(e.detail.view);});
+  window.addEventListener('dream:session',()=>{const key=[window.DREAM_SESSION?.session_id,window.DREAM_SESSION?.workspace].join('|');if(key!==sessionKey){sessionKey=key;sessionGeneration++;}environmentLoaded=false;if(pendingNative?.session_id && pendingNative.session_id===window.DREAM_SESSION?.session_id)navigate(pendingNative.view);pendingNative=null;workspace.title=window.DREAM_SESSION.workspace||'Workspace unreported';workspace.textContent=shortWorkspace();effort.textContent='Effort · '+(Object.hasOwn(window.DREAM_SESSION,'reasoning_effort')?(window.DREAM_SESSION.reasoning_effort||'provider default'):'unreported');showVision();startupState();});
   function shortWorkspace(){return (window.DREAM_SESSION?.workspace||'Workspace unreported').replace(/[\\/]+$/,'').split(/[\\/]/).pop();}
   async function read(path){const generation=sessionGeneration;const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),8000);try{const response=await fetch(path,{headers:{'X-Dream-Token':TOKEN},cache:'no-store',signal:controller.signal});const data=await response.json();if(generation!==sessionGeneration){const stale=new Error('Workspace changed while loading.');stale.stale=true;throw stale;}if(!response.ok)throw new Error(data.error||'Unavailable ('+response.status+')');return data;}finally{clearTimeout(timer);}}
-  let homeLoading=false;
-  async function loadHome(){if(homeLoading)return;homeLoading=true;try{const data=await read('/api/project/recovery');const box=$('dream-recovery');box.replaceChildren();if(!data.runs?.length)box.append(el('p',data.message||'No saved runs in this workspace.'));for(const run of (data.runs||[]).slice(0,10)){const p=el('p',[run.run_id,run.state||run.status||'Outcome unreported'].filter(Boolean).join(' · '));box.append(p);}box.append(button('Inspect saved runs',()=>navigate('projects')));}catch(e){if(e.stale)return;$('dream-recovery').textContent=e.message;}finally{homeLoading=false;}}
   let environmentLoaded=false;
   async function environment(){if(environmentLoaded)return;environmentLoaded=true;try{const [media,project]=await Promise.all([read('/api/media/status'),read('/api/project/manifest')]);$('dream-environment').textContent='Media status · observed '+new Date().toLocaleTimeString()+' · ffmpeg '+(media.renderer?.ffmpeg?'found':'not found')+' · ffprobe '+(media.renderer?.ffprobe?'found':'not found')+' · Blender '+(media.blender?.available?'found':'not found')+' · Cycles '+(media.blender?.cycles?'reported':'unverified')+' · headless render '+(media.blender?.headless_render||'unverified')+'. '+(media.blender?.note||'Blender qualification unreported');$('dream-pins').replaceChildren(...(project.pins||[]).slice(0,12).map(p=>el('p',p.label||p.path||p.text||p.id)));if(!$('dream-pins').children.length)$('dream-pins').append(el('p','No pinned context reported.'));}catch(e){if(e.stale)return;$('dream-environment').textContent=e.message;environmentLoaded=false;}}
   window.addEventListener('dream:media-state',e=>{const d=e.detail;$('dream-output-evidence').textContent=d.state==='error'?'Preview reported media error '+String(d.error||'unknown')+' · open the file externally or inspect the source':d.state==='timeupdate'?'Preview reported playback at '+d.time.toFixed(1)+'s · visual review unreported':'Preview reported '+d.state+' · visual review unreported';});
@@ -161,10 +185,8 @@
     // The Artifacts tab (the view id stays 'studio') shows its viewer for a show, not its list (DREAM-235).
     window.DreamLibrary?.hide();home.hidden=true;root.dataset.dreamView='studio';document.body.classList.remove('art-home');nav.querySelectorAll('[aria-current]').forEach(n=>n.removeAttribute('aria-current'));$('dream-nav-studio').setAttribute('aria-current','page');evidence();
   });
-  const councilTasks=new Map();
-  window.addEventListener('dream:council-activity',e=>{const row=e.detail;if(!row||typeof row.task_id!=='string')return;councilTasks.set(row.task_id,row);if(councilTasks.size>32)councilTasks.delete(councilTasks.keys().next().value);$('dream-council-activity').replaceChildren(...[...councilTasks.values()].slice(-8).map(r=>el('p',[r.member,r.model,r.state,r.ownership,r.observed_at,r.detail].filter(Boolean).join(' · '))));});
-  window.addEventListener('dream:project-reset',()=>{mirrorBroughtStudio=false;sessionGeneration++;environmentLoaded=false;councilTasks.clear();$('dream-council-activity').replaceChildren(el('p','No Council work events in this session.'));$('dream-pins').replaceChildren();$('dream-facts').replaceChildren();$('dream-environment').textContent='Not yet observed';$('dream-output-evidence').textContent='Output not selected';});
-  $('dream-council-activity').append(el('p','No Council work events in this loaded session.'));
+  window.addEventListener('dream:project-reset',()=>{mirrorBroughtStudio=false;sessionGeneration++;environmentLoaded=false;$('dream-pins').replaceChildren();$('dream-facts').replaceChildren();$('dream-environment').textContent='Not yet observed';$('dream-output-evidence').textContent='Output not selected';});
+
   for(const [id,view] of [['studio-interactions','chat'],['studio-preview','studio']])$(id).addEventListener('click',()=>{window.DreamLibrary?.hide();home.hidden=true;root.dataset.dreamView=view;nav.querySelectorAll('[aria-current]').forEach(n=>n.removeAttribute('aria-current'));$('dream-nav-'+view).setAttribute('aria-current','page');});
   // Navigation marks the current page, independently of the conversation drawer.
   function syncDestination() {
@@ -178,11 +200,15 @@
       if(current)item.setAttribute('aria-current','page');else item.removeAttribute('aria-current');
     }
   }
-  new MutationObserver(syncDestination).observe(root,{attributes:true,attributeFilter:['data-dream-view','class']});
+  let notifiedView='';
+  function notifyDestination(){syncDestination();const view=root.dataset.dreamView;if(view!==notifiedView){notifiedView=view;window.dispatchEvent(new CustomEvent('dream:view',{detail:{view}}));}}
+  new MutationObserver(notifyDestination).observe(root,{attributes:true,attributeFilter:['data-dream-view','class']});
   window.addEventListener('dream:drawer',syncDestination);
   syncDestination();
   const restore=button('Dream design',()=>presentation(true),'dream-restore-design');document.querySelector('header').append(restore);
   function presentation(on){if(on)utilityMenu.append(utilityNav);else utilityAnchor.after(utilityNav);window.DreamLibrary?.hide();root.classList.toggle('dream-design',on);root.classList.remove('dream-expanded');for(const n of [nav,workbar,output])n.hidden=!on;home.hidden=true;inspector.hidden=true;restore.hidden=on;try{localStorage.setItem('dream.presentation',on?'dream':'classic');}catch{}}
   $('dream-controls').addEventListener('close',refresh);
-  navigate('chat');presentation(!classic);refresh();
+  presentation(!classic);
+  navigate(query.get('settings-only')==='1'?'settings':startup&&['home','chat','settings'].includes(query.get('view'))?query.get('view'):startup?'home':'chat');
+  refresh();
 })();

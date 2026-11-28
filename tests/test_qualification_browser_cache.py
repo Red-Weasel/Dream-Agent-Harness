@@ -41,6 +41,6 @@ def test_qualifier_shares_only_browser_binary_binding_with_isolated_child(tmp_pa
         report = Path(next(arg.split('=', 1)[1] for arg in argv if arg.startswith('--junitxml=')))
         report.write_text('<testsuite tests="1"><testcase name="fixture"/></testsuite>')
         return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(qualifier.subprocess, 'run', fixture)
+    monkeypatch.setattr(qualifier, '_run_fixture_process', fixture)
     assert qualifier.run_gate('context', timeout=23)['status'] == 'verified'
     assert len(calls) == 1

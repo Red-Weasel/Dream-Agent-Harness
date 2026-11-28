@@ -25,7 +25,7 @@ def _png(path, w=8, h=8, rgb=(255, 0, 255)):
 def test_see_returns_image_content(tmp_path):
     p = tmp_path / "pic.png"
     _png(p)
-    result = asyncio.run(vision.see.handler({"path": str(p)}))
+    result = asyncio.run(vision.view_image.handler({"path": str(p)}))
     blocks = result["content"]
     img = [b for b in blocks if b["type"] == "image"]
     assert img and img[0]["mimeType"] == "image/png"
@@ -33,12 +33,12 @@ def test_see_returns_image_content(tmp_path):
 
 
 def test_see_missing_file():
-    result = asyncio.run(vision.see.handler({"path": "/nope/does-not-exist.png"}))
+    result = asyncio.run(vision.view_image.handler({"path": "/nope/does-not-exist.png"}))
     assert result.get("is_error") is True
 
 
 def test_see_unsupported_type(tmp_path):
     p = tmp_path / "note.txt"
     p.write_text("not an image")
-    result = asyncio.run(vision.see.handler({"path": str(p)}))
+    result = asyncio.run(vision.view_image.handler({"path": str(p)}))
     assert result.get("is_error") is True

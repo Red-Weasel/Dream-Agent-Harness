@@ -57,7 +57,8 @@ def test_unavailable_adapter_cannot_claim_mode_applied():
 
 async def test_runtime_action_requires_mode_and_supported_backend():
     from dream.tui.app import App
-    app = SimpleNamespace(engine=SimpleNamespace(backend=SimpleNamespace()))
+    from app_standin import app_standin
+    app = app_standin(engine=SimpleNamespace(backend=SimpleNamespace()))
     with pytest.raises(ValueError, match="unavailable"):
         await App._runtime_control(app, {"action": "performance", "mode": "quick"})
 
@@ -70,7 +71,8 @@ async def test_runtime_action_applies_only_explicit_session_selection():
         choice.select(name)
         return choice.status()
 
-    app = SimpleNamespace(engine=SimpleNamespace(backend=SimpleNamespace(set_performance_mode=select)))
+    from app_standin import app_standin
+    app = app_standin(engine=SimpleNamespace(backend=SimpleNamespace(set_performance_mode=select)))
     result = await App._runtime_control(app, {"action": "performance", "mode": "quick"})
     assert result["current"] == "quick"
     assert result["effective"] == {"output_tokens": 2048, "reasoning_effort": "low"}

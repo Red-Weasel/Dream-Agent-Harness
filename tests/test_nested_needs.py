@@ -298,7 +298,7 @@ async def test_a_failed_or_stopped_worker_offers_a_retry_through_the_composer(st
         retry = first.get_by_role('button', name='Ask the orchestrator to retry writer', exact=True)
         await expect(retry).to_have_count(1)
         # during the turn it steers the orchestrator, like the composer
-        await expect(page.locator('#nd-send')).to_have_text('Steer')
+        await expect(page.locator('#send')).to_have_text('Steer')
         await retry.click()
         await expect(page.locator('#nd-status')).to_contain_text('next model request')
         assert [t for t, _, _ in s.steers] == [f"Please retry the writer worker; it failed: {ENDINGS['failed']}"]
@@ -307,11 +307,11 @@ async def test_a_failed_or_stopped_worker_offers_a_retry_through_the_composer(st
         # between turns it is a message to the orchestrator
         s.srv.bus.publish(Event('result', {}))
         s.srv.bus.publish(Event('turn_end', {}))
-        await expect(page.locator('#nd-send')).to_have_text('Send')
+        await expect(page.locator('#send')).to_have_text('Send')
         await second.get_by_role('button', name='Ask the orchestrator to retry writer', exact=True).click()
         await expect(page.locator('#nd-status')).to_have_text('Sent to the orchestrator.')
         assert s.prompts == [f"Please retry the writer worker; it was stopped: {ENDINGS['interrupted']}"]
-        await expect(page.locator('#nd-compose')).to_have_value('')                  # the composer's own words untouched
+        await expect(page.locator('#input')).to_have_value('')                  # the composer's own words untouched
         # the drawer's detail offers it for the failed worker, not for the finished one
         await page.locator('.nd-pips .nd-pip[data-run-id="r-2"]').click()
         detail = page.locator('#nd-detail')
@@ -333,9 +333,9 @@ async def test_at_a_short_height_the_stack_gives_way_before_the_composer(studio)
             permission(s, f'p-{i}', 'r-1' if i else None)
         await expect(page.locator('#nd-stack .nd-ask')).to_have_count(3)
         orch = page.locator('.nd-orch')
-        await expect(page.locator('#nd-foot')).to_be_attached()                      # P12's footer (frontend B), under the composer
+        await expect(page.locator('#cw-dock')).to_be_attached()                      # P12's footer (frontend B), under the composer
         b = await orch.evaluate("""e => { const r = s => e.querySelector(s).getBoundingClientRect();
-            return {compose: r('#nd-compose').bottom, send: r('#nd-send').bottom, footer: r('#nd-foot').bottom, inner: innerHeight,
+            return {compose: r('#input').bottom, send: r('#send').bottom, footer: r('#cw-dock').bottom, inner: innerHeight,
                     head: r('#nd-needs-h').bottom, sec: r('#nd-needs-sec').bottom}; }""")
         assert b['compose'] <= b['inner'] and b['send'] <= b['inner'] and b['footer'] <= b['inner'], b
         assert b['head'] <= b['sec'] + 0.5, b                                          # its heading stays in sight

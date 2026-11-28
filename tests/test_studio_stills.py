@@ -27,7 +27,7 @@ from dream.tools import context as tool_context, mirror, studio
 from dream.tools.context import ToolContext, set_context, set_studio
 from dream.tools.native import run_bash
 from dream.tools.studio import save_screenshot, show_html
-from dream.tools.vision import see
+from dream.tools.vision import view_image
 
 UI = Path(__file__).parent.parent / "dream" / "gui" / "static"
 SHOTS = Path(os.environ.get("DREAM_STUDIO_SHOTS") or "/nonexistent")
@@ -116,12 +116,12 @@ async def test_the_real_pane_follows_renders_labels_stills_and_opens_the_page_in
             await expect(page.locator("#artbody .stilltag")).to_have_count(0)
 
             # the model looks at its capture with `see`: the owner sees the same still
-            res = await see.handler({"path": "shots/cap.png"})
+            res = await view_image.handler({"path": "shots/cap.png"})
             assert "the user's Studio pane shows cap.png too" in res["content"][-1]["text"]
             await expect(tag).to_have_text("Still image: shots/cap.png")
 
             # the model renders with its own script (the live session's way): the newest capture shows
-            async def render(command, context_, *, timeout, max_output):
+            async def render(command, context_, *, timeout, max_output, keep_tail):
                 for i in (1, 2, 3):
                     target = ws / "review" / "terrain-sea" / f"{i:02d}.png"
                     target.parent.mkdir(parents=True, exist_ok=True)

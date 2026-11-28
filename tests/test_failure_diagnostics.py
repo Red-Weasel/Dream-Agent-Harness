@@ -16,6 +16,16 @@ from dream.telemetry.turn import TurnTiming
     ('error', 'Connection reset PRIVATE', 'provider_connection'),
     ('result', {'is_error': True, 'error': 'PRIVATE'}, 'unknown'),
     ('result', {'subtype': 'interrupted'}, 'interrupted'),
+    # DREAM-667: the engine's own names for two ordinary endings, never 'unknown'
+    ('result', {'is_error': True, 'subtype': 'verification_findings', 'error': 'PRIVATE'}, 'review'),
+    ('result', {'is_error': True, 'subtype': 'verification_unverified'}, 'review'),
+    ('result', {'is_error': True, 'subtype': 'length'}, 'incomplete'),
+    ('result', {'is_error': True, 'subtype': 'empty_reply'}, 'incomplete'),
+    ('result', {'is_error': True, 'subtype': 'repetition'}, 'incomplete'),
+    ('result', {'is_error': True, 'subtype': 'content_filter'}, 'incomplete'),
+    ('result', {'is_error': True, 'subtype': 'delivery_failed'}, 'unknown'),
+    ('error', 'Response incomplete (length); no collected tool calls ran. Send new instructions to continue. PRIVATE', 'incomplete'),
+    ('result', {'is_error': True, 'subtype': ['verification_findings']}, 'unknown'),
 ])
 def test_failure_signal_is_actionable_and_content_free(kind, data, expected):
     timing = TurnTiming()

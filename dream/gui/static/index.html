@@ -165,6 +165,7 @@ button:disabled{opacity:.35;cursor:default}
 /* The project's plan (update_plan): a one-line strip left of the prompt box (#88); its phases open in a popover above it; stale after 30 minutes without an update (#89). */
 #plan-panel{position:relative;flex:0 1 auto;min-width:0;max-width:45%;padding-bottom:5px;font:12.5px/1.5 var(--sans, sans-serif);color:var(--fg)}
 /* The summary breaks only between its two parts ("Plan · phase 3 of 6 · 5/14 steps" and "updated 2 h 22 min ago"): when a wider font leaves no room for both on one line (DejaVu Sans needs 369 px where Noto Sans needs 340; 45 % of the composer at 1000 px is 361), the age takes a second line whole instead of being cut (DREAM-150). */
+.plan-gate{margin-left:8px;font-size:11px;color:var(--dim);white-space:nowrap}.plan-gate.passed{color:var(--ok)}.plan-gate.failed{color:var(--err)}
 #plan-panel summary{cursor:pointer;color:var(--dim);overflow:hidden;text-overflow:ellipsis}
 #plan-panel summary>span{white-space:nowrap}
 #plan-panel summary:hover,#plan-panel[open] summary{color:var(--fg)}
@@ -292,7 +293,7 @@ main::-webkit-scrollbar-thumb,.tool pre::-webkit-scrollbar-thumb{background:var(
 #artbody iframe{width:100%;height:100%;border:0;display:block}
 #artbody pre{margin:0;padding:14px;font:12px/1.6 var(--mono);color:var(--fg);white-space:pre-wrap;
   word-break:break-word}
-#artbody.image, .companion #artbody.image{display:flex;align-items:center;justify-content:center;background:#111}
+#artbody.image, .companion #artbody.image{display:flex;align-items:center;justify-content:center;background:#010101}
 #artbody.image img{max-width:100%;max-height:100%;object-fit:contain}
 /* DREAM-111: a still is labelled as one, in a strip above the picture (never over it), with
    the way back to the live page */
@@ -308,7 +309,7 @@ main::-webkit-scrollbar-thumb,.tool pre::-webkit-scrollbar-thumb{background:var(
 /* a report, a media player and the file card (DREAM-236) */
 #artbody.report, .companion #artbody.report{background:var(--bg);color:var(--fg)}
 .artdoc{max-width:720px;margin:0 auto;padding:28px 24px 48px;font:15px/1.7 var(--sans)}
-#artbody.media, .companion #artbody.media{display:flex;align-items:center;justify-content:center;background:#111}
+#artbody.media, .companion #artbody.media{display:flex;align-items:center;justify-content:center;background:#010101}
 #artbody.media video{max-width:100%;max-height:100%;min-width:min(100%,360px)}   /* a tiny clip still has usable controls */
 #artbody.media audio{width:min(92%,520px)}
 #artbody.file, .companion #artbody.file{display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);padding:24px}
@@ -325,6 +326,22 @@ main::-webkit-scrollbar-thumb,.tool pre::-webkit-scrollbar-thumb{background:var(
 .artfile .go{box-sizing:border-box;display:block;text-align:center;text-decoration:none;cursor:pointer;padding:6px 14px;
   border-radius:999px;border:1px solid var(--line);background:var(--bg2);color:var(--fg);font:500 12px/1.4 var(--sans)}
 .artfile .go:hover{border-color:var(--violet)}
+/* a document's pages, drawn on this computer as pictures (DREAM-431), and a text or data file */
+#artbody.pages, .companion #artbody.pages{background:#3b3f47;color:#e8eaf0}
+.artpages{display:flex;flex-direction:column;align-items:center;gap:14px;padding:16px 12px 28px}
+.artpages figure{margin:0;width:min(100%,980px)}
+.artpages img{display:block;width:100%;height:auto;background:#fff;box-shadow:0 1px 6px rgba(0,0,0,.45)}
+.artpages figcaption{margin-top:5px;text-align:center;font:11px var(--mono);color:#b9bdc8}
+.artpages figure.bad img{visibility:hidden}
+.artpages figure.bad figcaption{color:#ffb4a6}
+.artpages .more, .pages-wait{margin:0;padding:18px 12px;text-align:center;font:13px/1.5 var(--sans);color:#d8dbe3}
+#artbody.sheet, .companion #artbody.sheet{background:var(--bg);color:var(--fg)}
+table.artsheet{border-collapse:collapse;font:12px/1.45 var(--mono);margin:0}
+table.artsheet th, table.artsheet td{border:1px solid var(--line);padding:3px 9px;text-align:left;vertical-align:top;
+  white-space:pre;max-width:420px;overflow:hidden;text-overflow:ellipsis}
+table.artsheet thead th{position:sticky;top:0;background:var(--bg2);color:var(--fg);font-weight:600}
+table.artsheet td.n{color:var(--faint);text-align:right}
+#artpanel[data-kind=text] #artpoint{display:none}
 .artfollow{display:flex;align-items:center;gap:5px;font:10px var(--mono);color:var(--dim);cursor:pointer;
   white-space:nowrap;padding:0 4px}
 .artfollow input{margin:0;accent-color:var(--accent,#7c6cf0)}
@@ -406,10 +423,13 @@ main::-webkit-scrollbar-thumb,.tool pre::-webkit-scrollbar-thumb{background:var(
 <link rel="stylesheet" href="/assets/companion.css">
 <link rel="stylesheet" href="/assets/attachments.css">
 <link rel="stylesheet" href="/assets/controls.css">
-<link rel="stylesheet" href="/assets/council.css">
+
 <link rel="stylesheet" href="/assets/turn-timing.css">
 <script src="/assets/turn-timing.js"></script>
 <link rel="stylesheet" href="/assets/feed.css">
+<link rel="stylesheet" href="/assets/activity-icons.css">
+<script src="/assets/activity-icons.js"></script>
+<script src="/assets/activity-states.js"></script>
 <script src="/assets/feed.js"></script>
 </head>
 <body>
@@ -506,7 +526,7 @@ let companion = null;
 const $ = id => document.getElementById(id);
 const stream = $('stream'), main = $('main');
 const feed = DreamFeed.mount(stream);
-let replayingHistory = false, working = false, sending = false;
+let replayingHistory = false, working = false, sending = false, workRevision = 0;
 let socket, current = null, thinking = null, tools = new Map(), nTool = 0, nMsg = 0, retry = 0, replayOnConnect = false;
 let writing = null;   // the tool call being written, shown live and then replaced by its card
 let turnReply = null; // this turn's reply (.msg.dream) while nothing but text followed it: where "Stopped" and the turn's numbers go
@@ -693,9 +713,7 @@ function paintReply(reply, live){
 }
 // Every Copy button: a code block's copies exactly its code, a message's its source text (a reply's markdown as the
 // model wrote it); "Copied" for two seconds, and a refusal said as one.
-document.addEventListener('click', async e => {
-  const button = e.target.closest?.('.codecopy, .msg-copy');
-  if(!button) return;
+async function copyFrom(button){
   const code = button.classList.contains('msg-copy') ? button.closest('.msg')._raw
     : button.closest('.codeblock').querySelector('pre code').textContent;
   let copied = false;
@@ -712,7 +730,23 @@ document.addEventListener('click', async e => {
   say(copied ? 'Copied' : 'Copy failed');
   clearTimeout(button._reset);
   button._reset = setTimeout(() => say('Copy'), 2000);
+}
+document.addEventListener('click', e => {
+  const button = e.target.closest?.('.codecopy, .msg-copy');
+  if(button) copyFrom(button);
 });
+// DREAM-648: a streaming reply can scroll the button away between the press and the release; the browser then
+// sends no click. A press released where it was made still counts; one dragged away still cancels.
+let copyPress = null;
+document.addEventListener('pointerdown', e => {
+  const button = e.button === 0 ? e.target.closest?.('.codecopy, .msg-copy') : null;
+  copyPress = button ? {button, x: e.clientX, y: e.clientY} : null;
+}, true);
+document.addEventListener('pointerup', e => {
+  const press = copyPress; copyPress = null;
+  if(!press || !press.button.isConnected || e.target.closest?.('.codecopy, .msg-copy') === press.button) return;   // a click follows
+  if(Math.abs(e.clientX - press.x) <= 4 && Math.abs(e.clientY - press.y) <= 4) copyFrom(press.button);
+}, true);
 
 // The view follows the stream only while the reader is at its end (DREAM-230). Moving back through the feed stops
 // it at once, however little; reaching the end resumes it, and so does coming back down to within 120 px of it.
@@ -840,7 +874,7 @@ function retryButton(owner){
   const b = footButton('msg-retry', 'Try again', 'Send your message again as a new turn');
   b.onclick = async () => {
     b.disabled = true;
-    if(!await postPrompt(owner.text, owner.attachments, 'queue', undefined, readTwice)) b.disabled = false;
+    if(!await postPrompt(owner.text, owner.attachments, 'queue', undefined, readTwiceNow())) b.disabled = false;
   };
   return b;
 }
@@ -873,11 +907,16 @@ function endTurn(){
     if(!replayingHistory) try{ scanForArtifacts(current.raw, current.seq); }catch(e){ console.error(e); }
     current = null;
   }
-  thinking = null; scroll();
+  feed.finishThinking(thinking); thinking = null; scroll();
 }
 
 /* ---------- event handling ---------------------------------------------- */
+let workspaceEventSequence = 0;
 function handle(m){
+  if(!replayingHistory && Number.isSafeInteger(m.event_sequence)){
+    if(m.event_sequence <= workspaceEventSequence)return;
+    workspaceEventSequence=m.event_sequence;
+  }
   window.dispatchEvent(new CustomEvent('dream:event', {detail:{m, replay:replayingHistory}}));   // other views (Nested Dream) rebuild their state from the same events, live and on replay (DREAM-188)
   // A server event can arrive after the reader moves but before the browser's
   // queued scroll event. Capture that movement before adding more content.
@@ -893,6 +932,8 @@ function handle(m){
       try{ artifactEvent(m.data, replayingHistory); }catch(e){ console.error(e); }
       break;
     }
+    case 'preview_links_changed':
+      updatePageLink(); window.dispatchEvent(new Event('dream:artifacts')); break;
     case 'project_view_reset': {
       artifacts.clear(); artOpen = null; artVerIdx = 0;
       closeArtifactFrame(); panel.classList.remove('open');
@@ -901,6 +942,7 @@ function handle(m){
       break;
     }
     case 'history': {
+      if(Number.isSafeInteger(m.data?.event_sequence))workspaceEventSequence=m.data.event_sequence;
       const liveSteeringTarget = steeringTarget;
       replayingHistory = true; endTurn(); current = null; turnReply = null; turn = null; ownerPending = null; thinking = null; tools.clear(); feed.reset(); nTool = 0; nMsg = 0;
       stream.querySelectorAll('.msg,.tool,.think,.sys,.permission-card,.turn-timing').forEach(el => el.remove());
@@ -923,6 +965,12 @@ function handle(m){
       const said = String((wrapped ? wrapped.text : m.data) || ''), again = said.indexOf(READ_AGAIN);
       const shown = again >= 0 ? said.slice(0, again) : said, bubble = block('you','You');
       bubble.textContent = shown;
+      // DREAM-446: the attached files as chips, pictures as thumbnails; the bubble's words stay the same.
+      const filesMark = '\n\nAttached files: ', filesAt = shown.lastIndexOf(filesMark);
+      if(filesAt >= 0 && typeof draftAttachments.sentRow === 'function'){
+        bubble.textContent = shown.slice(0, filesAt + filesMark.length);
+        bubble.append(draftAttachments.sentRow(shown.slice(filesAt + filesMark.length).split(', ')));
+      }
       copyRow(bubble.parentElement, shown, 'Copy this message');
       const dreams = wrapped && typeof wrapped.origin === 'string' && wrapped.origin.startsWith('dream:');
       if(dreams && wrapped.note) sysline(`${dreamNote(wrapped.origin)}, not from you: ${wrapped.note}`, 'dream-note');
@@ -943,10 +991,26 @@ function handle(m){
       turnReply = null; busy(false); break;
     }
     case 'steering': steeringNotice(m.data); break;
-    case 'steering_ready': steeringTarget = m.data; break;
+    case 'steering_ready': steeringTarget = m.data;
+      // DREAM-765: from now Send hands a message over mid-turn; the separate Steer button goes.
+      if($('send')) $('send').textContent = working && !liveFirst() ? 'Queue' : 'Send';
+      if($('steer')) $('steer').hidden = !working || liveFirst();
+      break;
     case 'permission': renderPermission(m.data); break;
     case 'permission_done': finishPermission(m.data?.id); break;
     case 'council_activity': window.dispatchEvent(new CustomEvent('dream:council-activity',{detail:m.data})); break;
+    case 'automation': window.dispatchEvent(new CustomEvent('dream:automation',{detail:m.data})); break;
+    case 'workspace_synchronized': {
+      if(m.data?.session_id!==window.DREAM_SESSION?.session_id)break;
+      window.DreamWorkspaceVisibility?.setSynchronized(true);
+      $('dot').className='dot';$('stat').textContent=working?'Working':'Ready';
+      companion?.connection(true);window.DreamWorkspaceVisibility?.setConnected(true);
+      break;
+    }
+    case 'workspace_checkpoint': {
+      if(m.data?.error)sysline(m.data.error,'error');
+      break;
+    }
     case 'hello': {
       const s = m.data || {};
       steeringTarget = s.steering_target || null;
@@ -958,17 +1022,20 @@ function handle(m){
         s.session_id && `<span>${esc(s.session_id)}</span>`,
       ].filter(Boolean).join('');
       companion?.session(s);
+      if(s.workspace_session_id&&document.documentElement.dataset.workspaceSynchronized!=='true')window.DreamWorkspaceVisibility?.setSynchronized(false);
       loadPresets();
       break;
     }
     case 'text_delta': {
-      thinking = null;
+      feed.finishThinking(thinking); thinking = null;
       if(!current){ current = {el: block('dream','Dream'), raw: '', seq: ++nMsg}; turnReply = current.el.parentElement; companion?.writing?.(); }
       current.raw += m.data;
       paintSoon();
       break;
     }
     case 'tool_preview': {
+      // An explicit empty preview discards a rejected generation, never a completed tool receipt.
+      if(m.data === '') { if(writing) { writing.remove(); writing = null; } break; }
       // MachX streams a tool call's text while the model writes it, so a long
       // write_file is visible instead of silent. Display only: the card that
       // replaces this comes from tool_use, and nothing here is replayed.
@@ -994,6 +1061,10 @@ function handle(m){
       break;
     }
     case 'stats': perf(m.data); break;
+    case 'model_identity': {   // DREAM-640: the provider's own name for the model that answered
+      if(window.DREAM_SESSION && m.data && typeof m.data==='object') companion?.session({...window.DREAM_SESSION, model_identity:m.data});
+      break;
+    }
     case 'plan': renderPlan(m.data); break;
     case 'assistant_done': endTurn(); break;
     case 'tool_use': {
@@ -1099,9 +1170,9 @@ function handle(m){
       break;
     }
     case 'system': sysline(String(m.data ?? '')); break;
-    case 'error':  clearWriting(); sysline(String(m.data ?? ''), 'error'); if(turn) turn.failed = true; busy(false); break;
+    case 'error':  clearWriting(); feed.finishThinking(thinking); thinking = null; finishTools('No result reported'); sysline(String(m.data ?? ''), 'error'); if(turn) turn.failed = true; busy(false); break;
     case 'result': {
-      endTurn(); busy(false);
+      endTurn(); finishTools('No result reported'); busy(false);
       if(!replayingHistory && turnFiles.size){
         // What this turn changed on disk, in one line (the terminal already tallies it).
         const list = [...turnFiles].map(([p, how]) => `${how} ${p.split('/').slice(-2).join('/')}`);
@@ -1131,6 +1202,10 @@ function handle(m){
           if(!sent) more.disabled = false;
         };
         notice.appendChild(more); stream.appendChild(notice); scroll();
+      } else if(m.data?.subtype === 'verification_unverified') {
+        sysline('Artifact preserved. Visual review is unverified. ' +
+          (m.data.delivery_review?.summary || 'Review could not run; check Vision and endpoint image support.'), 'error');
+        if(turn) turn.failed = true;
       } else if(m.data?.is_error) {
         sysline('The turn did not complete successfully. Review the reported error and partial results before retrying.', 'error');
         if(turn) turn.failed = true;
@@ -1149,7 +1224,7 @@ function handle(m){
 }
 
 function finishTools(label){
-  for(const el of tools.values()){ el.querySelector('.badge').textContent = label; el.classList.add('incomplete'); }
+  for(const el of tools.values()) feed.finishTool(el, label);
   tools.clear();
 }
 
@@ -1169,6 +1244,12 @@ document.addEventListener('click', e => {
   syncReadTwice();
 });
 window.syncReadTwice = syncReadTwice;
+// DREAM-652: a remembered "on" is applied only while a Read ×2 switch is on screen (this page's pill, or a view's
+// mirror of it). The chat window shows none, and a setting nobody can see or change must not act.
+function readTwiceNow(){
+  return readTwice && ['read-twice', 'nd-read-twice'].some(id => { const n = $(id); return !!n && n.offsetParent !== null; });
+}
+window.DreamReadTwice = readTwiceNow;
 setTimeout(syncReadTwice, 0);
 // Handoff (DREAM-113; Fresh start until DREAM-175): this conversation becomes a short handoff now, between turns
 // only. The button and /handoff (or the old /fresh) ask the same route; Dream refuses while a turn or queued input runs, and this line says why.
@@ -1186,6 +1267,7 @@ document.addEventListener('click', e => { if(e.target.closest?.('#fresh-start'))
 // Skill presets (DREAM-170/171): the select chooses the preset NEW sessions start with, with what it costs. One source
 // of truth, /api/presets, shared with the Skills workspace; each tells the other through a dream:presets event.
 let presetState = null;
+let presetGeneration = 0, presetSaving = false;
 async function presetFetch(body){
   const r = await fetch('/api/presets', body ? {method:'POST', headers:{'Content-Type':'application/json','X-Dream-Token':TOKEN}, body: JSON.stringify(body)}
                                             : {headers:{'X-Dream-Token':TOKEN}, cache:'no-store'});
@@ -1194,23 +1276,33 @@ async function presetFetch(body){
   return data;
 }
 async function loadPresets(){
-  const sel = $('preset-select'); if(!sel) return;
+  const sel = $('preset-select'); if(!sel || presetSaving) return;
+  const generation = ++presetGeneration;
   try{
-    presetState = await presetFetch();
+    const state = await presetFetch();
+    if(generation !== presetGeneration) return;
+    presetState = state;
     sel.replaceChildren(...presetState.presets.map(p => new Option(p.name, p.name, false, p.name === presetState.active)));
     const c = presetState.presets.find(p => p.name === sel.value)?.cost;
     sel.title = $('preset-cost').textContent = presetState.error || ((c ? `${c.skills} skills · ${c.tools} tools · ~${(c.tokens / 1000).toFixed(1)}K tokens` : '')
       + (sel.value === presetState.session ? '' : ' · new sessions'));
-  }catch(e){ $('preset-cost').textContent = 'Presets unavailable: ' + e.message; }
+  }catch(e){ if(generation === presetGeneration) $('preset-cost').textContent = 'Presets unavailable: ' + e.message; }
 }
 document.addEventListener('change', async e => {
-  if(e.target.id !== 'preset-select' || !presetState) return;
+  if(e.target.id !== 'preset-select' || !presetState || presetSaving) return;
+  const sel = e.target, requested = sel.value;
+  // Reads started before this mutation cannot replace its confirmed snapshot.
+  // Events during the write are covered by the mandatory refresh afterward.
+  presetSaving = true;
+  ++presetGeneration;
+  sel.disabled = true;
   try{
-    await presetFetch({op:'use', preset:e.target.value, sha256:presetState.sha256});
-    sysline(`Skill preset ${e.target.value} applies to new sessions (New chat or /new).`);
+    presetState = await presetFetch({op:'use', preset:requested, sha256:presetState.sha256});
+    sel.value = presetState.active;
+    sysline(`Skill preset ${presetState.active} applies to new sessions (New chat or /new).`);
     window.dispatchEvent(new CustomEvent('dream:presets', {detail:'composer'}));
-  }catch(err){ sysline(err.message, 'error'); }
-  loadPresets();
+  }catch(err){ sel.value = presetState.active; sysline(err.message, 'error'); }
+  finally{ presetSaving = false; await loadPresets(); sel.disabled = false; }
 });
 window.addEventListener('dream:presets', e => { if(e.detail !== 'composer') loadPresets(); });
 // The project's phased plan (update_plan): a one-line strip left of the prompt box, collapsed by default, the
@@ -1236,7 +1328,7 @@ function renderPlan(plan){
   el.replaceChildren();
   const head = document.createElement('summary'), lead = document.createElement('span');
   lead.textContent = 'Plan · ' + (current < 0 ? `all ${phases.length} phases done` : `phase ${current + 1} of ${phases.length}`)
-    + ` · ${done}/${steps.length} steps`;
+    + ` · ${done}/${steps.length} steps` + (plan.gated ? ' · gated' : '');
   head.append(lead);
   head.title = `Plan${plan.title ? ': ' + plan.title : ''}` + (current < 0 ? '' : ` — ${phases[current].name}`);
   planUpdatedAt = Number(plan.updated_at) > 0 ? Number(plan.updated_at) * 1000 : 0;
@@ -1246,6 +1338,13 @@ function renderPlan(plan){
   phases.forEach((p, i) => {
     const li = document.createElement('li'); li.className = 'plan-phase ' + p.status;
     const name = document.createElement('div'); name.innerHTML = '<span class="dot"></span>'; name.append(p.name);
+    // DREAM-782: a gated build's phase shows where its gate stands (the verifier's verdict, not the model's word)
+    const GATE = {open: 'gate: not checked', checking: 'gate: being checked', passed: 'gate: passed',
+                  failed: 'gate: failed, being fixed'};
+    if(plan.gated && Object.hasOwn(GATE, p.gate)){
+      const gate = document.createElement('span'); gate.className = 'plan-gate ' + p.gate; gate.textContent = GATE[p.gate];
+      name.append(gate);
+    }
     li.append(name);
     if(i === current || p.status === 'in_progress'){
       const ul = document.createElement('ul');
@@ -1281,24 +1380,33 @@ function perf(s){
   }
   $('perf').textContent = parts.join(' · ');
 }
-function busy(on){ working = on; if($('fresh-start')) $('fresh-start').disabled = on; if($('send')) $('send').textContent = on ? 'Queue' : 'Send'; if($('steer')) $('steer').hidden = !on; if($('stop')) $('stop').hidden = !on; $('dot').className = 'dot ' + (on ? 'busy' : (socket && socket.readyState===1 ? 'on':'off'));
+function busy(on){ working = on; workRevision++; if($('fresh-start')) $('fresh-start').disabled = on; if($('send')) $('send').textContent = on && !liveFirst() ? 'Queue' : 'Send'; if($('steer')) $('steer').hidden = !on || liveFirst(); if($('stop')) $('stop').hidden = !on; $('dot').className = 'dot ' + (on ? 'busy' : (socket && socket.readyState===1 ? 'on':'off'));
   $('stat').textContent = on ? 'working' : (socket && socket.readyState===1 ? 'live' : 'offline');
   companion?.status(on);
+  document.documentElement.dataset.dreamWorking = String(!!on);
+  window.dispatchEvent(new CustomEvent('dream:work-state', {detail:{working:!!on}}));
 }
 
 /* ---------- transport ---------------------------------------------------- */
-let reconnectTimer;
+let reconnectTimer, reconnectLabelTimer;
 function connect(){
   clearTimeout(reconnectTimer);
   if(socket && socket.readyState < 2) return;
-  socket = new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?token=${encodeURIComponent(TOKEN)}&history=1`);
-  socket.onopen = () => { retry = 0; replayOnConnect = true; busy(false); setFollow(true); companion?.connection(true); };
-  socket.onmessage = e => { try{ handle(JSON.parse(e.data)); }catch(err){ console.error(err); } };
-  socket.onclose = () => {
-    busy(false); $('dot').className='dot off'; $('stat').textContent='reconnecting';
+  const connection = new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?token=${encodeURIComponent(TOKEN)}&history=1`);socket=connection;
+  connection.onopen = () => { if(socket!==connection)return;retry = 0; replayOnConnect = true; busy(false); setFollow(true); clearTimeout(reconnectLabelTimer);
+    if(window.DREAM_SESSION?.workspace_session_id){$('stat').textContent='Synchronizing';window.DreamWorkspaceVisibility?.setSynchronized(false);}else companion?.connection(true); };
+  connection.onmessage = e => { if(socket!==connection)return;try{ handle(JSON.parse(e.data)); }catch(err){ console.error(err); } };
+  connection.onclose = () => {
+    if(socket!==connection)return;
+    busy(false); $('dot').className='dot off';
+    // DREAM-501: a brief/benign socket drop (tab backgrounded, page-server churn) is not a real outage --
+    // the conversation keeps running server-side. Debounce the "reconnecting" label so a quick rejoin never flashes it.
+    clearTimeout(reconnectLabelTimer);
+    reconnectLabelTimer = setTimeout(() => { if(!(socket && socket.readyState===1)) $('stat').textContent='reconnecting'; }, 2500);
     // The terminal session outlives this page; back off and rejoin it.
     retry = Math.min(retry + 1, 6);
     companion?.connection(false);
+    if(window.DREAM_SESSION?.workspace_session_id)window.DreamWorkspaceVisibility?.setSynchronized(false);
     reconnectTimer = setTimeout(connect, 250 * 2 ** retry);
   };
 }
@@ -1308,37 +1416,70 @@ const input = $('input'), send = $('send');
 let steeringDraft = null, steeringTarget = null, steeringSnapshot = [];
 // Whose note a prompt Dream wrote itself is, by its origin (core/turn_origin.py): shown as Dream's, never as the owner's.
 function dreamNote(origin){
-  return {'dream:progress_guard': "Dream's progress-guard note", 'dream:guided': "Dream's guided-task note"}[origin]
+  return {'dream:progress_guard': "Dream's progress-guard note", 'dream:guided': "Dream's guided-task note", 'dream:scheduled': "Dream's scheduled task", 'dream:goal': "Dream's goal continuation", 'dream:agent': "A helper agent's correction", 'dream:continue': "Dream's follow-through note", 'dream:length': "Dream's continuation note"}[origin]
     || "Dream's own note";
+}
+// DREAM-447: a Claude conversation takes a message while it works and reads it at its next step, so there the
+// message box sends live by default (as Claude Code does) instead of holding the message until the turn ends.
+function liveFirst(){
+  const session = window.DREAM_SESSION || {};
+  // DREAM-765: and every turn that said it takes messages (steering_ready): Codex, Grok, Gemini, a local model.
+  return working && ((session.provider === 'anthropic' && !session.shared_signin) || !!steeringTarget);
 }
 function steeringNotice(receipt){
   if(!receipt || typeof receipt.status !== 'string') return;
+  if(typeof receipt.say === 'string' && receipt.say){   // the backend's own plain words for this receipt
+    const who = receipt.origin ? dreamNote(receipt.origin) + ', not from you: ' : '';
+    sysline(who + receipt.say, receipt.origin ? 'dream-note' : 'login-receipt');
+    return;
+  }
   // A note Dream wrote itself (the progress guard's) travels the owner's steering path; its receipt names its
   // origin, and the pane shows it as Dream's, never as a correction the owner sent.
   if(typeof receipt.origin === 'string' && receipt.origin.startsWith('dream:')){
-    const said = {pending:'saved; it goes with the next model request after current tools finish.',
-      included:'added to the next request context; it has not yet been sent.',
-      submitted:'sent with a model request.',
-      retained:'retained without a confirmed submission; there is nothing for you to resubmit.'}[receipt.status];
-    const who = dreamNote(receipt.origin);
-    if(said) sysline(`${who}, not from you: ${said}` + (receipt.warning ? ' ' + receipt.warning : ''), 'dream-note');
+    // DREAM-500: the owner asked NOT to clutter the chat with injection status, and to see WHAT gets injected.
+    // Show the actual injected text once -- when it is actually sent to the model -- not the staging chatter.
+    if(receipt.status === 'submitted' && typeof receipt.text === 'string' && receipt.text){
+      const body = receipt.text.length > 600 ? receipt.text.slice(0, 600) + '…' : receipt.text;
+      sysline(`${dreamNote(receipt.origin)} (added to the model, not from you): ${body}` + (receipt.warning ? ' ' + receipt.warning : ''), 'dream-note');
+    }
     return;
   }
   const messages = {pending:'Correction saved; waiting for the next model request after current tools finish.',
     included:'Correction added to the next request context; it has not yet been sent.',
     submitted:'Correction sent with a model request. This does not confirm that the model followed it.',
     retained:'Correction retained without a confirmed submission. Inspect the saved session, receipt and existing effects before resubmitting.',
-    queued_after_turn:'This agent or run does not support live steering. Message queued after the active turn or run.'};
+    queued_after_turn:'This could not be handed over mid-turn. It is queued and will be read as soon as the current turn ends.'};
   if(messages[receipt.status]) sysline(messages[receipt.status] + (receipt.warning ? ' ' + receipt.warning : '') +
     (receipt.status === 'retained' && receipt.recovery_path ? ' Receipt: ' + receipt.recovery_path : ''));
 }
-function grow(){ input.style.height='auto'; input.style.height=Math.min(input.scrollHeight,190)+'px'; }
+function grow(){
+  const visible = main.clientHeight > 0;
+  if(visible) syncFeedPosition(); // Capture any pending reader scroll before changing the layout.
+  const top = main.scrollTop, follow = followingFeed;
+  input.style.height='auto'; input.style.height=Math.min(input.scrollHeight,190)+'px';
+  if(!visible) return;
+  // Measuring an expanded draft briefly shrinks it, enlarging the feed and
+  // clamping its scroll position. That is layout movement, not a reader scroll.
+  if(follow) toLatest();
+  else {
+    main.scrollTop = top;
+    lastScrollTop = main.scrollTop; lastScrollHeight = main.scrollHeight;
+    syncLatest();
+  }
+}
 // The draft restore (attachments.js) sizes the box while the page is still loading, before its last stylesheets
 // apply: a page loaded at a phone width kept a two-line empty box. Size it again once everything has loaded.
 addEventListener('load', grow);
 async function submit(delivery = 'queue'){
   const typed = input.value.trim(), fileIds = draftAttachments.ids();
   if((!typed && !fileIds.length) || sending) return;
+  const liveSend = delivery === 'queue' && liveFirst() && !typed.startsWith('/')
+    && !(window.DreamBench && /(?:^|\s)@(claude|gemini|grok|codex)\b/i.test(typed));
+  if(liveSend) delivery = 'steer';
+  if(delivery === 'queue' && window.DreamBench && /(?:^|\s)@(claude|gemini|grok|codex)\b/i.test(typed)){
+    if(fileIds.length){ sysline('Bench tasks share chat and tool-result excerpts. Keep these attachments in the main draft, or remove them before using a provider mention.', 'error'); return; }
+    await window.DreamBench.consumeMention(typed); return;
+  }
   if(['/handoff', '/fresh'].includes(typed.toLowerCase()) && !fileIds.length && delivery === 'queue'){
     input.value = ''; grow(); freshStart(); return;   // the control's route, never a message to the model
   }
@@ -1357,42 +1498,112 @@ async function submit(delivery = 'queue'){
     draftAttachments.render(); draftAttachments.save();
     return;
   }
-  if(!draftAttachments.ready()){ sysline('Finish uploading, retry, or remove failed attachments before sending.', 'error'); return; }
+  if(!draftAttachments.ready()){ sysline(draftAttachments.blocker() || 'A file above the message box needs attention before sending.', 'error'); return; }
   sending = true; draftAttachments.render();
   const savedInput = input.value, savedMention = mention;
+  const submittedDraft = draftAttachments.captureSubmission();
+  // DREAM-443: saving the draft first is a courtesy, never a gate. A draft that cannot be saved says so on its own
+  // status line; the message the owner pressed Send on still goes, after at most a short wait for the save.
+  if(window.DREAM_SESSION?.workspace_session_id){
+    try{ await Promise.race([window.DreamDraftPersistence.flush(), new Promise(resolve => setTimeout(resolve, 1500))]); }catch(e){}
+  }
   const text = mention ? mentionBlock(mention) + '\n' + typed : typed;
   const fingerprint = JSON.stringify([text, fileIds]);
   if(delivery === 'steer' && steeringDraft?.fingerprint !== fingerprint)
-    steeringDraft = {fingerprint, id:crypto.randomUUID().replaceAll('-', ''), target:steeringTarget};
+    steeringDraft = {fingerprint, id:crypto.randomUUID().replaceAll('-', ''), target:liveSend && !steeringTarget ? undefined : steeringTarget};
   const sent = await postPrompt(text, fileIds, delivery, delivery === 'steer' ? steeringDraft : undefined,
-                               delivery === 'queue' && readTwice);
+                               delivery === 'queue' && readTwiceNow());
   sending = false;
   if(sent){
-    if(input.value === savedInput) input.value = '';
+    draftAttachments.acknowledgeSubmission(submittedDraft);
     if(mention === savedMention) clearMention();
-    draftAttachments.sent(fileIds); grow(); companion?.submitted();
+    grow(); companion?.submitted();
     steeringDraft = null;
   } else { companion?.compose(); draftAttachments.render(); }
   draftAttachments.save();
 }
 // The one place this page speaks to Dream in the user's name: their typed message,
 // or a card's button he pressed. Nothing a page or widget does reaches here.
+let workspaceSendReceipt = null;
 async function postPrompt(text, attachments = [], delivery = 'queue', steering, twice = false){
+  if(RECOVERY_COMMAND.test(text)) return recoveryCommand(text, attachments, delivery);
+  if(/^\/btw(?:\s|$)/i.test(text)){
+    if(window.DreamQuickTools)return window.DreamQuickTools.askBtw(text.slice(4).trim(),attachments,delivery);
+    return false;
+  }
+  if(/^\/checkup\s*$/i.test(text)&&window.DreamQuickTools){
+    return window.DreamQuickTools.openCheckup(attachments,delivery);
+  }
   const wasWorking = working;
   busy(true);
+  const submittedRevision = workRevision;
+  // A terminal or progress event received while HTTP is pending owns newer state.
+  const restoreWork = () => { if(workRevision === submittedRevision) busy(wasWorking); };
   if(delivery === 'queue') pendingPost = {text, attachments};   // "Try again" on this message sends its files too
   // The artifact open in the panel (DREAM-233): Dream tells the model which file "it" is, under the owner's words.
   const openArt = artOpen && artifacts.get(artOpen);
+  const managed=window.DREAM_SESSION?.workspace_session_id,owner=window.DREAM_SESSION;
+  let workspaceEnvelope={};
+  if(managed){
+    const fingerprint=JSON.stringify([managed,owner.session_id,text,attachments,delivery,steering,twice,openArt?.id||null]);
+    const key='dream-pending-send:'+managed;
+    if(!workspaceSendReceipt){try{workspaceSendReceipt=JSON.parse(localStorage.getItem(key)||'null');}catch(_){}}
+    if(workspaceSendReceipt?.fingerprint!==fingerprint)workspaceSendReceipt={fingerprint,id:crypto.randomUUID().replaceAll('-','')};
+    try{localStorage.setItem(key,JSON.stringify(workspaceSendReceipt));}catch(_){sysline('Send receipt could not be saved. Inspect the conversation before retrying a lost response.','error');}
+    workspaceEnvelope={command_id:workspaceSendReceipt.id,workspace_session_id:managed,session_id:owner.session_id,workspace:owner.workspace};
+  }
   try{
     const r = await fetch('/api/prompt', {method:'POST',
       headers:{'Content-Type':'application/json','X-Dream-Token':TOKEN},
-      body: JSON.stringify({prompt:text, attachments, ...(twice ? {read_twice:true} : {}), ...(openArt && openArt.id && !openArt.old ? {artifact: openArt.id} : {}),
+      body: JSON.stringify({prompt:text, attachments,...workspaceEnvelope, ...(twice ? {read_twice:true} : {}), ...(openArt && openArt.id && !openArt.old ? {artifact: openArt.id} : {}),
         ...(delivery === 'steer' ? {delivery, steering_id:steering.id, steering_target:steering.target} : {})})});
-    if(!r.ok) { const data = await r.json().catch(() => ({})); sysline(data.error || `Could not send (HTTP ${r.status})`,'error'); busy(wasWorking); return false; }
+    if(!r.ok) { const data = await r.json().catch(() => ({}));
+      if(managed&&!data.outcome_unknown&&r.status<500){workspaceSendReceipt=null;try{localStorage.removeItem('dream-pending-send:'+managed);}catch(_){}}
+      sysline(data.error || `Could not send (HTTP ${r.status})`,'error'); restoreWork(); return false; }
     if(delivery === 'steer') steeringNotice((await r.json()).steering);
+    if(managed){workspaceSendReceipt=null;try{localStorage.removeItem('dream-pending-send:'+managed);}catch(_){}}
+    if($('studio-error')) $('studio-error').hidden = true;
+    // Decorative feedback follows the confirmed owner submission, never a replay or model event.
+    window.dispatchEvent(new CustomEvent('dream:prompt-sent', {detail:{delivery}}));
+    return true;
+  }catch(e){ sysline('Could not reach Dream. Reconnect and send your message again.','error'); restoreWork(); return false; }
+}
+/* Recovery is a local control, so it never starts or restores the working animation. */
+const RECOVERY_COMMAND = /^\/(compact|sessions|resume)(?:\s|$)/i;
+async function recoveryCommand(text, attachments = [], delivery = 'queue', show = (message, error) => sysline(message, error ? 'error' : '')){
+  if(attachments.length || delivery !== 'queue'){
+    show('Recovery commands cannot carry attachments or live steering.', true); return false;
+  }
+  const command = text.match(RECOVERY_COMMAND)[1].toLowerCase();
+  try{
+    // A page reload can serve new JS while the Python host is still old.
+    // Never let that host forward a recovery command as a model prompt.
+    const discovery = await fetch('/api/commands', {cache:'no-store',headers:{'X-Dream-Token':TOKEN}});
+    const available = await discovery.json().catch(()=>null);
+    if(!discovery.ok || !available?.commands?.some(item => item.kind === 'command' && item.name === command)){
+      show('This running Dream backend needs a normal restart for recovery commands. You can use /handoff in the current chat first. Your draft was kept.', true);
+      return false;
+    }
+    if(/^\/(?:sessions|resume(?:\s+list)?)\s*$/i.test(text)){
+      if(!available.commands.some(item=>item.name===command&&item.session_picker===1)){
+        show('Restart Dream normally to load the saved conversation picker. Your draft was kept.',true);return false;
+      }
+      if(window.DreamSessionPicker)return window.DreamSessionPicker.open();
+      show('Saved conversation picker did not load. Reload Dream and try again.',true);return false;
+    }
+    const response = await fetch('/api/prompt', {method:'POST',cache:'no-store',
+      headers:{'Content-Type':'application/json','X-Dream-Token':TOKEN},
+      body:JSON.stringify({prompt:text,attachments:[],session_id:vitals.session})});
+    const data = await response.json().catch(()=>null);
+    if(!response.ok){ show(data?.error || `Recovery failed (HTTP ${response.status}). Your draft was kept.`, true); return false; }
+    if(data?.ok !== true || data.command !== command || !Array.isArray(data.result?.notices)){
+      show('Dream did not confirm recovery. Check the chat before retrying; your draft was kept.', true); return false;
+    }
+    // App publishes the notices and saved-session list through system events.
+    // Keep the HTTP receipt separate so those messages are not printed twice.
     if($('studio-error')) $('studio-error').hidden = true;
     return true;
-  }catch(e){ sysline('Could not reach Dream. Reconnect and send your message again.','error'); busy(wasWorking); return false; }
+  }catch(error){ show('Could not reach Dream. Recovery outcome is unknown; check the chat before retrying. Your draft was kept.', true); return false; }
 }
 /* ---------- /login from a prompt box (DREAM-246) ------------------------- */
 // `/login <provider>` asks the session for the provider's own sign-in in a separate window. The session answers it
@@ -1423,6 +1634,7 @@ async function loginFetch(url, payload){
 // True only when the session answered this as a sign-in request. It changes no working state, turn, steering draft
 // or history, and never reports a sent message: an answer that is not a sign-in answer is an unknown outcome.
 async function loginCommand(text, attachments, show){
+  if(window.DreamAccounts){window.DreamAccounts.open();return true;}
   let response, data;
   try{ ({response, data} = await loginFetch('/api/prompt', {prompt:text, attachments})); }
   catch(e){
@@ -1687,9 +1899,18 @@ async function loadCheckpoints(){
   let rows = [];
   try{
     const r = await fetch('/api/checkpoints', {headers:{'X-Dream-Token':TOKEN}});
-    if(COMPANION && !r.ok) throw new Error(`HTTP ${r.status}`);
-    rows = (await r.json()).checkpoints || [];
-  }catch(e){ if(COMPANION){ companion.loadError(undobody, 'checkpoints', loadCheckpoints); return; } }
+    const result = await r.json();
+    if(!r.ok || result.error) throw new Error(result.error || `HTTP ${r.status}`);
+    rows = result.checkpoints || [];
+  }catch(e){
+    undobody.innerHTML = '<div class="rail-h">undo</div>';
+    const message = document.createElement('div'); message.className = 'kv';
+    message.textContent = `Could not load checkpoints: ${e.message || 'connection unavailable'}`;
+    const retry = document.createElement('button'); retry.textContent = 'Retry';
+    retry.onclick = loadCheckpoints;
+    undobody.append(message, retry);
+    return;
+  }
   if(!rows.length){
     undobody.innerHTML = `<div class="rail-h">undo</div>
       <div class="kv" style="color:var(--faint)">No checkpoints yet — one is taken
@@ -1873,6 +2094,17 @@ const ART_BRIDGE = `<script>(function(){
   // This document is leaving (a navigation, a reload): the parent closes the frame unless what replaces it
   // answers a ping (A0: a page merely busy at the ping is no longer taken for one that left).
   window.addEventListener('pagehide', function(){ parent.postMessage({type:'__dream_unload'}, '*'); });
+  // A link in this srcdoc page resolves against Studio's own address (the parent's base URL), so "#results" or
+  // "details.html" would load Studio's server into the frame and the preview would close (DREAM-297). An in-page
+  // link moves within this document, as it would in a browser; any other link to Studio's address goes nowhere.
+  // Last in line and only for a click the page let through: <a href="#" onclick="...; return false"> stays a button.
+  window.addEventListener('click', function(e){
+    var a = !e.defaultPrevented && e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if(!a) return;
+    var href = a.getAttribute('href') || '';
+    if(href.charAt(0) === '#'){ e.preventDefault(); location.hash = href; return; }
+    try{ if(new URL(href, document.baseURI).origin === new URL(document.baseURI).origin) e.preventDefault(); }catch(_){}
+  });
   var pointing = false, ccN = 0;
   function reactChain(el){
     var key = Object.keys(el).find(function(k){ return k.indexOf('__reactFiber') === 0; });
@@ -1917,11 +2149,14 @@ const ART_BRIDGE = `<script>(function(){
 const artifacts = new Map();       // key -> {key,title,kind,versions:[str]}  (+ id, vn, path, bytes, at for Dream's registry)
 // The kinds (DREAM-236). A text kind's version is its content; a binary kind's is a load stamp (the file itself comes
 // from the download route). The registry's type names (gui/artifacts.py) map onto the page's.
-const ART_KIND = {page:'html', svg:'svg', report:'report', image:'image', video:'video', audio:'audio', document:'document'};
-const ART_LABEL = {html:'Page', svg:'Diagram', report:'Report', image:'Image', video:'Video', audio:'Audio', document:'Document'};
-const ART_GLYPH = {html:'&lt;/&gt;', svg:'SVG', report:'MD', image:'IMG', video:'VID', audio:'AUD', document:'DOC'};
-const ART_TEXT = new Set(['html', 'svg', 'report']);
+// `text` (DREAM-431) is a text, code or data file the owner opened from the preview's list; never a registry artifact.
+const ART_KIND = {page:'html', svg:'svg', report:'report', image:'image', video:'video', audio:'audio', document:'document', text:'text'};
+const ART_LABEL = {html:'Page', svg:'Diagram', report:'Report', image:'Image', video:'Video', audio:'Audio', document:'Document', text:'Text'};
+const ART_GLYPH = {html:'&lt;/&gt;', svg:'SVG', report:'MD', image:'IMG', video:'VID', audio:'AUD', document:'DOC', text:'TXT'};
+const ART_TEXT = new Set(['html', 'svg', 'report', 'text']);
 const ART_PLAY_MAX = 8 * 1024 * 1024;   // a media file the panel plays: the per-file embed cap of docs/desktop.md
+const ART_TEXT_MAX = 2 * 1024 * 1024;   // a text file the panel shows; a bigger one gets the card (Download)
+const ART_SHEET_ROWS = 2000;            // a CSV or TSV table's rows; the Code view has all of the text
 let artOpen = null, artVerIdx = 0, artView = 'preview';
 let mirroring = false;             // a mirrored show (the model's own view) is being applied (DREAM-104)
 let lastLive = null;               // the last live page shown, for "Back to live page" under a still (DREAM-111)
@@ -2086,7 +2321,7 @@ function wantsAutoOpen(){
 function artifactsFeed(kind, d){
   if(kind === 'history') stream.querySelectorAll('.artcard').forEach(el => el.remove());   // the replay draws them again
   else if(kind === 'turn_start'){ closedThisTurn = false; clearPreviewArt(); }
-  else if(kind === 'tool_preview' && !replayingHistory) previewArtifact(String(d ?? ''));
+  else if(kind === 'tool_preview' && !replayingHistory) { if(d === '') clearPreviewArt(); else previewArtifact(String(d ?? '')); }
   else if(kind === 'tool_use' && previewArt){
     // The call's text is complete: a streamed page waits for the file to land (the registry's event); anything else is done with.
     if(previewArt.key && previewArt.key !== 'none') previewArt.landed = true; else previewArt = null;
@@ -2223,18 +2458,21 @@ function paintChatControls(a){
   set('artrefresh', show && a.id && !a.old);
   set('artcopy', show && ART_TEXT.has(a.kind));
   set('artdl', !!file);
-  set('artapp', !!file && !['html', 'svg'].includes(a.kind));
+  set('artapp', !!file && !['html', 'svg', 'text'].includes(a.kind));   // a text file may be a script (DREAM-431)
   if(!show){ closeArtMenu(); return; }
   $('artvn').textContent = `v${a.vn || a.versions.length || 1}`;
   $('artautobox').checked = autoOpen;
   if(file) $('artdl').href = '/api/download?path=' + encodeURIComponent(file) + '&token=' + encodeURIComponent(TOKEN);
   else $('artdl').removeAttribute('href');
 }
-function closeArtMenu(){ $('artmenu').classList.remove('open'); $('artmore').setAttribute('aria-expanded', 'false'); }
+function closeArtMenu(){ $('artmenu').classList.remove('open'); $('artmenu').style.maxHeight = ''; $('artmore').setAttribute('aria-expanded', 'false'); }
 $('artmore').onclick = e => {
   e.stopPropagation();
   const open = !$('artmenu').classList.contains('open');
   $('artmenu').classList.toggle('open', open); $('artmore').setAttribute('aria-expanded', String(open));
+  // DREAM-676: never taller than the room below the bar (a short preview cut its last rows off); it scrolls
+  const room = $('artpanel').getBoundingClientRect().bottom - $('artmore').closest('.artbar').getBoundingClientRect().bottom - 12;
+  $('artmenu').style.maxHeight = open ? Math.max(96, room) + 'px' : '';
 };
 // The menu closes on a choice, on a click anywhere else and on Escape (the auto-open box and Copy, which answers
 // "Copied" on its own button, keep it open).
@@ -2375,7 +2613,8 @@ function paintArtifact(opts){
     img.alt = a.title; img.decoding = 'async';
     img.addEventListener('load', () => companion?.frameLoaded(), {once: true});
     img.addEventListener('error', () => { $('artnote').textContent = 'the image could not be loaded from the workspace'; companion?.frameLoaded(); }, {once: true});
-    img.src = imageHref(a.path, a.versions[artVerIdx]);
+    // A TIFF, which no browser engine here decodes, is drawn by Dream like a document's page (DREAM-431).
+    img.src = /\.tiff?$/i.test(a.path || '') ? pageHref(a.path, 1, 2000, a.versions[artVerIdx]) : imageHref(a.path, a.versions[artVerIdx]);
     // A still says it is one (DREAM-111): live, a saved screenshot in this pane read as an
     // animation that froze. When a live page was showing, one click brings it back. An image the
     // turn built (the registry's, DREAM-236) is not a still of anything: the picture alone, fitted.
@@ -2404,6 +2643,12 @@ function paintArtifact(opts){
     tweaksAvail = false; $('arttweaks').style.display = 'none';
     frameReady = false;
     paintFile(a);
+    return;
+  }
+  if(a.kind === 'text'){
+    tweaksAvail = false; $('arttweaks').style.display = 'none';
+    frameReady = false;
+    paintText(a);
     return;
   }
   if(a.kind !== 'report') lastLive = artOpen;
@@ -2491,8 +2736,10 @@ function paintArtifact(opts){
 }
 
 // A video or an audio file plays here from the download route while it is within the preview's per-file cap; a
-// document the frame cannot render, a media file over the cap or one this browser cannot decode, and a file that
-// is gone, get a card with the file's name and size, what is wrong, and the ways out: Open in app, Download.
+// document shows its pages, drawn by Dream (DREAM-431, paintPages). A document Dream could not draw, a media file
+// over the cap or one this browser cannot decode, a text file over its cap, and a file that is gone, get a card with
+// the file's name and size, what is wrong, and the ways out: Open in app (never for a text file, which may be a script),
+// Download.
 function paintFile(a){
   const path = artifactLinkPath(), kind = ART_LABEL[a.kind], size = a.size || '';
   $('artnote').textContent = [kind.toLowerCase(), a.path, size].filter(Boolean).join(' · ');
@@ -2508,12 +2755,14 @@ function paintFile(a){
     if(path){
       dl.href = '/api/download?path=' + encodeURIComponent(path) + '&token=' + encodeURIComponent(TOKEN);
       app.onclick = () => openInApp(path, (text, failed) => { said.textContent = text; said.classList.toggle('bad', !!failed); });
+      if(a.kind === 'text') app.remove();
     } else { app.remove(); dl.remove(); }
     artbody.replaceChildren(el);
     companion?.frameLoaded();
   };
   if(!path){ card('This file is no longer in the workspace.'); return; }
-  if(a.kind === 'document'){ card('The preview cannot render this kind of file here.'); return; }
+  if(a.kind === 'document'){ paintPages(a, path, card); return; }
+  if(a.kind === 'text'){ card(`This file is ${size}: the preview shows text files up to ${ART_TEXT_MAX >> 20} MB.`); return; }
   if((a.bytes || 0) > ART_PLAY_MAX){ card(`This ${a.kind} is ${size}: the preview plays files up to ${ART_PLAY_MAX >> 20} MB.`); return; }
   artbody.className = 'media ' + a.kind;
   const m = document.createElement(a.kind);
@@ -2522,6 +2771,116 @@ function paintFile(a){
   m.addEventListener('error', () => { if(m.isConnected) card(`This ${a.kind} could not be played here (the browser reported a media error).`); }, {once: true});
   m.src = imageHref(path, a.versions[artVerIdx]);
   artbody.replaceChildren(m);
+}
+
+// A document's pages (DREAM-431): Dream draws each page as a picture on this computer (Poppler for a PDF; LibreOffice
+// converts a Word, PowerPoint, Excel or OpenDocument file to PDF first) and the panel stacks them, each loading as it
+// scrolls into view, the same in WebKitGTK and in a browser. What Dream cannot draw gets the file's card with its
+// reason. `stamp` (the file's size and time) is in every page URL, so an edited file never shows a cached page.
+let pagesPaint = 0;
+function pageHref(path, n, width, stamp){
+  return '/api/preview-page?path=' + encodeURIComponent(String(path || '')) + '&page=' + n + '&w=' + width
+    + '&token=' + encodeURIComponent(TOKEN) + '&v=' + encodeURIComponent(String(stamp || ''));
+}
+async function paintPages(a, path, card){
+  const mine = ++pagesPaint, key = a.key;
+  const wait = document.createElement('p');
+  wait.className = 'pages-wait'; wait.setAttribute('role', 'status');
+  wait.textContent = /\.pdf$/i.test(path) ? 'Drawing the pages…'
+    : 'Converting the document for the preview… The first view of a file can take several seconds.';
+  artbody.className = 'pages';
+  artbody.replaceChildren(wait);
+  let r = null, j = {};
+  try{
+    r = await fetch('/api/preview-pages?path=' + encodeURIComponent(path), {headers:{'X-Dream-Token':TOKEN}, cache:'no-store'});
+    j = await r.json();
+  }catch(e){ j = {error: 'Dream could not be reached. Is the terminal still running?'}; }
+  if(mine !== pagesPaint || artOpen !== key || !wait.isConnected) return;   // another paint since
+  if(!r || !r.ok || !Array.isArray(j.sizes) || !j.sizes.length){ card(j.error || 'The preview could not draw this file.'); return; }
+  const want = (artbody.clientWidth || 800) * (window.devicePixelRatio || 1);
+  const width = [800, 1200, 1600, 2000].find(w => w >= want) || 2000;
+  const list = document.createElement('div');
+  list.className = 'artpages'; list.setAttribute('role', 'list'); list.setAttribute('aria-label', `${a.title}, ${j.pages} pages`);
+  j.sizes.forEach(([w, h], i) => {
+    const fig = document.createElement('figure'), img = document.createElement('img'), cap = document.createElement('figcaption');
+    fig.setAttribute('role', 'listitem');
+    img.loading = i < 2 ? 'eager' : 'lazy'; img.decoding = 'async';
+    img.alt = `Page ${i + 1} of ${j.pages}`;
+    if(w > 0 && h > 0) img.style.aspectRatio = `${w} / ${h}`;   // its place is kept before it loads
+    cap.textContent = `${i + 1} / ${j.pages}`;
+    img.addEventListener('error', () => { fig.classList.add('bad'); cap.textContent = `Page ${i + 1} could not be drawn`; }, {once: true});
+    img.src = pageHref(path, i + 1, width, j.stamp);
+    fig.append(img, cap);
+    list.append(fig);
+  });
+  if(j.pages > j.shown){
+    const more = document.createElement('p');
+    more.className = 'more';
+    more.textContent = `Showing the first ${j.shown} of ${j.pages} pages. Open in app or Download for the rest.`;
+    list.append(more);
+  }
+  artbody.replaceChildren(list);
+  artbody.scrollTop = 0;
+  $('artnote').textContent = [ART_LABEL[a.kind].toLowerCase(), a.path, a.size, `${j.pages} page${j.pages === 1 ? '' : 's'}`,
+    j.source === 'converted' ? 'converted with LibreOffice' : ''].filter(Boolean).join(' · ');
+  companion?.frameLoaded();
+}
+
+// A text, code or data file the owner opened (DREAM-431): its text as it is; a CSV or TSV as a table in the Preview
+// view (the Code view keeps the raw text). Nothing in it runs. Over ART_TEXT_MAX it was not read: the card.
+function paintText(a){
+  if((a.bytes || 0) > ART_TEXT_MAX){ paintFile(a); return; }
+  const body = a.versions[artVerIdx] || '', name = a.path || a.title || '';
+  const sep = /\.tsv$/i.test(name) ? '\t' : /\.csv$/i.test(name) ? ',' : null;
+  const lines = body ? body.split('\n').length - (body.endsWith('\n') ? 1 : 0) : 0;
+  if(sep && artView === 'preview'){
+    const {rows, more} = parseDelimited(body, sep, ART_SHEET_ROWS + 1);
+    const table = document.createElement('table'), head = document.createElement('thead'), rowsEl = document.createElement('tbody');
+    table.className = 'artsheet';
+    const cols = Math.min(Math.max(0, ...rows.map(r => r.length)), 200);
+    const cell = (tag, text, cls) => { const c = document.createElement(tag); c.textContent = text; if(cls) c.className = cls; return c; };
+    const hr = document.createElement('tr');
+    hr.append(cell('th', '#'));
+    for(let c = 0; c < cols; c++) hr.append(cell('th', rows[0]?.[c] ?? ''));
+    head.append(hr);
+    rows.slice(1, ART_SHEET_ROWS + 1).forEach((r, i) => {
+      const tr = document.createElement('tr');
+      tr.append(cell('td', String(i + 1), 'n'));
+      for(let c = 0; c < cols; c++) tr.append(cell('td', r[c] ?? ''));
+      rowsEl.append(tr);
+    });
+    table.append(head, rowsEl);
+    artbody.className = 'sheet';
+    artbody.replaceChildren(table);
+    const shown = Math.max(0, Math.min(rows.length - 1, ART_SHEET_ROWS));
+    $('artnote').textContent = `table · ${name} · ${shown.toLocaleString()} row${shown === 1 ? '' : 's'} × ${cols} column${cols === 1 ? '' : 's'}`
+      + (more || rows.length - 1 > ART_SHEET_ROWS ? ` · the first ${ART_SHEET_ROWS.toLocaleString()} rows shown; Code has all of it` : '');
+  } else {
+    artbody.className = 'code';
+    artbody.innerHTML = `<pre>${esc(body)}</pre>`;
+    $('artnote').textContent = `text · ${name} · ${lines.toLocaleString()} line${lines === 1 ? '' : 's'}${a.size ? ' · ' + a.size : ''}`;
+  }
+  artbody.scrollTop = 0;
+  companion?.frameLoaded();
+}
+// CSV/TSV cells, quotes and doubled quotes as RFC 4180 has them; at most `max` rows (`more` says there were others).
+function parseDelimited(text, sep, max){
+  const rows = []; let row = [], cell = '', quoted = false;
+  for(let i = 0; i < text.length; i++){
+    const c = text[i];
+    if(quoted){
+      if(c === '"'){ if(text[i + 1] === '"'){ cell += '"'; i++; } else quoted = false; }
+      else cell += c;
+    } else if(c === '"' && cell === '') quoted = true;
+    else if(c === sep){ row.push(cell); cell = ''; }
+    else if(c === '\n' || c === '\r'){
+      if(c === '\r' && text[i + 1] === '\n') i++;
+      row.push(cell); cell = ''; rows.push(row); row = [];
+      if(rows.length >= max) return {rows, more: i + 1 < text.length};
+    } else cell += c;
+  }
+  if(cell !== '' || row.length){ row.push(cell); rows.push(row); }
+  return {rows, more: false};
 }
 
 function closeNavigatedFrame(f){
@@ -2745,7 +3104,7 @@ function wireCard(el){
     if(offer){
       // An offer fills the composer and never sends: the user's message is the user's.
       const t = String(offer.dataset.fill || '').slice(0, 200), had = input.value.trim();
-      input.value = had ? had + '\n' + t : t; companion?.compose(); grow(); input.focus();
+      input.value = had ? had + '\n' + t : t; companion?.compose(); companion?.reveal?.(); grow(); input.focus();
       return;
     }
     const go = e.target.closest('.rs button');
@@ -2929,7 +3288,7 @@ window.addEventListener('message', e => {
     // and never over what he was typing: the text joins on a new line.
     const t = String(d.text || '').slice(0, 4000), had = input.value.trim();
     if(had.length + t.length > 8000) return;   // a page cannot grow the composer without bound
-    input.value = had ? had + '\n' + t : t; companion?.compose(); grow(); input.focus();
+    input.value = had ? had + '\n' + t : t; companion?.compose(); companion?.reveal?.(); grow(); input.focus();
   } else if(d.type === '__dream_mention'){
     // Only while pointing, and only so much: a page can post this itself, and
     // whatever it says rides into the user's own message.
@@ -2941,6 +3300,7 @@ window.addEventListener('message', e => {
       + mention.dom + (mention.text ? ' — “' + mention.text + '”' : '');
     mentionEl.style.display = '';
     companion?.compose();
+    companion?.reveal?.();   // DREAM-647: the Artifacts view has no message box
     input.focus();
   }
 });
@@ -3045,10 +3405,14 @@ function artifactFromWrite(input){
 }
 
 </script>
+<script src="/assets/workspace-visibility.js"></script>
 <script src="/assets/attachments.js"></script>
 <script src="/assets/companion.js"></script>
 <script src="/assets/controls.js"></script>
-<script src="/assets/council.js"></script>
+<link rel="stylesheet" href="/assets/accounts.css">
+<script src="/assets/accounts.js"></script>
+<link rel="stylesheet" href="/assets/sandman.css">
+<script src="/assets/sandman.js"></script>
 <link rel="stylesheet" href="/assets/projects.css">
 <link rel="stylesheet" href="/assets/workflows.css">
 <script src="/assets/projects.js"></script>
@@ -3067,15 +3431,22 @@ function artifactFromWrite(input){
 </script>
 <link rel="stylesheet" href="/assets/theme.css">
 <link rel="stylesheet" href="/assets/workspace.css">
+<link rel="stylesheet" href="/assets/home.css">
 <link rel="stylesheet" href="/assets/prompt_optimizer.css">
 <script src="/assets/prompt_optimizer.js"></script>
+<script src="/assets/home.js"></script>
 <script src="/assets/workspace.js"></script>
 <link rel="stylesheet" href="/assets/understand.css">
 <script src="/assets/understand.js"></script>
 <link rel="stylesheet" href="/assets/library.css">
+<script src="/assets/model-catalog.js"></script>
 <script src="/assets/library.js"></script>
 <link rel="stylesheet" href="/assets/sleepwalk.css">
 <script src="/assets/sleepwalk.js"></script>
+<link rel="stylesheet" href="/assets/artex.css">
+<script src="/assets/artex.js"></script>
+<link rel="stylesheet" href="/assets/agents-page.css">
+<script src="/assets/agents-page.js"></script>
 <link rel="stylesheet" href="/assets/nested.css">
 <script src="/assets/nested.js"></script>
 <link rel="stylesheet" href="/assets/command-menu.css">
@@ -3097,17 +3468,72 @@ function artifactFromWrite(input){
 <script src="/assets/nested-plan.js"></script>
 <link rel="stylesheet" href="/assets/nested-footer.css">
 <script src="/assets/nested-footer.js"></script>
+<link rel="stylesheet" href="/assets/nested-missions.css">
 <script src="/assets/nested-workflows.js"></script>
+<link rel="stylesheet" href="/assets/nested-evaluations.css">
+<script src="/assets/nested-evaluations.js"></script>
+<link rel="stylesheet" href="/assets/nested-feed.css">
+<link rel="stylesheet" href="/assets/quiz-eval.css">
+<script src="/assets/quiz-eval.js"></script>
+<script src="/assets/deepswe-eval.js"></script>
+<link rel="stylesheet" href="/assets/train.css">
+<script src="/assets/train.js"></script>
 <link rel="stylesheet" href="/assets/nested-pane.css">
 <script src="/assets/nested-pane.js"></script>
 <link rel="stylesheet" href="/assets/branding.css">
 <link rel="stylesheet" href="/assets/chat.css">
 <link rel="stylesheet" href="/assets/artifacts.css">
 <script src="/assets/artifacts.js"></script>
+<link rel="stylesheet" href="/assets/design-board.css">
+<link rel="stylesheet" href="/assets/design-board-compare.css">
+<script src="/assets/design-board-compare.js"></script>
+<script src="/assets/design-board.js"></script>
+<script src="/assets/design-board-integration.js"></script>
 <link rel="stylesheet" href="/assets/chat-nested.css">
 <script src="/assets/chat-nested.js"></script>
+<link rel="stylesheet" href="/assets/chat-workbench.css">
+<script src="/assets/chat-workbench.js"></script>
+<link rel="stylesheet" href="/assets/preview-markup.css">
+<script src="/assets/preview-markup.js"></script>
 <link rel="stylesheet" href="/assets/deepsleep-preview.css">
 <script src="/assets/deepsleep-preview.js"></script>
+<link rel="stylesheet" href="/assets/chat-activity.css">
+<link rel="stylesheet" href="/assets/palette.css">
+<link rel="stylesheet" href="/assets/chat-fibers.css">
+<script src="/assets/chat-fiber-paths.js"></script>
+<script src="/assets/chat-fibers.js"></script>
+<link rel="stylesheet" href="/assets/chat-tools-dock.css">
+<script src="/assets/chat-tools-dock.js"></script>
+
+
+<link rel="stylesheet" href="/assets/git-diff.css">
+<script src="/assets/git-diff.js"></script>
+<link rel="stylesheet" href="/assets/workflow-additions.css">
+<script src="/assets/workflow-additions.js"></script>
+<link rel="stylesheet" href="/assets/session-picker.css">
+<script src="/assets/session-picker.js"></script>
+<link rel="stylesheet" href="/assets/design-board-workspace.css">
+<style>
+/* Session-bound context rewriting shares the small Chat footer controls. */
+.ctx-rewrite-controls{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;max-width:100%}
+.cw-bench:has(.ctx-rewrite-controls){flex-wrap:wrap}
+.ctx-rewrite-controls .cw-context{margin-left:0;white-space:nowrap}
+#ctx-rewrite::before{content:'●';font-size:8px;margin-right:5px;color:var(--muted,#999)}
+#ctx-rewrite[data-enabled="true"]::before{color:var(--accent,#e95a9b)}
+.ctx-rewrite-feedback{flex-basis:100%;font-size:11px;color:var(--accent,#e95a9b);max-width:340px;overflow-wrap:anywhere}
+.ctx-rewrite-dialog{color-scheme:dark;width:min(740px,calc(100vw - 32px));max-height:85vh;overflow:auto;box-sizing:border-box;padding:24px;border:1px solid var(--line,#474747);border-radius:20px;background:var(--bg,#090909);color:var(--fg,#ededed);box-shadow:0 24px 80px #0008}
+.ctx-rewrite-dialog::backdrop{background:#000000b8}
+.ctx-rewrite-dialog>button{display:block;margin-left:auto;position:sticky;top:0;z-index:1;background:var(--bg,#090909)}
+.ctx-rewrite-dialog>.lucid-live-context{padding:12px 0;border:0;min-width:0}
+.ctx-rewrite-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0}
+.ctx-rewrite-form label{display:flex;flex-direction:column;gap:5px;font-size:12px}
+.ctx-rewrite-form input,.ctx-rewrite-form select{width:100%;min-width:0;box-sizing:border-box;padding:10px 12px;border:1px solid var(--line,#474747);border-radius:7px;background:var(--bg,#090909);color:var(--fg,#ededed);font:inherit}
+.ctx-rewrite-dialog :is(button,input,select):focus-visible{outline:2px solid var(--accent,#e1007d);outline-offset:3px}
+.ctx-rewrite-form button{justify-self:start}
+.lucid-live-context pre{max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.lucid-live-context .lucid-note{overflow-wrap:anywhere}
+@media(max-width:640px){.ctx-rewrite-form{grid-template-columns:1fr}.ctx-rewrite-controls{margin-left:auto}.ctx-rewrite-dialog{padding:16px}}
+</style>
 <script>
 // All frame constants, listeners, and companion controls must exist before a
 // socket can deliver hello followed immediately by the retained Studio show.

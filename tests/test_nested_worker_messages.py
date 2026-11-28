@@ -19,6 +19,7 @@ from dream.core.backends import openai_compat
 from dream.gui.bus import EventBus
 from dream.gui.server import StudioServer
 from dream.tui.app import App
+from app_standin import app_standin
 from test_local_subagents import _sub_final, _sub_toolcall
 from test_nested_worker_control import _Engine, _drain, _lane_backend, _researcher_backend, _rows, _run, _until
 from test_parallel_subagents import _round, _task
@@ -42,7 +43,7 @@ async def test_a_message_reaches_only_that_workers_next_request():
     turn = asyncio.ensure_future(_drain(b.ask("go")))
     await _until(lambda: len(client.run_ids) == 2)
     one = client.run_ids["one"]
-    reply = await App._runtime_control(SimpleNamespace(engine=SimpleNamespace(backend=b)),
+    reply = await App._runtime_control(app_standin(engine=SimpleNamespace(backend=b)),
                                        {"action": "agent_message", "run_id": one, "text": "Check the 2024 figures too."})
     assert reply == {"run_id": one, "agent": "worker", "state": "running", "pending": 1}
     release.set()

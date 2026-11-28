@@ -82,6 +82,20 @@ def responder(request):
     assert not thread.is_alive()
 
 
+@pytest.mark.parametrize('responder', [{'/health': {
+    'status': 'ok', 'inflight': 0, 'queued': 0, 'parallel': 1, 'max_queue': 8,
+    'idle_spin': {'cores': 0.0, 'seconds': 0},
+}}], indirect=True)
+def test_single_worker_health_without_lane_telemetry_reaches_model(responder, tmp_path):
+    endpoint, replies, observed = responder
+    replies.append({'content': 'STATUS: BLOCKED\nSingle-worker preflight probe only.'})
+    report = launch(LocalEvalConfig(endpoint, 'synthetic-fixture', max_requests=2, max_wall_seconds=5),
+                    tmp_path / 'single-worker-health')
+    assert observed, report.get('failure_message')
+    assert report['context_policy']['served_context'] == 16384
+    assert report['passed'] is False  # Preflight success is not task completion.
+
+
 @pytest.mark.parametrize('mode', ['default', 'descriptions'])
 @pytest.mark.parametrize('absolute_paths', [False, True])
 @pytest.mark.parametrize('catalog_mode', ['fixture', 'builtin_tools'])
@@ -313,8 +327,21 @@ def test_reported_model_mismatch_does_not_pass_requested_model_evaluation(respon
 
 
 @pytest.mark.parametrize('responder', [
-    {'/health': {'inflight': 1, 'queued': 0, 'lanes_active': 0}},
-    {'/health': {}}, {'/props': {}}, {'status': 503},
+    {'/health': {'status': 'ok', 'inflight': 1, 'queued': 0, 'lanes_active': 0}},
+    {'/health': {'status': 'ok', 'inflight': 1, 'queued': 0, 'parallel': 1}},
+    {'/health': {'status': 'ok', 'inflight': 0, 'queued': 1, 'parallel': 1}},
+    {'/health': {'status': 'ok', 'inflight': 0, 'queued': 0, 'parallel': 2}},
+    {'/health': {'status': 'ok', 'inflight': 0, 'queued': 0}},
+    {'/health': {'status': 'ok', 'inflight': 0, 'queued': 0, 'parallel': True}},
+    {'/health': {'status': 'ok', 'inflight': 0, 'queued': 0, 'parallel': '1'}},
+    {'/health': {'status': 'ok', 'inflight': False, 'queued': 0, 'parallel': 1}},
+    {'/health': {'status': 'ok', 'inflight': 0, 'parallel': 1}},
+    {'/health': {'status': 'ok', 'inflight': 0, 'queued': 0, 'parallel': 1, 'lanes_active': 1}},
+    {'/health': {'status': 'ok', 'inflight': 0, 'queued': 0, 'parallel': 1, 'lanes_active': None}},
+    {'/health': {'inflight': 0, 'queued': 0, 'parallel': 1, 'status': 'stopping'}},
+    {'/health': []}, {'/health': {}}, {'/props': {}}, {'status': 503},
+    {'/health': {'inflight': 0, 'queued': 0, 'parallel': 1}},
+    {'/health': {'inflight': 0, 'queued': 0, 'lanes_active': 0}},
 ], indirect=True)
 def test_busy_unavailable_or_unknown_context_refuses_before_inference(responder, tmp_path):
     endpoint, replies, observed = responder

@@ -56,7 +56,8 @@ async def test_explicit_workflow_is_supplied_before_first_request_without_pollut
 
 async def test_simple_chat_has_no_workflow_or_extra_tools(engine):
     events = [e async for e in engine.ask('Hello there')]
-    assert engine.backend.prompts == ['Hello there']
+    assert len(engine.backend.prompts) == 1
+    assert engine.backend.prompts[0] == 'Hello there\n\n' + engine._runtime_context_note()
     assert not any(e.kind == 'system' and 'workflow' in str(e.data).lower() for e in events)
     assert engine.backend.prepared == [()]
 
@@ -65,5 +66,5 @@ async def test_disabled_workflow_is_not_injected(engine):
     extensions.set_enabled('skill:coding', False)
     request = 'Use the coding skill to fix a bug.'
     events = [e async for e in engine.ask(request)]
-    assert engine.backend.prompts == [request]
+    assert engine.backend.prompts == [request + '\n\n' + engine._runtime_context_note()]
     assert not any(e.kind == 'system' and 'Using' in str(e.data) and 'coding' in str(e.data) for e in events)

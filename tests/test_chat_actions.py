@@ -132,7 +132,7 @@ async def test_last_reply_row_is_visible_older_rows_on_hover_and_focus(chat):
         await expect(older.locator(control)).to_have_css('opacity', '0')     # an earlier row waits
     # An earlier row takes no room: the next message starts one gap under the reply's text.
     gap = await older.evaluate("m => m.nextElementSibling.getBoundingClientRect().y - m.querySelector('.body').getBoundingClientRect().bottom")
-    assert 20 <= gap <= 28, gap
+    assert 32 <= gap <= 40, gap  # DREAM-325 floating-text reading spacing
     await older.locator('.body').hover()
     for control in ('.msg-copy', '.msg-meta'):
         await expect(older.locator(control)).to_have_css('opacity', '1')     # on hover

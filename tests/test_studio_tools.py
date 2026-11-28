@@ -149,7 +149,7 @@ async def test_save_screenshot_writes_prefixed_files_into_the_workspace(ws):
     assert not _failed(res)
     a, b = root / "shots" / "01-hero.png", root / "shots" / "02-hero.png"
     assert a.is_file() and b.is_file() and a.read_bytes() != b.read_bytes()
-    assert str(a) in _text(res) and "`see`" in _text(res)
+    assert str(a) in _text(res) and "`view_image`" in _text(res)
 
 
 @pytest.mark.asyncio
@@ -204,7 +204,7 @@ def test_the_eleven_tools_are_exported():
 async def test_a_model_can_close_the_loop_write_done_fix_done_screenshot(ws):
     from dream.tools.files import str_replace_edit
     from dream.tools.native import write_file
-    from dream.tools.vision import see
+    from dream.tools.vision import view_image
 
     root, emitted = ws
     page = ("<!doctype html><html><body><h1 id='h'>Deck</h1>\n"
@@ -228,10 +228,10 @@ async def test_a_model_can_close_the_loop_write_done_fix_done_screenshot(ws):
     assert not _failed(second) and "clean" in _text(second)
     assert [e.data["op"] for e in emitted] == ["show", "show", "show"]
     assert [e.data.get("source") for e in emitted] == [None, "mirror", None]
-    # 4. a screenshot lands where `see` can open it
+    # 4. a screenshot lands where `view_image` can open it
     shot = await save_screenshot.handler({"path": "deck.html", "steps": [{}], "save_path": "deck.jpg"})
     assert not _failed(shot)
-    seen = await see.handler({"path": str(root / "deck.jpg")})
+    seen = await view_image.handler({"path": str(root / "deck.jpg")})
     assert not _failed(seen)
     assert any(c.get("type") == "image" for c in seen["content"]), "see must return the image"
 
@@ -336,7 +336,7 @@ async def test_done_and_show_to_user_say_what_the_panel_shows_of_a_report_an_ima
     out = await show_to_user.handler({"path": "chart.png"})
     assert not _failed(out) and "chart.png is open in the user's preview panel as an image" in _text(out)
     out = await show_to_user.handler({"path": "deck.pptx"})
-    assert not _failed(out) and "a document card (Open in app, Download)" in _text(out)
+    assert not _failed(out) and "a document as pictures of its pages" in _text(out)
     out = await done.handler({"path": "data.csv"})
     assert not _failed(out) and "not previewed" in _text(out)
     assert _failed(await show_to_user.handler({"path": "data.csv"}))

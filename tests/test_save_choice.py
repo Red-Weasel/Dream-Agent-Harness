@@ -66,6 +66,33 @@ async def test_quit_save_carries_the_owners_label():
     assert app._exit_consolidate is False and app._exit_label is None
 
 
+# --- DREAM-658: an explicit "do not save" wins over DREAM_CONSOLIDATE=1 ----------------------------------------
+
+@pytest.mark.parametrize("forced, decided, saved", [(True, False, False), (True, None, True), (True, True, True),
+                                                     (False, False, False), (False, True, True)])
+async def test_do_not_save_wins_over_forced_save_on_exit(monkeypatch, forced, decided, saved):
+    import asyncio
+    from dream import config
+    stops = []
+
+    async def stop(consolidate=True, label=None):
+        stops.append(consolidate)
+        return None
+
+    async def never_asked(prompt):
+        raise AssertionError("the owner already chose: no question")
+    app = object.__new__(App)
+    app.engine = SimpleNamespace(stop=stop, store=None)
+    app.renderer = SimpleNamespace(system=lambda text: None, info=lambda text: None, console=None)
+    app.bus = SimpleNamespace(close_workspace_state=lambda: None)
+    app.studio = app.gpu = None
+    app._exit_consolidate, app._exit_label = decided, None
+    app._read_answer = never_asked
+    monkeypatch.setattr(config, "CONSOLIDATE_ON_EXIT", forced)
+    await asyncio.wait_for(app._shutdown(), 10)
+    assert stops == [saved]
+
+
 def test_a_label_is_one_short_printable_line():
     from dream.tui.app import memory_label
     assert memory_label("  a\nb\x07   c ") == "a b c"

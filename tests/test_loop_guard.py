@@ -208,3 +208,67 @@ async def test_abandoning_generator_after_tool_result_leaves_balanced_messages()
                      if m.get("role") == "assistant")
     tool_msgs = [m for m in b.messages if m.get("role") == "tool"]
     assert asst_calls == len(tool_msgs) == 1  # balanced, not dangling
+
+
+# --- DREAM-555 (Codex audit): a blocked repeat beside a call that returned something new does not end the turn ---
+
+def _two_calls_round(repeat_url, new_url) -> list[str]:
+    calls = [{"index": 0, "id": "r1", "function": {"name": "read_url", "arguments": json.dumps({"url": repeat_url})}},
+             {"index": 1, "id": "n1", "function": {"name": "read_url", "arguments": json.dumps({"url": new_url})}}]
+    return [_sse({"choices": [{"delta": {"tool_calls": calls}, "finish_reason": None}]}),
+            _sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+            "data: [DONE]"]
+
+
+async def test_a_blocked_repeat_beside_a_new_result_lets_the_turn_go_on():
+    fetched = []
+
+    async def handler(args):
+        fetched.append(args["url"])
+        return {"content": [{"type": "text", "text": f"page of {args['url']}"}]}
+
+    b = _backend(_tool(handler))
+    same = "https://bar.example/find"
+    # 1-2: the same call twice (identical result) -> warned; 3: again -> blocked;
+    # 4: again, but beside a NEW page that is read -> refused, and the turn goes on; 5: the answer.
+    client = _SequenceClient([_tool_call_round(same), _tool_call_round(same), _tool_call_round(same),
+                              _two_calls_round(same, "https://bar.example/attorneys"),
+                              _text_round("Found them on the attorneys page.")])
+    b._client = client
+    events = await _run(b)
+    result = next(e.data for e in events if e.kind == "result")
+    assert result["subtype"] == "success" and not result.get("is_error")
+    assert fetched == [same, same, "https://bar.example/attorneys"]          # the repeat never ran again
+    assert any(e.kind == "system" and "the turn goes on" in str(e.data) for e in events)
+    assert any(m.get("name") == "dream_recovery_instruction" and "NOT ended" in str(m.get("content"))
+               for m in b.messages)
+    assert [e.data for e in events if e.kind == "assistant_done"] == ["Found them on the attorneys page."]
+
+
+async def test_a_step_that_is_only_the_blocked_repeat_still_ends_the_turn():
+    async def handler(args):
+        return {"content": [{"type": "text", "text": "the same search form page"}]}
+
+    b = _backend(_tool(handler))
+    b._client = _SequenceClient([_tool_call_round()])
+    events = await _run(b)
+    assert next(e.data for e in events if e.kind == "result")["subtype"] == "loop_detected"
+    assert not any(e.kind == "system" and "the turn goes on" in str(e.data) for e in events)
+
+
+async def test_the_reprieve_is_given_at_most_twice_a_turn():
+    count = 0
+
+    async def handler(args):
+        nonlocal count
+        count += 1
+        return {"content": [{"type": "text", "text": "same" if "find" in args["url"] else f"new {count}"}]}
+
+    b = _backend(_tool(handler))
+    same = "https://bar.example/find"
+    rounds = [_tool_call_round(same)] * 3 + [_two_calls_round(same, f"https://bar.example/p{n}") for n in range(5)]
+    b._client = _SequenceClient(rounds)
+    events = await _run(b)
+    assert sum(e.kind == "system" and "the turn goes on" in str(e.data) for e in events) == 2
+    assert next(e.data for e in events if e.kind == "result")["subtype"] == "loop_detected"
+

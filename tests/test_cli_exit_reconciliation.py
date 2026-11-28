@@ -331,7 +331,7 @@ async def test_custom_zero_exit_metadata_is_exact(cli, is_error, subtype):
                {'type': 'item.started', 'item': {'type': 'command_execution', 'command': 'fixture', 'id': '1'}},
                {'type': 'item.completed', 'item': {'type': 'command_execution', 'exit_code': 2, 'id': '1',
                                                 'aggregated_output': 'tool failed'}}, PARTIAL, SUCCESS],
-     ['system', 'tool_use', 'tool_result', 'assistant_done', 'result']),
+     ['system', 'tool_use', 'tool_result', 'text_delta', 'assistant_done', 'result']),   # DREAM-478: the answer also streams
     ('gemini', [{'type': 'error', 'message': 'recoverable notice'},
                 {'type': 'tool_use', 'tool_name': 'fixture', 'tool_id': '1'},
                 {'type': 'tool_result', 'tool_id': '1', 'status': 'error', 'output': 'tool failed'},
@@ -441,7 +441,7 @@ async def test_consumer_close_never_flushes_pending_success(cli, after_terminal)
     objects = [SUCCESS, PARTIAL] if after_terminal else [PARTIAL, SUCCESS]
     backend, proc = make(objects, stdout_held=True)
     stream = backend.ask('fixture request')
-    assert (await anext(stream)).kind == 'assistant_done'
+    assert (await anext(stream)).kind == 'text_delta'
     await stream.aclose()
     assert proc.cleaned and proc.terminations == 1 and backend._proc is None
 
@@ -580,7 +580,7 @@ async def test_consolidation_does_not_retire_notes_or_trust_failed_summary(cli, 
         mark_notes_consolidated=lambda sid: retired.append(('session', sid)),
         end_session=lambda sid, summary: summaries.append(summary),
         get_session=lambda sid: {}, upsert_memory=lambda **kwargs: {'body': kwargs['body']},
-        merge_duplicates=lambda: SimpleNamespace(updated=[], deleted=[], count=0),
+        merge_duplicates=lambda **_: SimpleNamespace(updated=[], deleted=[], count=0),
     )
     monkeypatch.setattr(engine_module.curation, 'curate', lambda _: {})
     monkeypatch.setattr(engine_module.longterm, 'write_markdown', lambda _: None)
@@ -593,6 +593,35 @@ async def test_consolidation_does_not_retire_notes_or_trust_failed_summary(cli, 
     assert summaries == [summary]
     assert retired == ([('stray', [17]), ('session', 'fixture')] if rc == 0 else [])
     assert len(calls) == 1
+
+
+async def test_the_sessions_notes_are_in_the_prompt_and_those_shown_are_retired(cli, tmp_path, monkeypatch):
+    """DREAM-586: with a store that can list its notes, the consolidation is given them in its prompt and exactly
+    the ones shown (and what compaction saved) are retired -- no tool call needed."""
+    from dream.core.engine import Engine
+    from dream.core import engine as engine_module
+    make, calls = cli
+    backend, _ = make([{'type': 'item.completed', 'item': {
+        'type': 'agent_message', 'text': 'SUMMARY: Fixture consolidation complete.',
+    }}, SUCCESS], rc=0)
+    retired, summaries, logs = [], [], []
+    notes = [{'id': 31, 'note': 'the owner wants the report on Friday'},
+             {'id': 32, 'note': '[elided read_file result · turn 4] long output'}]
+    store = SimpleNamespace(
+        find_conflicts=lambda: [], stray_notes=lambda _: [{'id': 17, 'note': 'retain source note'}],
+        mark_notes_consolidated_ids=lambda ids: retired.append(('ids', list(ids))),
+        mark_notes_consolidated=lambda sid: retired.append(('session', sid)),
+        session_notes=lambda sid, only_unconsolidated=False: list(notes),
+        end_session=lambda sid, summary: summaries.append(summary),
+        get_session=lambda sid: {}, upsert_memory=lambda **kwargs: {'body': kwargs['body']},
+        merge_duplicates=lambda **_: SimpleNamespace(updated=[], deleted=[], count=0),
+    )
+    monkeypatch.setattr(engine_module.curation, 'curate', lambda _: {})
+    monkeypatch.setattr(engine_module.longterm, 'write_markdown', lambda _: None)
+    shell = SimpleNamespace(backend=backend, store=store, session_id='fixture', _log_stderr=logs.append,
+                            profile=PROFILES['lean'], _turn_index=1, runtime_meter=None, emit=None)
+    assert await Engine.consolidate(shell) == 'Fixture consolidation complete.'
+    assert retired == [('ids', [17]), ('ids', [31, 32])]
 
 
 async def test_stderr_read_timeout_is_not_mistaken_for_cleanup_deadline(cli):
@@ -621,7 +650,7 @@ async def test_split_final_line_and_late_session_capture(cli, chunk_size, final_
         wire = wire.rstrip(b'\n')
     backend, proc = make(chunks=[wire[i:i + chunk_size] for i in range(0, len(wire), chunk_size)])
     events = await collect(backend)
-    assert [event.kind for event in events] == ['assistant_done', 'result']
+    assert [event.kind for event in events] == ['text_delta', 'assistant_done', 'result']
     assert backend._session_id == 'late-session' and proc.cleaned
 
 
@@ -630,7 +659,7 @@ async def test_oversized_wire_line_does_not_hide_valid_later_terminal(cli, monke
     monkeypatch.setattr(cli_agent, 'STDOUT_LIMIT', 256)
     backend, _ = make(chunks=[b'x' * 300, b'x' * 300 + b'\n', record(PARTIAL), record(SUCCESS)])
     events = await collect(backend)
-    assert [event.kind for event in events] == ['assistant_done', 'result']
+    assert [event.kind for event in events] == ['text_delta', 'assistant_done', 'result']
     assert results(events)[0]['is_error'] is False
 
 
@@ -839,7 +868,7 @@ async def test_aclose_exposes_cleanup_failure_without_publishing_pending_result(
         proc.wait = failed_wait
     monkeypatch.setattr(cli_agent, '_TERM_GRACE_S', .01)
     stream = backend.ask('fixture close request')
-    assert (await asyncio.wait_for(anext(stream), 1)).kind == 'assistant_done'
+    assert (await asyncio.wait_for(anext(stream), 1)).kind == 'text_delta'
     if fault == 'none':
         assert await asyncio.wait_for(stream.aclose(), 1) is None
     else:
@@ -883,7 +912,7 @@ async def test_aclose_held_cleanup_preserves_guard_and_repeated_cancellation(cli
         proc.wait = failed_wait
     monkeypatch.setattr(cli_agent, '_TERM_GRACE_S', .01)
     stream = backend.ask('fixture held close request')
-    assert (await asyncio.wait_for(anext(stream), 1)).kind == 'assistant_done'
+    assert (await asyncio.wait_for(anext(stream), 1)).kind == 'text_delta'
     closer = asyncio.create_task(stream.aclose())
     try:
         await asyncio.wait_for(closing.wait(), 1)
@@ -947,7 +976,7 @@ async def test_actual_engine_aclose_reports_cleanup_failure_and_retains_required
             event = await anext(stream)
             if event.kind == 'assistant_done':
                 break
-            assert event.kind == 'system'
+            assert event.kind in ('system', 'text_delta')   # DREAM-478: the answer also streams
         else:
             pytest.fail('Engine did not stream the fixture assistant text')
         if fault == 'none':

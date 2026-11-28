@@ -73,6 +73,7 @@ class FileSkill:
     version: str = ""
     provenance: str = "external-read-only"
     parent_extension: str | None = None
+    disable_model_invocation: bool = False
     curated: bool = False  # True only for a shipped Dream workflow path.
 
     @property
@@ -83,30 +84,61 @@ class FileSkill:
         return f"{self.name} — {desc}" if desc else self.name
 
 
-def _frontmatter(text: str) -> dict:
-    """The YAML block between the leading ``---`` fences, or {}.
+class _SkillYamlLoader(yaml.SafeLoader):
+    """Safe YAML with explicit string tags and bounded scalar alias traversal."""
 
-    Deliberately forgiving: a skill whose frontmatter does not parse still has a
-    usable body, so the caller can fall back to the directory name rather than drop
-    the skill. Only a mapping counts — a bare string or list is not frontmatter.
+    def compose_scalar_node(self, anchor):
+        event = self.peek_event()
+        # YAML's non-specific ! tag means string, even for a quoted "yes".
+        if event.tag == "!":
+            event.tag = "tag:yaml.org,2002:str"
+        return super().compose_scalar_node(anchor)
+
+    def construct_scalar(self, node):
+        active = getattr(self, "_scalar_nodes", None)
+        if active is None:
+            active = self._scalar_nodes = set()
+        identity = id(node)
+        if identity in active:
+            raise yaml.constructor.ConstructorError(None, None, "recursive scalar alias", node.start_mark)
+        active.add(identity)
+        try:
+            return super().construct_scalar(node)
+        finally:
+            active.remove(identity)
+
+
+def _is_fence(line: str) -> bool:
+    return line.rstrip("\r\n") == "---"
+
+
+def _frontmatter(text: str) -> dict:
+    """Read exact column-zero fences; malformed YAML returns an empty mapping.
+
+    SafeLoader constructors can raise ordinary Python exceptions as well as
+    YAMLError. Isolate those here; discovery retains the readable body but disables
+    automatic model invocation when the declared metadata cannot be parsed.
     """
-    if not text.startswith("---"):
+    lines = text.removeprefix("\ufeff").splitlines(keepends=True)
+    if not lines or not _is_fence(lines[0]):
         return {}
-    end = text.find("\n---", 3)
-    if end == -1:
+    end = next((i for i, line in enumerate(lines[1:], 1) if _is_fence(line)), None)
+    if end is None:
         return {}
     try:
-        data = yaml.safe_load(text[3:end])
-    except yaml.YAMLError:
+        data = yaml.load("".join(lines[1:end]), Loader=_SkillYamlLoader)
+    except Exception:
+        # Third-party YAML constructors may fail with ValueError, TypeError,
+        # IndexError, KeyError, OverflowError or RecursionError. Never catch exits.
         return {}
     return data if isinstance(data, dict) else {}
 
 
 def _read_header(manifest: Path) -> str:
     """Read frontmatter only. Discovery never reads the procedure or scripts."""
-    with manifest.open(encoding="utf-8", errors="replace") as f:
+    with manifest.open(encoding="utf-8-sig", errors="replace") as f:
         first = f.readline(HEADER_MAX_CHARS)
-        if not first.startswith("---"):
+        if not _is_fence(first):
             return first
         lines, length = [first], len(first)
         while length < HEADER_MAX_CHARS:
@@ -115,7 +147,7 @@ def _read_header(manifest: Path) -> str:
                 break
             lines.append(line)
             length += len(line)
-            if line.strip() == "---":
+            if _is_fence(line):
                 break
         return "".join(lines)
 
@@ -144,14 +176,19 @@ def _package_metadata(root: Path, name: str) -> tuple[dict, list[str]]:
         if any(k in data for k in ("hooks", "command", "scripts", "permissions", "enabled")):
             warnings.append(f"skill '{name}': executable/permission fields in manifest ignored; use explicit Dream hook settings")
         return data, warnings
-    except (OSError, ValueError, UnicodeError) as e:
+    except (OSError, ValueError, UnicodeError, RecursionError) as e:
         return {}, [f"skill '{name}': invalid manifest.json ({e}); SKILL.md retained"]
 
 
 def enabled(skill: FileSkill) -> bool:
     from ..extensions import extension_id, is_enabled
 
-    return is_enabled(extension_id("skill", skill.name), parent=skill.parent_extension)
+    try:
+        ident = extension_id("skill", skill.name)
+    except ValueError:
+        # Old cached inventories may predate discovery's identity validation.
+        return False
+    return is_enabled(ident, parent=skill.parent_extension)
 
 
 def _source_label(root: Path) -> str:
@@ -185,9 +222,16 @@ def _iter_manifests(root: Path, max_depth: int = MAX_DEPTH) -> Iterator[Path]:
     except OSError:
         return
     # Some imported packages use Skill.md; prefer canonical casing when both exist.
-    manifest = next((p for p in entries if p.name == _MANIFEST and p.is_file()), None)
-    if manifest is None:
-        manifest = next((p for p in entries if p.name.lower() == 'skill.md' and p.is_file()), None)
+    manifest = None
+    for candidate in sorted(entries, key=lambda p: p.name != _MANIFEST):
+        if candidate.name.lower() != "skill.md":
+            continue
+        try:
+            if candidate.is_file():
+                manifest = candidate
+                break
+        except OSError:
+            continue
     if manifest is not None:
         yield manifest
         return
@@ -211,23 +255,34 @@ def discover(dirs: Iterable[Path | str], aliases: list[str] | None = None) -> tu
     local override placed first genuinely overrides the packaged copy rather than
     fighting it. Results are sorted by name so the index is stable across boots.
     """
+    from .. import config
+
     found: dict[str, FileSkill] = {}
     warnings: list[str] = []
     seen_roots: set[Path] = set()
 
     for raw in dirs:
-        root = Path(raw).expanduser()
         try:
+            root = Path(raw).expanduser()
             if not root.is_dir():
                 continue
-        except OSError:
+        except (OSError, RuntimeError, ValueError, TypeError) as e:
+            warnings.append(f"skill root unavailable ({type(e).__name__}) — skipped")
             continue
         source = _source_label(root)
 
         for manifest in _iter_manifests(root):
             try:
+                private = (config.DATA_DIR / 'skills').absolute()
+                package = manifest.parent.absolute()
+                if package.is_relative_to(private):
+                    parts = package.relative_to(private).parts
+                    candidates = [private, *(private.joinpath(*parts[:i]) for i in range(1, len(parts) + 1))]
+                    if any(folder.is_symlink() for folder in candidates):
+                        warnings.append(f"skill at {manifest.parent}: links in the private skill library are unsupported — skipped; install the real folder or configure an external skill root")
+                        continue
                 skill_root = manifest.parent.resolve()
-            except OSError:
+            except (OSError, RuntimeError):
                 continue
             # The same skill reached twice (a symlink tree pointing at a real one)
             # is one skill, and the first spelling of it is the one we keep.
@@ -238,59 +293,88 @@ def discover(dirs: Iterable[Path | str], aliases: list[str] | None = None) -> tu
             except OSError as e:
                 warnings.append(f"skill '{manifest.parent.name}' unreadable: {e}")
                 continue
-            meta = _frontmatter(text)
-            if text.startswith("---") and not meta:
-                # Almost always an unquoted ':' or '#' inside a value: YAML reads it
-                # as structure and the whole block is lost. Worth naming precisely —
-                # "no description" sends the author to rewrite prose that is fine.
-                warnings.append(
-                    f"skill at {manifest.parent} has frontmatter that does not parse "
-                    f"(often an unquoted ':' in the description) — falling back to the "
-                    f"directory name, with no description")
-            name = str(meta.get("name") or manifest.parent.name).strip()
-            if not name:
-                warnings.append(f"skill at {manifest.parent} has no usable name — skipped")
-                continue
-            desc = str(meta.get("description") or "").strip()
-            if not desc:
-                warnings.append(f"skill '{name}' has no description — it will be hard to find")
-            from .. import config, plugins
-            from ..extensions import extension_id
-
-            # plugins.owner resolves symlinks, and a plugin's skills tree may be a symlink into another checkout
-            # (plugins/understand-anything/skills -> ~/.understand-anything/...): the discovery root names the owner then.
-            plugin = plugins.owner(manifest) or next((p for p in plugins.loaded() if p.skill_dir == root), None)
-            copied = None if plugin else _copied_from(manifest.parent, config.DATA_DIR / "skills")
-            declared, key = name, name.casefold()
-            if key in found:
-                # DREAM-102: a plugin's skill whose name a curated skill already holds stays reachable under its owner's
-                # name -- the Understand-Anything plugin's `understand` becomes `understand-anything:understand` (for
-                # skill_open, skill_file and `$understand-anything:understand`). A plain duplicate is dropped as before.
-                alias = f"{plugin.name}:{name}" if plugin else None
-                if alias is None or alias.casefold() in found:
+            try:
+                meta = _frontmatter(text)
+                malformed = bool(text.splitlines() and _is_fence(text.splitlines()[0]) and not meta)
+                if malformed:
+                    # Almost always an unquoted ':' or '#' inside a value: YAML reads it
+                    # as structure and the whole block is lost. Worth naming precisely —
+                    # "no description" sends the author to rewrite prose that is fine.
                     warnings.append(
-                        f"skill '{name}' at {manifest.parent} shadowed by "
-                        f"{found[key].root} — first root wins"
-                    )
+                        f"skill at {manifest.parent} has frontmatter that does not parse "
+                        f"(often an unquoted ':' in the description) — falling back to the "
+                        f"directory name, with no description; model invocation disabled")
+                raw_name = meta.get("name", manifest.parent.name)
+                raw_desc = meta.get("description", "")
+                if raw_name is None or raw_name == "":
+                    raw_name = manifest.parent.name
+                if raw_desc is None:
+                    raw_desc = ""
+                if not isinstance(raw_name, str) or not isinstance(raw_desc, str):
+                    raise ValueError("name and description must be text")
+                flag = meta.get("disable-model-invocation", False)
+                if type(flag) is not bool:
+                    raise ValueError("disable-model-invocation must be boolean")
+                name = raw_name.strip()
+                if not name:
+                    warnings.append(f"skill at {manifest.parent} has no usable name — skipped")
                     continue
-                if aliases is not None:
-                    aliases.append(f"'{alias}' is the plugin's copy of '{name}'; the built-in is used and the copy "
-                                 f"stays reachable as '{alias}'")
-                name, key = alias, alias.casefold()
-            seen_roots.add(skill_root)
-            package, notes = _package_metadata(manifest.parent, declared)
-            warnings.extend(notes)
-            if meta.get("hooks") or meta.get("permissions"):
-                warnings.append(f"skill '{name}': hook/permission instructions are metadata only; no automatic execution")
-            provenance = "dream-plugin" if plugin else "dream-owned" if skill_root.is_relative_to(config.ROOT) else "external-read-only"
-            found[key] = FileSkill(
-                name=name, description=desc, manifest=manifest,
-                root=manifest.parent, source=source,
-                capabilities=tuple(package.get("capabilities", ())), portable=package.get("portable"),
-                version=package.get("version", ""), provenance=provenance,
-                parent_extension=extension_id("plugin", plugin.name) if plugin else extension_id("plugin", copied) if copied else None,
-                curated=skill_root in {p.resolve() for p in config.bundled_skill_dirs()},
-            )
+                desc = raw_desc.strip()
+                if not desc:
+                    warnings.append(f"skill '{name}' has no description — it will be hard to find")
+                from .. import config, plugins
+                from ..extensions import extension_id
+
+                extension_id("skill", name)
+                # plugins.owner resolves symlinks, and a plugin's skills tree may be a symlink into another checkout
+                # (plugins/understand-anything/skills -> ~/.understand-anything/...): the discovery root names the owner then.
+                plugin = plugins.skill_owner(root) or plugins.owner(manifest)
+                # A refused ambiguous root must not hide a later explicit
+                # offering path; valid provenance still deduplicates aliases.
+                seen_roots.add(skill_root)
+                copied = None if plugin else _copied_from(manifest.parent, config.DATA_DIR / "skills")
+                declared, key = name, name.casefold()
+                if key in found:
+                    # A private editor copy intentionally overrides the original. Keep
+                    # both files and explain the choice without reporting corruption.
+                    private = (config.DATA_DIR / 'skills').resolve()
+                    if (found[key].root.resolve().parent == private
+                            and manifest.parent.resolve().parent != private
+                            and (plugin is None or found[key].parent_extension == extension_id('plugin', plugin.name))):
+                        if aliases is not None:
+                            aliases.append(f'Using your edited {name} skill')
+                        continue
+                    # DREAM-102: a plugin's skill whose name a curated skill already holds stays reachable under its owner's
+                    # name -- the Understand-Anything plugin's `understand` becomes `understand-anything:understand` (for
+                    # skill_open, skill_file and `$understand-anything:understand`). A plain duplicate is dropped as before.
+                    alias = f"{plugin.name}:{name}" if plugin else None
+                    if alias is None or alias.casefold() in found:
+                        warnings.append(
+                            f"skill '{name}' at {manifest.parent} shadowed by "
+                            f"{found[key].root} — first root wins"
+                        )
+                        continue
+                    if aliases is not None:
+                        aliases.append(f"'{alias}' is the plugin's copy of '{name}'; the built-in is used and the copy "
+                                     f"stays reachable as '{alias}'")
+                    name, key = alias, alias.casefold()
+                extension_id("skill", name)  # The plugin alias must also fit the ID contract.
+                package, notes = _package_metadata(manifest.parent, declared)
+                warnings.extend(notes)
+                if meta.get("hooks") or meta.get("permissions"):
+                    warnings.append(f"skill '{name}': hook/permission instructions are metadata only; no automatic execution")
+                provenance = "dream-plugin" if plugin else "dream-owned" if skill_root.is_relative_to(config.ROOT) else "external-read-only"
+                found[key] = FileSkill(
+                    name=name, description=desc, manifest=manifest,
+                    root=manifest.parent, source=source,
+                    capabilities=tuple(package.get("capabilities", ())), portable=package.get("portable"),
+                    version=package.get("version", ""), provenance=provenance,
+                    parent_extension=extension_id("plugin", plugin.name) if plugin else extension_id("plugin", copied) if copied else None,
+                    disable_model_invocation=malformed or flag,
+                    curated=skill_root in {p.resolve() for p in config.bundled_skill_dirs()},
+                )
+            except Exception as e:
+                warnings.append(f"skill at {manifest.parent} invalid ({type(e).__name__}: {e}) — skipped")
     return [found[k] for k in sorted(found)], warnings
 
 
@@ -360,6 +444,8 @@ def load_body(skill: FileSkill) -> str:
 
 def bundled_names(skill: FileSkill, limit: int = 200) -> list[str]:
     """Relative paths of the files bundled with a skill, excluding its manifest."""
+    if limit <= 0:
+        return []
     out: list[str] = []
     try:
         for dirpath, dirnames, filenames in os.walk(skill.root, followlinks=False):
@@ -389,14 +475,18 @@ def bundled_file(skill: FileSkill, relpath: str) -> str:
     """
     if not enabled(skill):
         return SkillReadFailure(f"[skill '{skill.name}' is disabled in Dream settings]")
-    root = skill.root.resolve()
     try:
+        root = skill.root.resolve()
         target = (root / relpath).resolve()
-    except OSError as e:
+    except (OSError, RuntimeError, ValueError, TypeError) as e:
         return SkillReadFailure(f"[cannot resolve '{relpath}': {e}]")
     if target != root and root not in target.parents:
         return SkillReadFailure(f"[refused: '{relpath}' resolves outside the '{skill.name}' skill]")
-    if not target.is_file():
+    try:
+        is_file = target.is_file()
+    except (OSError, RuntimeError, ValueError):
+        return SkillReadFailure(f"[could not inspect '{relpath}' in the '{skill.name}' skill]")
+    if not is_file:
         # Name what IS there: told only "no file", a model invented two more paths in a row (2026-09-23).
         names = bundled_names(skill, limit=40)
         have = f"; it has: {', '.join(names)}{', …' if len(names) == 40 else ''}" if names else "; it has no other files"

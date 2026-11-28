@@ -139,7 +139,7 @@ async def test_timing_card_exposes_errors_without_calling_them_task_failure(cont
     timing = TurnTiming()
     timing.observe_tool('tool_use', {'name': 'read_file'})
     timing.observe_tool('tool_result', {'name': 'read_file', 'is_error': True})
-    timing.observe_tool('tool_result', {'name': 'see'})
+    timing.observe_tool('tool_result', {'name': 'view_image'})
     await page.goto(url)
     await expect(page.locator('#stat')).to_have_text('Ready')
     server.bus.publish(Event('turn_timing', timing.finish('completed')))

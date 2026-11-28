@@ -41,12 +41,14 @@ async def scripted_ask(self, prompt):
     })
 
 
-async def probe_none(self):
-    return None
+async def fixture_probe(self, *, model_scoped=False):
+    self._server_props_model = self.model
+    self._server_props = {'default_generation_settings': {'n_ctx': 32768}}
+    return 32768
 
 
 oc.OpenAICompatBackend.ask = scripted_ask
-oc.OpenAICompatBackend._probe_n_ctx = probe_none  # there is no server to ask
+oc.OpenAICompatBackend._probe_n_ctx = fixture_probe
 
 from dream.local import machx  # noqa: E402
 

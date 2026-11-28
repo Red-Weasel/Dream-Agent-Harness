@@ -19,8 +19,8 @@ def isolated_cache(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('provider,labels', [
-    ('anthropic', ['Opus 5.5', 'Fable 5.1', 'Sonnet 5.5', 'Haiku 4.5', 'Sonnet 5',
-                   'Opus 5', 'Fable 5', 'Opus 4.8', 'Opus 4.7', 'Opus 4.6', 'Sonnet 4.6']),
+    ('anthropic', ['Opus 5.5', 'Fable 5.2', 'Fable 5.1', 'Sonnet 5.5', 'Haiku 5.5', 'Haiku 4.5', 'Sonnet 5',
+                   'Opus 5', 'Fable 5', 'Opus 4.8', 'Opus 4.7', 'Opus 4.6', 'Sonnet 4.6']),      # Fable 5.2, Haiku 5.5 added
     ('codex', CODEX),
     ('gemini', ['Gemini-3.5-Flash-Lite', 'Gemini-3.8-Flash', 'Gemini-3.1 Pro']),
     ('grok', ['Grok 4.7', 'Grok 4.7 Fast', 'Grok 4.6', 'Grok 4.5']),
@@ -32,7 +32,8 @@ def test_exact_requested_labels_and_order(provider, labels):
 
 
 def test_preserves_existing_special_ids_and_requested_efforts():
-    assert model_choices('anthropic')[3]['id'] == 'claude-haiku-4-5-20251001'
+    haiku45, = [choice for choice in model_choices('anthropic') if choice['label'] == 'Haiku 4.5']
+    assert haiku45['id'] == 'claude-haiku-4-5-20251001'
     assert model_choices('gemini')[-1]['id'] == 'gemini-3.1-pro-preview'
     assert all(choice['efforts'] == ['off', 'on'] for choice in model_choices('gemini'))
     assert all(choice['efforts'] == EFFORTS for choice in model_choices('anthropic'))
@@ -54,16 +55,20 @@ def test_cache_merges_requested_models_and_preserves_custom_choices(isolated_cac
     ])
     choices = model_choices('codex')
     assert [choice['label'] for choice in choices[:7]] == CODEX
-    assert choices[1]['efforts'] == ['low', 'high']
+    assert choices[1]['efforts'] == ['low', 'high', 'ultra']
     assert choices[0]['efforts'] == EFFORTS
-    assert choices[7:] == [{'id': 'custom-model', 'label': 'Custom label', 'efforts': ['high', 'ultra']}]
+    assert choices[7:] == [{'id': 'custom-model', 'label': 'Custom label', 'efforts': ['high', 'ultra'],
+                           'catalog_source': 'installed_codex_cache', 'catalog_freshness': 'unknown',
+                           'availability_checked': False}]
     assert model_efforts('codex', 'saved-unlisted-id') is None
 
 
-def test_known_cache_without_supported_efforts_does_not_expand_capabilities(isolated_cache):
+def test_known_cache_honors_explicit_ultra_without_inventing_other_efforts(isolated_cache):
+    from dream.core.council_config import validate_effort
     write_cache(isolated_cache, [{'slug': 'gpt-6-astra', 'visibility': 'list',
                                 'supported_reasoning_levels': [{'effort': 'ultra'}]}])
-    assert model_efforts('codex', 'gpt-6-astra') == []
+    assert model_efforts('codex', 'gpt-6-astra') == ['ultra']
+    assert validate_effort('codex', 'ultra', model='gpt-6-astra') == 'ultra'
     assert len(model_choices('codex')) == 7
 
 

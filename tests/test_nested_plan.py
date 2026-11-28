@@ -210,10 +210,10 @@ async def test_focus_on_the_toggle_survives_a_plan_update_from_the_model(studio)
         await expect(page.locator('#nd-plan-all')).to_be_visible()
         assert await s.page.evaluate('document.activeElement && document.activeElement.id') == 'nd-plan-toggle'
         # focus elsewhere is left alone
-        await page.locator('#nd-compose').focus()
+        await page.locator('#input').focus()
         s.srv.bus.publish(plan(PHASES))
         await expect(page.locator('.nd-pnow .nd-pk')).to_have_text('Phase 2 of 4')
-        assert await s.page.evaluate('document.activeElement && document.activeElement.id') == 'nd-compose'
+        assert await s.page.evaluate('document.activeElement && document.activeElement.id') == 'input'
         assert s.errors == []
 
 
@@ -231,8 +231,14 @@ async def test_toggle_is_reachable_by_tab_from_the_conversation(studio):
             if seen[-1] == 'nd-plan-toggle':
                 break
         assert 'nd-plan-toggle' in seen, seen
-        await s.page.keyboard.press('Tab')                        # and on to the composer, never trapped
-        assert await s.page.evaluate('document.activeElement.id') in ('nd-compose', 'nd-plan-all')
+        # The shared composer has attachment/help controls before its textarea. It stays reachable, never trapped.
+        after = []
+        for _ in range(12):
+            await s.page.keyboard.press('Tab')
+            after.append(await s.page.evaluate('document.activeElement.id || document.activeElement.className'))
+            if after[-1] == 'input':
+                break
+        assert 'input' in after, after
         assert s.errors == []
 
 

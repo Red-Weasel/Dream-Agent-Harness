@@ -1,0 +1,56 @@
+/* Shared account controls extend the approved black canvas and pink outlines. */
+.da-accounts{padding:20px;max-width:860px;color:var(--fg)}
+.da-accounts h2{font-size:22px;font-weight:500;margin:0 0 8px}.da-accounts h3{font-size:16px;font-weight:500;margin:0}.da-accounts>h3{margin:30px 0 8px}.da-accounts h4{margin:0;font-size:14px}
+.da-help{font-size:12px;line-height:1.6;color:#b2b2b2;margin:8px 0 14px}.da-account-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:18px}
+.da-account,.da-api-key{padding:18px;background:#070707;border:1px solid #303030;border-radius:12px;min-width:0}.da-api-key{margin-top:12px}
+.da-account-heading{display:flex;justify-content:space-between;gap:12px;align-items:center}.da-badge{font-size:11px;white-space:nowrap;color:#b7b7b7}
+.da-actions{display:flex;flex-wrap:wrap;gap:8px}.da-accounts button,.da-link{border:1px solid #4e3540;border-radius:999px;background:#080808;color:#f58ab7;font:12px var(--sans);padding:8px 13px;min-height:36px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
+.da-accounts button:hover,.da-link:hover{border-color:#f0609e;color:#fff}.da-accounts button:disabled{opacity:.5;cursor:default}
+.da-accounts label{display:block;font-size:12px;color:#cfcfcf}.da-accounts input{display:block;width:100%;box-sizing:border-box;margin:7px 0 12px;background:#000;color:#eee;border:1px solid #3b3b3b;border-radius:7px;padding:10px;font:13px var(--sans)}
+.da-signin{margin-top:14px;border-top:1px solid #303030;padding-top:12px;overflow-wrap:anywhere;font-size:12px}.da-code{font-variant-numeric:tabular-nums;letter-spacing:.08em}.da-status{font-size:12px;color:#efb3cd;overflow-wrap:anywhere}
+.da-accounts :is(button,input,a):focus-visible{outline:2px solid #f0609e;outline-offset:3px}
+@media(max-width:600px){.da-accounts{padding:16px 14px}.da-account-list{grid-template-columns:1fr}.da-accounts button,.da-link{min-height:44px}.da-account-heading{align-items:flex-start;flex-wrap:wrap}}
+/* DREAM-641: what each signed-in subscription has used and has left */
+.da-usage{margin-top:14px;border-top:1px solid #303030;padding-top:12px}.da-usage-title{font-size:12px;color:#cfcfcf;margin:0 0 8px}
+.da-usage-group{font-size:12px;color:#e6e6e6;margin:12px 0 2px}.da-usage-title+.da-usage-group{margin-top:0}
+.da-usage-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:5px 12px;align-items:baseline;font-size:12px;color:#cfcfcf;margin:8px 0}
+.da-usage-label{grid-row:1;grid-column:1;white-space:nowrap}.da-usage-left{grid-row:1;grid-column:2;text-align:right;color:#b7b7b7;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.da-usage-covers{font-size:11px;line-height:1.5;color:#8f8f8f;margin:0 0 10px;overflow-wrap:anywhere}
+.da-usage-bar{grid-row:2;grid-column:1/-1;display:block;height:6px;border-radius:3px;background:#262626;overflow:hidden}.da-usage-bar>span{display:block;height:100%;background:#f0609e}
+
+/* DREAM-746 (the owner's picture, 2026-11-22/23: polished account cards with a logo, a small status badge and thin
+   coloured bars). The same cards as before, restyled; what a card holds grew by its models' tokens. */
+.da-accounts{max-width:1120px}
+.da-account-list,.da-totals{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px;align-items:stretch}
+.da-totals{margin-top:14px}.da-totals:empty{display:none}
+.da-account,.da-card{display:flex;flex-direction:column;box-sizing:border-box;min-width:0;padding:16px 17px 17px;background:linear-gradient(180deg,#0c0c0c,#060606);border:1px solid #2a2a2a;border-radius:14px}
+.da-account:hover,.da-card:hover{border-color:#3b3b3b}
+.da-account-heading{justify-content:flex-start;gap:10px;min-width:0}
+.da-account-heading h3{flex:1;min-width:0;font-size:15.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.da-logo{flex:none;width:22px;height:22px}
+.da-logo-letter{display:grid;place-items:center;border-radius:6px;background:#1c1c1c;color:#eee;font-size:12px;font-weight:700}
+.da-account .da-badge,.da-card .da-badge{flex:none;padding:3px 10px;border-radius:999px;background:#141414;border:1px solid #2a2a2a;font-size:11px;color:#a9a9a9}
+.da-account[data-status=signed_in] .da-badge{color:#76dbba;background:rgba(118,219,186,.09);border-color:rgba(118,219,186,.3)}
+.da-account>.da-help{margin:8px 0 0;font-size:11.5px;line-height:1.5;color:#8c8c8c}
+/* What is read first sits first: limits, then models; the sign-in buttons rest on the card's bottom edge. */
+.da-account>.da-usage{order:2}.da-account>.da-models{order:3}.da-account>.da-signin{order:4}
+.da-account>.da-actions{order:5;margin-top:auto;padding-top:15px}
+@media(min-width:601px){.da-account .da-actions button{min-height:36px;padding:6px 12px;border-color:#2e2e2e;background:transparent;color:#cfcfcf}
+  .da-account .da-actions button:hover{border-color:#f0609e;color:#fff}}
+.da-usage,.da-models{margin-top:14px;border-top:1px solid #1f1f1f;padding-top:12px}
+.da-usage-title{font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:#8c8c8c}
+.da-usage-bar{height:5px;background:#1c1c1c}
+.da-usage-row[data-level=ok] .da-usage-bar>span{background:#76dbba}
+.da-usage-row[data-level=mid] .da-usage-bar>span{background:#e8b45a}
+.da-usage-row[data-level=low] .da-usage-bar>span{background:#f0609e}
+.da-usage-row[data-level=ok] .da-usage-left{color:#cfe9df}
+.da-usage-row[data-level=mid] .da-usage-left{color:#e8b45a}
+.da-usage-row[data-level=low] .da-usage-left{color:#f58ab7;font-weight:600}
+.da-model{margin-top:10px}.da-model-top{display:flex;align-items:baseline;gap:8px;min-width:0}
+.da-model-name{flex:1;min-width:0;font-size:12.5px;color:#ededed;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.da-model-share{flex:none;font-size:12px;color:#ededed;font-variant-numeric:tabular-nums}
+.da-model-sub{margin:3px 0 6px;font-size:11.5px;line-height:1.45;color:#989898;overflow-wrap:anywhere}
+.da-model-none{margin:0}
+.da-model-bar{display:block;height:3px;border-radius:2px;background:#1c1c1c;overflow:hidden}.da-model-bar>span{display:block;height:100%;border-radius:2px;background:#5ee7f2}
+.da-total-figure{margin:12px 0 0;font-size:26px;font-weight:650;letter-spacing:-.01em;font-variant-numeric:tabular-nums;color:#f2f2f2}
+.da-totals-note{grid-column:1/-1;margin:0}

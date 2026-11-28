@@ -1,0 +1,33 @@
+/* DREAM-342. Artwork and its traced light paths occupy one decorative plane. */
+html.dream-design.companion[data-dream-view=chat] .split:has(>.dream-fibers) {
+  position:relative;
+  isolation:isolate;
+}
+.dream-fibers {
+  position:absolute;
+  inset:0;
+  z-index:-1;
+  overflow:hidden;
+  pointer-events:none;
+  user-select:none;
+  contain:strict;
+}
+.dream-fibers[hidden] {display:none}
+.dream-fibers-plane {
+  position:absolute;
+  inset:-4px;
+}
+.dream-fibers-plane>img,.dream-fibers-plane>canvas {
+  position:absolute;
+  inset:0;
+  display:block;
+  width:100%;
+  height:100%;
+  pointer-events:none;
+}
+.dream-fibers-plane>img {object-fit:fill}
+html:not(.dream-design.companion[data-dream-view=chat]) .dream-fibers,
+html[data-atmosphere=quiet] .dream-fibers {display:none}
+@media(prefers-reduced-motion:reduce) {
+  .dream-fibers-plane>canvas {display:none}
+}

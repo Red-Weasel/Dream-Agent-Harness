@@ -52,3 +52,8 @@ build/
 docs/project/
 CLAUDE.md
 AGENTS.md
+
+# Opt-in provider captures and local locks never belong in a release.
+raw/
+raw-trace.json
+/.bots-mcp.lock

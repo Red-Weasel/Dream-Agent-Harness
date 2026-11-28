@@ -30,7 +30,7 @@ def rounds(n, *, images=0):
     for i in range(n):
         calls = [("read_file", {"path": f"f{i}.txt"})]
         if images and i % images == images - 1:
-            calls.append(("see", {"path": f"shot{i}.png"}))
+            calls.append(("view_image", {"path": f"shot{i}.png"}))
         script.append({"calls": calls})
     return script + [{"text": "done"}]
 
@@ -39,7 +39,7 @@ def session(ratio, *, images=0, n=60, size=6000):
     engine = FakeEngine(lead=rounds(n, images=images), ratio=ratio)
     tools = [tool("read_file", lambda a: a["path"] + " " + "y" * size)]
     if images:
-        tools.append(tool("see", "one screenshot", images=1))
+        tools.append(tool("view_image", "one screenshot", images=1))
     # A head the size of Dream's own (its system prompt runs to thousands of tokens).
     b = backend(engine, tools=tools, n_ctx=WINDOW, multimodal=bool(images), system="Dream. " * 2000)
     b.runtime_meter = Meter()
@@ -84,9 +84,9 @@ async def test_an_image_heavy_session_is_cut_to_its_target_not_a_third_below(eve
 async def test_it_fires_before_the_line_when_the_history_is_mostly_pictures():
     """Live 2026-09-24 14:18: a prompt of 170,342 went out past a 170,000 line. Screenshots priced at
     4,096 dragged one estimate/count ratio down to ~0.7, so each round of text looked smaller than it was."""
-    engine = FakeEngine(ratio=1.0, lead=[{"calls": [("see", {"path": f"s{i}.png"})]} for i in range(16)]
+    engine = FakeEngine(ratio=1.0, lead=[{"calls": [("view_image", {"path": f"s{i}.png"})]} for i in range(16)]
                         + [{"calls": [("read_file", {"path": f"f{i}.txt"})]} for i in range(20)] + [{"text": "done"}])
-    b = backend(engine, tools=[tool("see", "one screenshot", images=1),
+    b = backend(engine, tools=[tool("view_image", "one screenshot", images=1),
                                tool("read_file", lambda a: a["path"] + " " + "y" * 12_000)],
                 n_ctx=WINDOW, multimodal=True, system="Dream. " * 2000)
     await turn(b)
@@ -162,11 +162,11 @@ def priced_images(seed):
 async def test_images_of_varying_price_never_carry_a_prompt_past_the_line(seed):
     """DREAM-112 gate: priced at the average image, 8 of 16 such runs sent a prompt past the line
     (worst 170,539 against 170,000, the live #65 symptom)."""
-    script = [{"calls": [("read_file", {"path": f"f{i}.txt"}), ("see", {"path": f"shot{i}.png"})]}
+    script = [{"calls": [("read_file", {"path": f"f{i}.txt"}), ("view_image", {"path": f"shot{i}.png"})]}
               for i in range(80)] + [{"text": "done"}]
     engine = FakeEngine(lead=script, image_tokens=priced_images(seed))
     b = backend(engine, tools=[tool("read_file", lambda a: a["path"] + " " + "y" * 3000),
-                               tool("see", "one screenshot", images=1)],
+                               tool("view_image", "one screenshot", images=1)],
                 n_ctx=BIG, multimodal=True, system="Dream. " * 2000)
     await turn(b)
     lead = [r["prompt_tokens"] for r in engine.requests if r["kind"] == "lead"]
@@ -187,12 +187,12 @@ async def test_before_any_image_is_counted_an_added_one_is_priced_at_the_flat_ce
         k = len(payload["messages"])
         calls = [("read_file", {"path": f"f{k}.txt"})]
         if sum(tokens for _, tokens in engine._blocks(payload)) >= BIG_LINE - 2_700:
-            calls.append(("see", {"path": f"shot{k}.png"}))
+            calls.append(("view_image", {"path": f"shot{k}.png"}))
         return {"calls": calls}
 
     engine.lead = [step] * 100 + [{"text": "done"}]
     b = backend(engine, tools=[tool("read_file", lambda a: a["path"] + " " + "y" * 3000),
-                               tool("see", "one screenshot", images=1)],
+                               tool("view_image", "one screenshot", images=1)],
                 n_ctx=BIG, multimodal=True, system="Dream. " * 2000)
     await turn(b)
     lead = [r["prompt_tokens"] for r in engine.requests if r["kind"] == "lead"]
@@ -268,7 +268,7 @@ async def test_landings_do_not_drift_whatever_a_message_costs_in_template(templa
     engine = FakeEngine(lead=rounds(270 if images else 330, images=images), per_message=template)
     tools = [tool("read_file", lambda a: a["path"] + " " + "y" * 12_000)]
     if images:
-        tools.append(tool("see", "one screenshot", images=1))
+        tools.append(tool("view_image", "one screenshot", images=1))
     b = backend(engine, tools=tools, n_ctx=BIG, multimodal=bool(images), system="Dream. " * 2000)
     b.runtime_meter = Meter()
     await turn(b)
@@ -288,11 +288,11 @@ def small_session(window, every, count, price, n):
     for i in range(n):
         calls = [("read_file", {"path": f"f{i}.txt"})]
         if every and i % every == every - 1:
-            calls.append(("see", {"path": f"shot{i}.png"}))
+            calls.append(("view_image", {"path": f"shot{i}.png"}))
         script.append({"calls": calls})
     engine = FakeEngine(lead=script + [{"text": "done"}], image_tokens=price or 700)
     tools = [tool("read_file", lambda a: a["path"] + " " + "y" * max(600, window // 40)),
-             tool("see", "screenshots", images=max(count, 1))]
+             tool("view_image", "screenshots", images=max(count, 1))]
     b = backend(engine, tools=tools, n_ctx=window, multimodal=True, system="Dream. " * (window // 40))
     b.runtime_meter = Meter()
     return engine, b
@@ -381,15 +381,15 @@ async def test_an_image_as_dear_as_one_counted_earlier_does_not_carry_the_prompt
         now = sum(tokens for _, tokens in engine._blocks(payload))
         size = "big" if len(shots) < 2 or now >= BIG_LINE - 2_600 else "small"
         shots.append(size)
-        return {"calls": [("read_file", {"path": f"f{k}.txt"}), ("see", {"path": f"{size}{k}.png"})]}
+        return {"calls": [("read_file", {"path": f"f{k}.txt"}), ("view_image", {"path": f"{size}{k}.png"})]}
 
-    async def see(args):
+    async def view_image(args):
         return {"content": [{"type": "text", "text": "one screenshot"},
                             {"type": "image", "mimeType": "image/png", "data": args["path"].upper()}]}
 
     engine.lead = [step] * 75 + [{"text": "done"}]
-    shot = tool("see")
-    shot.handler = see
+    shot = tool("view_image")
+    shot.handler = view_image
     b = backend(engine, tools=[tool("read_file", lambda a: a["path"] + " " + "y" * 3000), shot],
                 n_ctx=BIG, multimodal=True, system="Dream. " * 2000)
     await turn(b)
@@ -405,11 +405,11 @@ async def test_screenshots_of_varying_price_leave_the_template_where_it_was(seed
     an error in the estimate of the round the compaction ran in. A screenshot's price that varies (300-2,048)
     makes that estimate a guess, so such a compaction leaves the template alone; measured through it, the
     template wandered from 0.4 to 19 over eleven compactions."""
-    script = [{"calls": [("read_file", {"path": f"f{i}.txt"}), ("see", {"path": f"shot{i}.png"})]}
+    script = [{"calls": [("read_file", {"path": f"f{i}.txt"}), ("view_image", {"path": f"shot{i}.png"})]}
               for i in range(110)] + [{"text": "done"}]
     engine = FakeEngine(lead=script, image_tokens=priced_images(seed))
     b = backend(engine, tools=[tool("read_file", lambda a: a["path"] + " " + "y" * 2500),
-                               tool("see", "one screenshot", images=1)],
+                               tool("view_image", "one screenshot", images=1)],
                 n_ctx=WINDOW, multimodal=True, system="Dream. " * 2000)
     await turn(b)
     assert len(landings(engine)) >= 8
@@ -426,11 +426,11 @@ async def test_a_screenshot_in_every_message_from_the_first_keeps_each_landing_u
     1.004; at 80k with the reserve dropped once a landing had shown the template: 1.001 and 1.010). The guess prices
     the text low, so the 80k session's first cut lands deep (0.70; round 2's first four 0.69-0.79)."""
     target = int(window * openai_compat.compact_at(window)) // 2
-    script = [{"calls": [("read_file", {"path": f"f{i}.txt"}), ("see", {"path": f"shot{i}.png"})]}
+    script = [{"calls": [("read_file", {"path": f"f{i}.txt"}), ("view_image", {"path": f"shot{i}.png"})]}
               for i in range(80 if window == WINDOW else 120)] + [{"text": "done"}]
     engine = FakeEngine(lead=script, ratio=1.5)
     b = backend(engine, tools=[tool("read_file", lambda a: a["path"] + " " + "y" * size),
-                               tool("see", "one screenshot", images=1)],
+                               tool("view_image", "one screenshot", images=1)],
                 n_ctx=window, multimodal=True, system="Dream. " * 2000)
     b.messages.append({"role": "user", "name": "dream_visual_evidence", "content": [
         {"type": "text", "text": "attached"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]})
@@ -450,7 +450,7 @@ async def test_the_reserve_lasts_until_a_landing_has_shown_the_template():
     than MiMo's, carried that landing to 1.008 of its target when the reserve stopped after the first cut."""
     engine = FakeEngine(lead=rounds(120, images=1), per_message=16, image_tokens=1000)
     b = backend(engine, tools=[tool("read_file", lambda a: a["path"] + " " + "y" * 8000),
-                               tool("see", "one screenshot", images=1)],
+                               tool("view_image", "one screenshot", images=1)],
                 n_ctx=BIG, multimodal=True, system="Dream. " * 2000)
     await turn(b)
     landed = [round(r["prompt_tokens"] / BIG_TARGET, 4) for r in landings(engine)]

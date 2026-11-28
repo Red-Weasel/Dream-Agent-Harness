@@ -8,7 +8,7 @@ write carries only its part), inside the workspace only, and keeps each version'
 ``var/artifacts/<session>/<id>/v<n>`` so a reload, a restore and a compare have them after the page reloads.
 
 What is an artifact (DREAM-236): a page (`.html`, `.htm`), a diagram (`.svg`), a report (`.md`), an image, a video,
-an audio file and a document the frame cannot render (`.pdf`, `.docx`, `.pptx`, `.xlsx`). The text kinds keep each
+an audio file and a document (`.pdf`, `.docx`, `.pptx`, `.xlsx`: its pages drawn as pictures, DREAM-431). The text kinds keep each
 version's bytes; a binary kind keeps a numbered record of each rewrite (size and time, no copy: the panel shows the
 file as it is). The session's list is written to ``var/artifacts/<session>/index.json`` after every change, so a
 resumed session has its cards' content and the Artifacts tab (DREAM-235) lists what earlier sessions built in the
@@ -76,6 +76,34 @@ def kind_of(path: str | Path) -> str | None:
     """The artifact kind of a file name, or None when it is not one."""
     p = Path(path)
     return None if p.name in SKIP_NAMES else PREVIEWABLE.get(p.suffix.lower())
+
+
+# What the preview shows when the owner opens a workspace file (DeepSleep's list, DREAM-431): every artifact kind, more
+# formats of the same kinds, and text, code and data files as text (a CSV or TSV as a table). These extra formats are
+# not artifacts: a turn that writes one gets no card and nothing opens by itself (`kind_of` does not know them, and the
+# Bots outputs list keeps its own kinds). A document's pages are drawn by gui/document_preview.py; a TIFF, which
+# browsers do not decode, by the same route.
+TEXT_SUFFIXES = frozenset({
+    ".txt", ".log", ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".ipynb", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".conf", ".xml", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".scss", ".less", ".sh", ".bash",
+    ".zsh", ".fish", ".ps1", ".bat", ".rs", ".go", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".java", ".kt", ".swift",
+    ".rb", ".php", ".pl", ".lua", ".r", ".sql", ".graphql", ".proto", ".diff", ".patch", ".tex", ".bib", ".rst",
+    ".adoc", ".org", ".srt", ".vtt"})
+TEXT_NAMES = frozenset({"README", "LICENSE", "COPYING", "NOTICE", "CHANGELOG", "Makefile", "Dockerfile", "Procfile",
+                        "Justfile"})
+VIEWABLE = {**PREVIEWABLE,
+            ".bmp": "image", ".avif": "image", ".tif": "image", ".tiff": "image",
+            ".mov": "video", ".m4v": "video", ".ogv": "video", ".mkv": "video",
+            ".ogg": "audio", ".oga": "audio", ".opus": "audio", ".m4a": "audio", ".aac": "audio", ".flac": "audio",
+            ".doc": "document", ".odt": "document", ".rtf": "document", ".ppt": "document", ".odp": "document",
+            ".xls": "document", ".ods": "document",
+            **{suffix: "text" for suffix in TEXT_SUFFIXES}}
+
+
+def view_kind_of(path: str | Path) -> str | None:
+    """How the preview shows a file the owner opens, or None when it cannot. Dream's own instruction files included."""
+    p = Path(path)
+    return VIEWABLE.get(p.suffix.lower()) or ("text" if p.name in TEXT_NAMES else None)
 
 
 def title_of(text: str, name: str, kind: str) -> str:
@@ -231,7 +259,7 @@ class ArtifactRegistry:
                     text = (folder / a.id / f"v{n}").read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     return None
-            return {**a.meta(), "version": n, "versions": a.version, "digest": record["digest"],
+            return {**a.meta(), "_workspace": self._root, "version": n, "versions": a.version, "digest": record["digest"],
                     "bytes": record.get("bytes", 0), "at": record.get("at", 0.0), "text": text}
 
     def _earlier(self, session: str, aid: str) -> tuple[Artifact | None, Path]:
@@ -560,7 +588,7 @@ class ArtifactRegistry:
         """index.html first (the shallowest wins), then any page, a report, a diagram, a video, an audio file,
         an image, a document; the newest among equals. A page is what was asked for when one is built; a report
         is read before the figures beside it; a media file is a turn's result where its images are usually its
-        frames or checks; a document the panel cannot render opens last."""
+        frames or checks; a document, shown as pictures of its pages, opens last."""
         at = a.versions[-1]["at"] if a.versions else 0.0
         name = Path(a.path).name.lower()
         if a.type == "page" and name in ("index.html", "index.htm"):

@@ -1,4 +1,4 @@
-/* Nested Dream (DREAM-188, ADR-068): a view over the session's own events. The orchestrator is the lead; the workers
+/* Lucid Dream (DREAM-188, ADR-068): a view over the session's own events. The orchestrator is the lead; the workers
    are its task sub-agents on an OpenAI-compatible engine, one lane per agent_activity run_id, in spawn order. The
    state is rebuilt from the chat's dream:event hook, live and on history replay: nothing is fetched twice, and no
    lane exists that an event did not name. Display only: nothing here runs a tool or answers a permission.
@@ -8,6 +8,10 @@
   'use strict';
   if(!COMPANION) return;
   const root=document.documentElement, $=id=>document.getElementById(id);
+  // DREAM-704: the feed layout (the orchestrator, one worker's tall feed, the All agents list always there) is the
+  // workers view. `cards` is the earlier one (two windows and a strip of cards), reachable only by the server's
+  // DREAM_NESTED_LAYOUT=cards for the tests written for it.
+  const FEED=root.dataset.ndLayout!=='cards';
   const el=(tag,text,attrs={})=>{const n=document.createElement(tag);if(text!==null)n.textContent=text;for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);return n;};
   const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const WORD={working:'Working',verifying:'Verifying',needs:'Needs you',queued:'Queued',pausing:'Pausing',paused:'Paused',stopping:'Stopping',done:'Done',failed:'Failed',stopped:'Stopped',unknown:'Outcome unknown'};
@@ -32,8 +36,18 @@
   // whose run ids are "claude-<the lead's call id>" (DREAM-212), and its local helpers (delegate_local, DREAM-213) are
   // Dream's own workers, full cards. The backend refuses every control on the SDK's workers in these words
   // (WORKER_REFUSAL, WORKERS_REFUSAL); both backends word a tool call whose result never came as UNKNOWN_TOOL.
-  const CLAUDE='Claude · Anthropic', sdk=l=>l.id.startsWith('claude-');
+  // DREAM-699: an `external` lane is a worker of something other than this conversation's orchestrator (a coding-quiz
+  // problem, fed by quiz-eval.js through DreamNested.feed). It is shown like any worker and, like the SDK's, takes no
+  // pause, stop or message from here; it hands nothing to the orchestrator and asks it for no retry.
+  const CLAUDE='Claude · Anthropic', sdk=l=>l.id.startsWith('claude-')||l.external===true;
   const SDK_ONE='This worker runs inside the Claude SDK; Dream cannot stop, pause or message it.';
+  const EXT_ONE='A coding-quiz problem works alone, so the score is the model\'s own: it takes no messages. Pause or stop it with its buttons.', EXT_TASK='A benchmark task works alone, so the score is the model\'s own: it takes no messages. Pause or stop it with its buttons.', roWhy=l=>l.external===true?(l.id.startsWith('deepswe-')?EXT_TASK:EXT_ONE):SDK_ONE;
+  // DREAM-707: who pauses, resumes and stops an external worker (the quiz sets it). Without one they are read-only.
+  // DREAM-717: more than one thing feeds outside workers (the quiz, the DeepSWE benchmark): each gives its own controls
+  // for the workers whose id begins with its prefix. The longest prefix that fits a worker is the one asked.
+  let xctl=null; const xhandlers=new Map();
+  const setXctl=(fn,prefix)=>{ const key=typeof prefix==='string'?prefix:''; if(typeof fn==='function') xhandlers.set(key,fn); else xhandlers.delete(key);
+    xctl=xhandlers.size?(id,action)=>{ const fit=[...xhandlers.keys()].filter(k=>id.startsWith(k)).sort((a,b)=>b.length-a.length)[0]; if(fit===undefined) throw new Error('Nothing controls that worker.'); return xhandlers.get(fit)(id,action); }:null; };
   const SDK_ALL='These workers run inside the Claude SDK; Dream cannot stop, pause or message them.';
   const EMPTY_CLAUDE="Claude's sub-agents appear here as read-only cards once one runs, and its local helpers (delegate_local) as full cards you can pause, stop and message.";
   const UNKNOWN_TOOL='Tool observation interrupted; outcome is unknown.';
@@ -152,6 +166,10 @@
   // The speed of its latest reply while it works (completion tokens over the reply's time); none while it waits on the
   // owner or once it has ended.
   const rateHTML=l=>!FINAL.has(l.state)&&stateOf(l)!=='needs'&&l.usage&&l.usage.completion!==null&&l.duration>0?`<span class="nd-rate nd-num" title="Reply speed">${(l.usage.completion/(l.duration/1000)).toFixed(1)} tok/s</span>`:'';
+  // DREAM-724: "62.4 tok/s · prefill 1,850 tok/s": how fast the engine wrote, and read the prompt, for this worker's latest request.
+  const speedHTML=l=>{ const s=l.speed; if(!s||(!s.gen&&!s.prefill)) return '';
+    const parts=[s.gen?`${s.gen>=100?Math.round(s.gen):s.gen.toFixed(1)} tok/s`:'',s.prefill?`prefill ${Math.round(s.prefill).toLocaleString('en-US')} tok/s`:''].filter(Boolean).join(' · ');
+    return `<span class="nd-speed nd-num" title="Speed of this worker's latest request${s.exact?', as the engine measured it':', estimated from when its first token arrived'}: writing, and reading the prompt (prefill)">${s.exact?'':'about '}${parts}</span>`; };
   const ctxHTML=l=>l.context?`<span class="nd-ctx nd-num" title="Context used">${Math.round(100*l.context.used/l.context.window)}% · ${l.context.used.toLocaleString()}/${l.context.window.toLocaleString()}</span>`:'';
   const hhmm=t=>{ const d=new Date(t); return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0'); };
   const loadPins=()=>{const v=S.session?store.get('pins.'+S.session,null):null;const ok=Array.isArray(v)&&v.length===2&&v.every(x=>x===null||typeof x==='string');S.pinsSaved=ok;return ok?v.slice():[null,null];};
@@ -195,19 +213,38 @@
     let l=S.lanes.get(id);
     if(!l){
       if(S.lanes.size>=MAX_LANES) return;
-      l={id,n:S.lanes.size+1,agent:cap(d.agent,100),state:'working',text:'',rounds:[],rows:[],tools:new Map(),
-         log:[],omitted:0,request:'',model:'',context:null,usage:null,duration:null,busy:false,note:'',seq:0,queued:false,pending:0,msgs:0,turn:S.turnNo,
+      l={id,n:(S.order.length?S.order[S.order.length-1].n:0)+1,external:d.external===true,agent:cap(d.agent,100),state:'working',text:'',rounds:[],rows:[],tools:new Map(),
+         log:[],omitted:0,request:'',model:'',context:null,speed:null,usage:null,duration:null,busy:false,note:'',seq:0,queued:false,pending:0,msgs:0,turn:S.turnNo,
          live:!replay,since:null,until:null};
       S.lanes.set(id,l); S.order.push(l);
       // An empty window takes a new worker -- and that is kept -- unless this is a replay under the owner's saved pins.
-      if(!(replay&&S.pinsSaved)){ const slot=S.pins.indexOf(null); if(slot>=0){ S.pins[slot]=l.id; if(!replay) savePins(); } }
+      // A quiz problem also takes the window of a quiz problem that has ended, so the ones working are the ones in view;
+      // it never rewrites the owner's saved pins.
+      if(!(replay&&S.pinsSaved)){ let slot=FEED?(S.pins[0]===null?0:-1):S.pins.indexOf(null);   // the feed shows one worker
+        // In the feed a quiz problem follows on from an ended one only while the owner has not chosen a worker himself.
+        if(slot<0&&l.external&&!(FEED&&S.picked)) slot=S.pins.findIndex((p,i)=>{ const o=S.lanes.get(p); return (!FEED||i===0)&&!!o&&o.external&&FINAL.has(o.state); });
+        if(slot>=0){ S.pins[slot]=l.id; if(!replay&&!l.external) savePins(); } }
     }
     // Facts a row may carry from the first request on (DREAM-189): shown when present, never guessed.
     if(typeof d.model==='string'&&d.model) l.model=d.model.slice(0,160);
     const c=d.context;
     if(c&&typeof c==='object'&&count(c.used)!==null&&count(c.window)!==null&&c.window>0) l.context={used:c.used,window:c.window};
+    // DREAM-724: the speeds of its latest request, as the engine measured them (an evaluation's session sends them).
+    const sp=d.speed;
+    if(sp&&typeof sp==='object'){ const g=Number(sp.gen), p=Number(sp.prefill), was=l.speed||{};
+      if((g>0&&isFinite(g))||(p>0&&isFinite(p))) l.speed={gen:g>0&&isFinite(g)?g:was.gen||null,prefill:p>0&&isFinite(p)?p:was.prefill||null,exact:sp.exact!==false}; }
     const kind=d.kind, index=count(d.request_index), request=index===null?'Request':'Request '+index;
+    // DREAM-704: what it is doing now, for the glance: the last thing its events said.
+    if(kind==='thinking_delta'||kind==='thinking_report') l.act='thinking';
+    else if(kind==='text_delta') l.act='writing';
+    else if(kind==='tool_use') l.act='tool:'+String((d.data||{}).name||'tool');
+    else if(kind==='request'||kind==='tool_result') l.act='waiting';
     if(kind==='status'){
+      if(d.status==='peer_message_received'||d.status==='peer_message_undelivered'){
+        const text=typeof d.text==='string'?d.text.slice(0,1000):'';
+        if(text) l.text=text;
+        entry(l,{kind:'peer_message',text}); return;
+      }
       if(d.status==='message_received'||d.status==='message_undelivered'){   // P6: an owner's message taken, or not
         const text=typeof d.text==='string'?d.text.slice(0,1000):'';
         l.pending=Math.max(0,l.pending-1); l.msgs++; if(text) l.text=text;
@@ -225,9 +262,9 @@
         l.pending=0;   // nothing waits for a worker that has ended: its undelivered rows came before this one
         for(const r of l.tools.values()) if(r.badge==='Requested') r.badge=st==='stopped'?'Interrupted':'No result reported';
         l.tools.clear(); ended(l);
-        if(st==='done'&&was!=='done') handoff(l,replay);   // its result went back to the orchestrator
+        if(st==='done'&&was!=='done'&&!l.external) handoff(l,replay);   // its result went back to the orchestrator
       }
-    } else if(kind==='request'){ l.queued=false; started(l); roundFor(l,index).live=true; l.request=request+' · waiting for the reply'; entry(l,{kind:'request',text:l.request}); }
+    } else if(kind==='request'){ l.queued=false; if(!FINAL.has(l.state)&&l.state!=='pausing'&&l.state!=='paused'&&l.state!=='stopping') l.state='working'; started(l); roundFor(l,index).live=true; l.request=request+' · waiting for the reply'; entry(l,{kind:'request',text:l.request}); }
     else if(kind==='response'){
       l.request=request+' · reply received';
       if(count(d.duration_ms)!==null) l.duration=d.duration_ms;
@@ -261,10 +298,21 @@
     }
     else if(kind==='tool_result'){
       const t=d.data||{}, row=l.tools.get(String(t.id||''));
-      if(row){ const out=String(t.content??''); row.badge=out===UNKNOWN_TOOL?WORD.unknown:t.is_error?'Failed':'Returned'; row.out=out.slice(0,2000); l.tools.delete(row.id); }
+      if(row){ const out=String(t.content??'');
+        // DREAM-727: a shell command that ran and ended with an error code is not a failed call: it says its code.
+        const exited=t.is_error&&/bash|shell/i.test(row.name)?/^\(exit (-?\d+)\)/.exec(out):null;
+        row.badge=out===UNKNOWN_TOOL?WORD.unknown:exited?`Exit ${exited[1]}`:t.is_error?'Failed':'Returned'; row.out=out.slice(0,2000); l.tools.delete(row.id); }
     }
   }
   const pinned=()=>S.pins.map(id=>id?S.lanes.get(id)||null:null);
+  // DREAM-704: the worker the feed shows. Chosen by the owner (a click in the list, a digit), it stays.
+  function select(id){ if(!S.lanes.has(id)) return false; S.picked=true; S.pins[0]=id; S.pins[1]=null; savePins(); schedule(); return true; }
+  const ACT={thinking:'Thinking',writing:'Writing',waiting:'Waiting for the model',read:'Reading',edit:'Editing',run:'Running a command',search:'Searching',tool:'Using a tool'};
+  // The word for a worker's state; for one that is working, what it is doing (never a guess: its last event).
+  const doing=l=>{ const st=stateOf(l); if(st!=='working'||!l.act) return WORD[st];
+    if(l.act.startsWith('tool:')){ const name=l.act.slice(5); return DELEGATE.has(name)?'Delegating':ACT[toolKind(name)]; }
+    return ACT[l.act]||WORD[st]; };
+  const stateHTML=l=>{ const st=stateOf(l); return `<span class="nd-state nd-st-${st}" title="${WORD[st]}">${window.DreamActivityStates?.html(window.DreamActivityStates.byState(st),!FINAL.has(st)&&st!=='paused')||''}${esc(FEED?doing(l):WORD[st])}</span>`; };
   function pin(id,slot){
     if(!S.lanes.has(id)) return false;
     const was=S.pins.indexOf(id);
@@ -289,15 +337,17 @@
     turnId++; stopReq++; stopBusy=false;
     const b=document.getElementById('nd-stop'), st=document.getElementById('nd-status');
     if(b){ b.disabled=false; b.textContent='Stop'; }
+    const shared=document.getElementById('stop');if(shared){shared.disabled=false;shared.textContent='Stop';}
     if(st&&stopNote&&st.textContent===stopNote){ st.textContent=''; delete st.dataset.error; }   // only Stop's own words: a send's receipt stays
     stopNote='';
   }
   function onEvent(m,replay){
     const d=m.data, now=replay?null:Date.now();
     switch(m.kind){
-      case 'hello': { const was=S.session; S.provider=String(d?.provider||''); S.model=String(d?.model||'').slice(0,160); S.engine=lanesOf(d?.lanes); S.steeringTarget=d?.steering_target||null; S.session=String(d?.session_id||''); if(!S.order.length) S.pins=loadPins(); if(S.session!==was) stopReset(); break; }
+      case 'hello': { const was=S.session; S.provider=String(d?.provider||''); S.model=String(d?.model||'').slice(0,160); S.identity=d?.model_identity||null; S.engine=lanesOf(d?.lanes); S.steeringTarget=d?.steering_target||null; S.session=String(d?.session_id||''); if(!S.order.length) S.pins=loadPins(); if(S.session!==was) stopReset(); break; }
+      case 'model_identity': S.identity=(d&&typeof d==='object')?d:null; break;   // DREAM-640
       case 'history':
-        S=Object.assign(fresh(),{provider:S.provider,model:S.model,engine:S.engine,steeringTarget:S.steeringTarget,session:S.session,open:S.open}); S.pins=loadPins();
+        S=Object.assign(fresh(),{provider:S.provider,model:S.model,identity:S.identity,engine:S.engine,steeringTarget:S.steeringTarget,session:S.session,open:S.open}); S.pins=loadPins();
         stopReset();   // a reconnect or another session: what Stop said was about the turn this page showed before
         setTimeout(settlePins,0);   // the chat replays the retained events synchronously after this one
         break;
@@ -316,15 +366,18 @@
         // One line per call; back-to-back calls that start workers share one line, since each worker has its own card.
         const t=d||{}, name=String(t.name||'tool').split('__').pop().slice(0,150), call={id:String(t.id||''),target:target(name,t.input),type:typeof t.input?.subagent_type==='string'?t.input.subagent_type:'',badge:'Running'};
         if(name==='present_fs_item_for_download'){ call.dl={path:String(t.input?.path||''),label:String(t.input?.label||'')}; }
+        // DREAM-739: asking another model reads in plain words here too: "Sandman", what it is doing, then how it ended.
+        const sandman=window.DreamSandman?.toolLine(name); if(sandman){ call.sandman=name; call.target=sandman.slice(10); }
         const last=S.messages[S.messages.length-1];
         if(DELEGATE.has(name)&&last&&last.role==='tool'&&last.name===name&&last.calls.length<MAX_LANES) last.calls.push(call);
-        else message('tool',{name,calls:[call],at:now});
+        else message('tool',{name:sandman?'Sandman':name,calls:[call],at:now});
         if(call.id) S.tools.set(call.id,call);
         break;
       }
       case 'tool_result': {
         const t=d||{}, call=S.tools.get(String(t.id||'')); if(!call) break;
         call.badge=t.is_error?'Failed':'Completed'; S.tools.delete(call.id);
+        if(call.sandman){ const line=window.DreamSandman?.toolLine(call.sandman,t.content??''); if(line) call.target=line.slice(10); }
         // present_fs_item_for_download that worked: a download card, as the chat shows one. It is built from the call
         // and its own result, both of which the history replays, so nothing of another call can reach it and the card
         // is here again after a reconnect or a reload. The link carries the path as the call wrote it (the route takes
@@ -363,13 +416,12 @@
   window.addEventListener('dream:event',e=>{try{onEvent(e.detail.m,!!e.detail.replay);}catch(err){console.error(err);}});
 
   // --- the page ------------------------------------------------------------------------------------------------------
-  // The page's header and work bar are not shown in this view (nested.css, DREAM-239: the owner's [feedback]);
-  // the orchestrator column's More menu clicks their controls, so nothing they did is lost.
-  const MENU=[['New chat','studio-new'],['Controls','dream-controls-open'],['Council','dream-council-open'],['Create','dream-create-open'],
-    ['Context','dream-inspect-toggle'],['Design','studio-design'],['Checkpoints','studio-checkpoints'],['Metrics','railtoggle']];
-  const page=el('section',null,{id:'dream-nested-page',class:'nd','aria-label':'Nested Dream'});page.hidden=true;
+  // The page's header and work bar are not shown in this view (nested.css, DREAM-239: the owner's [feedback]); the orchestrator column's More menu clicks their controls, so nothing they did is lost.
+  const MENU=[['New chat','studio-new'],['Create','dream-create-open'],
+    ['Optimize prompt','dream-optimize-open'],['Context','dream-inspect-toggle'],['Design','studio-design'],['Checkpoints','studio-checkpoints'],['Metrics','railtoggle']];
+  const page=el('section',null,{id:'dream-nested-page',class:'nd','aria-label':'Lucid Dream'});page.hidden=true;
   page.innerHTML=`
-    <div class="nd-app">
+    <div class="nd-app" data-nd-layout="${FEED?'feed':'cards'}">
       <div class="nd-top" role="region" aria-label="Workers at a glance">
         <span class="nd-title">Workers</span>
         <span class="nd-maxw" id="nd-maxw" hidden><label class="nd-max-l" for="nd-max">Max agents</label><input class="nd-max" id="nd-max" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="No limit" data-fk="max" aria-describedby="nd-max-hint"><span class="nd-sr" id="nd-max-hint">${MAX_HINT}</span></span>
@@ -393,7 +445,7 @@
             <button type="button" class="nd-pill" id="nd-pause-all" data-fk="pause-all" disabled title="${PAUSE_ALL}" aria-label="Pause all">${ICON.pause}<span class="nd-lbl" aria-hidden="true">Pause all</span></button><span class="nd-sr" id="nd-pause-why"></span>
           </div>
           <span class="nd-model" id="nd-model" title="The orchestrator's model"></span>
-          <details class="nd-menu" id="nd-menu"><summary class="nd-iconbtn" data-fk="menu" aria-label="More: new chat, controls, council, create, context, design, checkpoints, metrics" title="More">${ICON.more}</summary>
+          <details class="nd-menu" id="nd-menu"><summary class="nd-iconbtn" data-fk="menu" aria-label="More: new chat, create, context, design, checkpoints, metrics" title="More">${ICON.more}</summary>
             <div class="nd-menu-list" role="menu">${MENU.map(([label,id])=>`<button type="button" role="menuitem" data-proxy="${id}">${label}</button>`).join('')}</div></details>
         </div>
         <div class="nd-orch-body" id="nd-orch-body">
@@ -441,6 +493,8 @@
   const col=$('nd-orch-body'); let firstAsk=null, ownerAt=-Infinity, autoTop=-1, resizedAt=-Infinity;
   col.addEventListener('scroll',()=>{ if(Math.abs(col.scrollTop-autoTop)>1&&performance.now()-resizedAt>500) ownerAt=performance.now(); },{passive:true});
   new ResizeObserver(()=>schedule()).observe($('nd-stack-first'));   // its size moves with the column and the window: fit the stack again
+  // DREAM-638: and the composer's: a second line typed into it grew it over the last choice of a waiting request.
+  { const foot=page.querySelector('.nd-composer'); if(foot) new ResizeObserver(()=>schedule()).observe(foot); }
   // A window that only got shorter moves the composer, not the first item: fit and reveal on every resize.
   addEventListener('resize',()=>{ resizedAt=performance.now(); schedule(); });
   function revealFirst(){
@@ -467,7 +521,7 @@
     // local helpers' -- never the SDK's; with none of Dream's own live and one of the SDK's live, it is refused in the
     // SDK's words, said here.
     const pa=$('nd-pause-all'), own=S.order.filter(l=>!sdk(l)), why=$('nd-pause-why');
-    const sdkOnly=!own.some(l=>!FINAL.has(l.state)&&l.state!=='stopping')&&S.order.some(l=>sdk(l)&&!FINAL.has(l.state));
+    const sdkOnly=!own.some(l=>!FINAL.has(l.state)&&l.state!=='stopping')&&S.order.some(l=>sdk(l)&&!l.external&&!FINAL.has(l.state));
     pa.disabled=pauseAllBusy||!own.some(l=>PAUSABLE.has(l.state)); if(pauseAllBusy) pa.setAttribute('aria-busy','true'); else pa.removeAttribute('aria-busy');
     const title=sdkOnly?SDK_ALL:S.provider===CLAUDE?PAUSE_ALL_CLAUDE:PAUSE_ALL;   // on Claude it never reaches the SDK's workers
     if(pa.title!==title){ pa.title=title; why.textContent=sdkOnly?SDK_ALL:'';
@@ -475,7 +529,9 @@
     $('nd-ctl-note').textContent=ctlNote; $('nd-max-note').textContent=maxCtl.note;
     $('nd-notes').hidden=!ctlNote&&!maxCtl.note;
     maxField();
-    $('nd-model').textContent=S.model;
+    { const id=S.identity||{}, said=typeof id.reported==='string'?id.reported.slice(0,160):'', wrong=!!said&&id.agrees===false;   // DREAM-640
+      $('nd-model').textContent=wrong?'⚠ '+said:(S.model||said)+(said?' ✓':'');
+      $('nd-model').title=wrong?'The provider says '+said+' is answering, not the model Dream asked for ('+S.model+').':said?"The orchestrator's model, confirmed by the provider: "+said:"The orchestrator's model"; }
     $('nd-lanes').title=S.provider==='MachX'?"The engine's lanes: how many of this session's workers can run at once"
       :S.provider===CLAUDE?"The local engine's lanes: how many of Claude's local helpers can run at once":"Parallel workers: how many of this session's workers run at once";
     const e=S.engine;
@@ -483,8 +539,8 @@
   }
   // One activity row per tool call (the mockup's): its icon, the tool, the one thing it touched, how it ended, and the
   // tail of what it returned.
-  const badgeHTML=b=>`<span class="nd-badge${/^(Failed|Interrupted|No result)/.test(b)?' nd-bad':''}">${esc(b)}</span>`;
-  const toolHTML=(r,out)=>`<div class="nd-tool"><span class="nd-ic">${ICON[toolKind(r.name)]}</span><span class="nd-tool-line"><span class="nd-tool-name">${esc(r.name)}</span><code class="nd-tool-args">${esc(r.target??r.args)}</code>${badgeHTML(r.badge)}</span>${out?`<span class="nd-tool-out">${esc(out)}</span>`:''}</div>`;
+  const badgeHTML=b=>`<span class="nd-badge${/^(Failed|Interrupted|No result)/.test(b)?' nd-bad':/^Exit /.test(b)?' nd-warn':''}"${/^Exit /.test(b)?' title="The command ran and ended with this error code"':''}>${esc(b)}</span>`;
+  const toolHTML=(r,out)=>`<div class="nd-tool"><span class="nd-ic">${window.DreamActivityStates?.html(/^(Running|Requested)$/.test(r.badge)?window.DreamActivityStates.byTool(r.name):r.badge==='Failed'?'error':/^(Completed|Returned)$/.test(r.badge)?'complete':'interrupted',/^(Running|Requested)$/.test(r.badge))||ICON[toolKind(r.name)]}</span><span class="nd-tool-line"><span class="nd-tool-name">${esc(r.name)}</span><code class="nd-tool-args">${esc(r.target??r.args)}</code>${badgeHTML(r.badge)}</span>${out?`<span class="nd-tool-out">${esc(out)}</span>`:''}</div>`;
   const rowsHTML=l=>l.rows.length?`<div class="nd-tools">${l.rows.map(r=>toolHTML(r,r.out?tail(r.out,200):'')).join('')}</div>`:'';
   // Collapsed, the summary shows the latest line of the thinking (owner: streaming text visible when collapsed).
   const writingHTML=()=>S.writing?`<details class="nd-think nd-writing" data-think="writing"${S.open.has('writing')?' open':''}><summary><span class="nd-think-caret" aria-hidden="true"></span><span class="nd-think-label">Writing</span><span class="nd-tail"><bdi>${esc(tail(S.writing.replace(/\s+/g,' '),600))}</bdi></span></summary><pre class="nd-full">${esc(tail(S.writing,WRITING_SHOWN))}</pre></details>`:'';
@@ -501,12 +557,30 @@
     }
     const out=written(l), st=stateOf(l);
     w.className=`nd-win nd-${st}`; w.setAttribute('aria-label',`Pinned window ${slot+1}: ${l.n} ${l.agent}, ${WORD[st]}`);
-    w.querySelector('.nd-whead').innerHTML=`<div class="nd-wrow">${pipHTML(l,false)}<span class="nd-nm">${esc(l.agent)}</span>${l.model?`<span class="nd-md" title="Model">${esc(l.model)}</span>`:''}<span class="nd-rt"><span class="nd-state">${WORD[st]}</span>${ranHTML(l)}${rateHTML(l)}${ctlHTML(l,'w')}<button type="button" class="nd-iconbtn" data-unpin="${esc(l.id)}" data-fk="unpin-${slot}" aria-pressed="true" aria-label="Unpin ${l.n} ${esc(l.agent)}" title="Unpin">${PIN}</button></span></div>
+    w.querySelector('.nd-whead').innerHTML=`<div class="nd-wrow">${pipHTML(l,false)}<span class="nd-nm">${esc(l.agent)}</span>${l.model?`<span class="nd-md" title="Model">${esc(l.model)}</span>`:''}<span class="nd-rt">${stateHTML(l)}${ranHTML(l)}${rateHTML(l)}${ctlHTML(l,'w')}<button type="button" class="nd-iconbtn" data-unpin="${esc(l.id)}" data-fk="unpin-${slot}" aria-pressed="true" aria-label="Unpin ${l.n} ${esc(l.agent)}" title="Unpin">${PIN}</button></span></div>
         <p class="nd-headline">${esc(l.text)}</p>${noteHTML(l)}`;
-    w.querySelector('.nd-wbody').innerHTML=`${rowsHTML(l)}${thinkHTML(thinking(l),'w:'+l.id)}${out?`<p class="nd-stream">${esc(out)}</p>`:''}`;
+    const body=w.querySelector('.nd-wbody'), html=FEED?feedHTML(l):`${rowsHTML(l)}${thinkHTML(thinking(l),'w:'+l.id)}${out?`<p class="nd-stream">${esc(out)}</p>`:''}`;
+    // The feed is rebuilt only when it changed: a redraw for something else leaves it, and its scroll, alone.
+    if(!FEED||body.ndHTML!==html){ body.innerHTML=html; body.ndHTML=html; }
     const q=w.querySelector('.nd-wq'), qTop=q.scrollTop;   // its waiting requests, answerable here as in the stack
     q.innerHTML=st==='needs'?asksOf(l).map(a=>askHTML(a,'w')).join(''):''; q.scrollTop=qTop;
     syncSay(sayBox(l,'w'),l);
+  }
+  // DREAM-704: one worker's feed, in the order things happened. Requests are not listed (the line under the feed says
+  // where the request stands); thinking folds to its last lines; a tool call shows what it touched and the end of
+  // its result.
+  function feedHTML(l){
+    const out=[]; let k=0;
+    if(l.omitted) out.push(`<p class="nd-muted">${l.omitted} earlier entries are no longer kept.</p>`);
+    for(const e of l.log){ k++;
+      if(e.kind==='request'||e.kind==='response') continue;
+      if(e.kind==='status') out.push(`<p class="nd-fe nd-fe-status nd-st-${esc(e.state||'')}"><span class="nd-badge">${esc(WORD[e.state]||e.state||'')}</span> ${esc(e.text||'')}</p>`);
+      else if(e.kind==='thinking') out.push(thinkHTML(e.text,'f:'+l.id+':'+k));
+      else if(e.kind==='tool') out.push(`<div class="nd-tools nd-fe">${toolHTML(e.row,e.row.out?tail(e.row.out,600):'')}</div>`);
+      else if(e.kind==='message'||e.kind==='peer_message') out.push(`<p class="nd-fe nd-fe-msg"><span class="nd-badge">${e.kind==='message'?'Your message':'Peer message'}</span> ${esc(e.text||'')}</p>`);
+      else if(e.text) out.push(`<p class="nd-stream nd-fe">${esc(e.text)}</p>`);
+    }
+    return out.join('')||'<p class="nd-muted">Nothing from this worker yet.</p>';
   }
   function cardText(l){
     const out=written(l), th=thinking(l);
@@ -517,12 +591,12 @@
     return l.request?`<span class="nd-out">${esc(l.request)}</span>`:'';   // the headline already carries the status text (a queued reason, once)
   }
   const cardHTML=l=>{ const st=stateOf(l); return `<article class="nd-card nd-${st}" data-run-id="${esc(l.id)}" tabindex="0" draggable="true" data-fk="card-${l.n}" aria-label="${l.n} ${esc(l.agent)}, ${WORD[st]}">
-      <div class="nd-chead"><div class="nd-wrow">${pipHTML(l,false)}<span class="nd-nm">${esc(l.agent)}</span><span class="nd-rt"><span class="nd-state">${WORD[st]}</span>${clockHTML(l)}${rateHTML(l)}</span></div><p class="nd-headline">${esc(l.text)}</p>${noteHTML(l)}</div>
+      <div class="nd-chead"><div class="nd-wrow">${pipHTML(l,false)}<span class="nd-nm">${esc(l.agent)}</span><span class="nd-rt"><span class="nd-state">${window.DreamActivityStates?.html(window.DreamActivityStates.byState(st),!FINAL.has(st)&&st!=='paused')||''}${WORD[st]}</span>${clockHTML(l)}${rateHTML(l)}</span></div><p class="nd-headline">${esc(l.text)}</p>${noteHTML(l)}</div>
       <div class="nd-cbody">${cardText(l)}</div>
       <div class="nd-cfoot"><span class="nd-cleft">${l.context?`<span class="nd-num" title="${l.context.used.toLocaleString()} of ${l.context.window.toLocaleString()} tokens">${Math.round(100*l.context.used/l.context.window)}% of context</span>`:''}</span>${ctlHTML(l,'c')}<button type="button" class="nd-iconbtn" data-pin="${esc(l.id)}" data-fk="pin-${l.n}" aria-label="Pin ${l.n} ${esc(l.agent)} to a window" title="Pin to a window">${PIN}</button></div>
     </article>`; };
   function emptyHTML(){
-    if(SILENT.has(S.provider)) return `<div class="nd-empty" role="status"><p class="nd-provider-note">This provider does not report worker activity.</p><p>Nested Dream shows the task sub-agents of an OpenAI-compatible engine (MachX, OpenAI or xAI) and of a Claude-led session; the coding CLIs run theirs out of sight.</p><p>Next: start a session on one of those to see workers here.</p></div>`;
+    if(SILENT.has(S.provider)) return `<div class="nd-empty" role="status"><p class="nd-provider-note">This provider does not report worker activity.</p><p>Lucid Dream shows the task sub-agents of an OpenAI-compatible engine (MachX, OpenAI or xAI) and of a Claude-led session; the coding CLIs run theirs out of sight.</p><p>Next: start a session on one of those to see workers here.</p></div>`;
     if(S.provider===CLAUDE) return `<div class="nd-empty" role="status"><h2>No workers yet</h2><p>${EMPTY_CLAUDE}</p><p>Next: give it a goal in the box on the left.</p></div>`;
     return `<div class="nd-empty" role="status"><h2>No workers yet</h2><p>Workers appear here when the orchestrator delegates with its task tool during a turn.</p><p>Next: give it a goal in the box on the left.</p></div>`;
   }
@@ -534,7 +608,11 @@
     hPin.hidden=false;
     const scroll=new Map();
     box.querySelectorAll('.nd-wbody').forEach(b=>scroll.set(b.dataset.body,b.scrollHeight-b.scrollTop-b.clientHeight<48?-1:b.scrollTop));
+    // DREAM-704: the feed always shows a worker when there is one -- the owner's choice, else the first still going.
+    if(FEED&&!S.lanes.has(S.pins[0])){ S.pins[0]=(v.find(l=>!FINAL.has(l.state))||v[v.length-1]).id; S.pins[1]=null; }
     const p=pinned();
+    if(FEED){ win(slots[0],p[0],0); if(slots[1].firstChild) slots[1].innerHTML=''; hPin.hidden=true; if(track.firstChild) track.innerHTML='';
+      box.querySelectorAll('.nd-wbody').forEach(b=>{const s=scroll.get(b.dataset.body);b.scrollTop=s===undefined||s===-1?b.scrollHeight:s;}); return; }
     win(slots[0],p[0],0); win(slots[1],p[1],1);
     box.querySelectorAll('.nd-wbody').forEach(b=>{const s=scroll.get(b.dataset.body);b.scrollTop=s===undefined||s===-1?b.scrollHeight:s;});
     const rest=v.filter(l=>!S.pins.includes(l.id)), left=track.scrollLeft;
@@ -547,7 +625,7 @@
   // how many it handed out and how they stand (each worker's own card says the rest).
   function callsHTML(m){
     const c=m.calls, kind=DELEGATE.has(m.name)?'handoff':toolKind(m.name), when=m.at?`<span class="nd-when">${hhmm(m.at)}</span>`:'';
-    if(c.length===1) return `<div class="nd-msg nd-tool-msg"><span class="nd-ic">${ICON[kind]}</span><span class="nd-tool-name">${esc(m.name)}</span><code class="nd-tool-args">${esc(c[0].target)}</code>${badgeHTML(c[0].badge)}${when}</div>`;
+    if(c.length===1) return `<div class="nd-msg nd-tool-msg"><span class="nd-ic">${window.DreamActivityStates?.html(/^(Running|Requested)$/.test(c[0].badge)?window.DreamActivityStates.byTool(m.name):c[0].badge==='Failed'?'error':/^(Completed|Returned)$/.test(c[0].badge)?'complete':'interrupted',/^(Running|Requested)$/.test(c[0].badge))||ICON[kind]}</span><span class="nd-tool-name">${esc(m.name)}</span><code class="nd-tool-args">${esc(c[0].target)}</code>${badgeHTML(c[0].badge)}${when}</div>`;
     const types=[...new Set(c.map(x=>x.type).filter(Boolean))], to=types.length===1?types[0]:'workers', tally=new Map();
     for(const x of c) tally.set(x.badge,(tally.get(x.badge)||0)+1);
     const sum=[...tally].map(([b,n])=>`${n} ${b.toLowerCase()}`).join(' · ');
@@ -616,7 +694,7 @@
   if(stream) new MutationObserver(ms=>{ if(ms.some(m=>[...m.addedNodes,...m.removedNodes].some(n=>n.nodeType===1&&n.matches('form.qform')))) schedule(); }).observe(stream,{childList:true});
   const needsDrawn=[null,null];   // the HTML the stack's two boxes hold now
   function needs(){
-    const asks=[...S.asks.values()], forms=openForms(), fails=S.order.filter(l=>(l.state==='failed'||l.state==='stopped')&&l.turn===S.turnNo);
+    const asks=[...S.asks.values()], forms=openForms(), fails=S.order.filter(l=>(l.state==='failed'||l.state==='stopped')&&l.turn===S.turnNo&&!l.external);
     if(!fails.length) needsShut=null;   // nothing to fold (a new turn cleared them): the next ones start as the window says
     const shut=fails.length>0&&(needsShut??SHORT.matches), fold=$('nd-needs-fold'), n=asks.length+forms.length+fails.length;
     const items=[...asks.map(a=>askHTML(a,'s')),...forms.map(formHTML),...(shut?[]:fails.map(failHTML))], rest=$('nd-stack-rest'), top=rest.scrollTop;
@@ -624,6 +702,8 @@
     if(shut&&document.activeElement?.closest?.('#nd-stack .nd-ask-fail')) focusAfter='#nd-needs-fold';   // the focused row folds away (a resize to a short window)
     fold.hidden=!fails.length; fold.textContent=shut?`Show failed or stopped (${fails.length})`:'Hide failed or stopped'; fold.setAttribute('aria-expanded',String(!shut));
     $('nd-stack').hidden=n>0&&!items.length; $('nd-needs-sec').classList.toggle('nd-asking',asks.length+forms.length>0);
+    document.documentElement.toggleAttribute('data-nd-asking',asks.length+forms.length>0);   // DREAM-643: the composer's counts row gives way while a request waits in a short window
+
     // Rewritten only when the content changed (the owner, 2026-10-04: [feedback]): every stream event comes through here, and replacing the rows each time swapped a
     // button between a click's press and release and sent an opened report back to its top.
     const firstHTML=items.length?items[0]:n?'':'<p class="nd-muted">Nothing is waiting on you.</p>', restHTML=items.slice(1).join('');
@@ -642,7 +722,24 @@
     for(const m of $('nd-stack').querySelectorAll('.nd-more')){ const r=$(m.getAttribute('aria-controls'));
       m.hidden=!r||!(r.classList.contains('nd-whole')?'fail' in m.dataset||SHORT.matches:r.scrollHeight>r.clientHeight+1||r.scrollWidth>r.clientWidth+1); }
     const sec=$('nd-needs-sec'), rest=$('nd-stack-rest'); sec.style.minHeight='';
-    if(rest.offsetHeight) sec.style.minHeight=`${sec.offsetHeight-rest.offsetHeight+Math.min(rest.offsetHeight,REST_FLOOR,rest.firstElementChild?.offsetHeight||REST_FLOOR)}px`;   // one item of it: a failed worker's row is half of 6rem
+    if(rest.offsetHeight){
+      const without=sec.offsetHeight-rest.offsetHeight, one=Math.min(rest.offsetHeight,REST_FLOOR,rest.firstElementChild?.offsetHeight||REST_FLOOR);
+      sec.style.minHeight=`${without+one}px`;   // one item of it: a failed worker's row is half of 6rem
+      // DREAM-678: in a narrow column a row takes two lines, and even one row of the rest box can leave the
+      // conversation less than its share (the whole column then scrolled). The rest box gives up the difference:
+      // it scrolls, and keeps a strip so it is still seen to be there.
+      // DREAM-680: worked out from the room the column's other parts leave (the column's own overflow can come
+      // from an opened goal or the plan, which this list cannot cure), and never below a full focus target.
+      // DREAM-682: only while nothing in the list is asking. A request waiting for an answer keeps its full row
+      // (a too-short column scrolls instead, as before).
+      const body=$('nd-orch-body'), convo=$('nd-orch-scroll');
+      if(body&&convo&&!sec.classList.contains('nd-asking')){
+        let others=0; for(const part of body.children) if(part!==sec&&part!==convo&&!part.hidden) others+=part.offsetHeight;
+        const share=Math.max(192,body.clientHeight*.4);   // nested.css: the conversation's minimum
+        const room=body.clientHeight-others-share;
+        if(room<without+one) sec.style.minHeight=`${without+Math.max(Math.min(one,44),Math.min(one,room-without))}px`;
+      }
+    }
   }
   function keep(fn){const a=document.activeElement,k=a&&a.dataset?a.dataset.fk:null;fn();if(k){const n=page.querySelector(`[data-fk="${k}"]`);if(n&&n!==document.activeElement)n.focus({preventScroll:true});}}
   const listeners=new Set();
@@ -652,7 +749,7 @@
     keep(()=>{top();orch();lanes();});
     page.querySelectorAll('details.nd-think').forEach(d=>{d.ontoggle=()=>{if(d.open)S.open.add(d.dataset.think);else S.open.delete(d.dataset.think);};});
     for(const fn of listeners){ try{ fn(); }catch(e){ console.error(e); } }
-    const plan=$('nd-plan'); if(plan&&plan.parentElement!==col) col.append(plan);   // nested-plan.js mounts it by the composer: into the scroll box
+    const plan=$('nd-plan'); if(plan&&plan.parentElement!==col){ col.append(plan); fitNeeds(); }   // nested-plan.js mounts it by the composer: into the scroll box; DREAM-680: fit again once it takes its room
     // A pin, an unpin, an answer or a control moved or disabled the focused control: after every view re-rendered, and
     // only when the focus was lost (the owner may have moved on, say to a text box).
     if(focusAfter){ const f=focusAfter; focusAfter=null; const a=document.activeElement;
@@ -687,9 +784,9 @@
   const STOP_ASKED='Stop requested. The turn is still running until Dream reports that it ended.';
   const STOP_NONE='Nothing was stopped: Dream reported nothing it could interrupt. If this turn is still running, it was not asked to stop.';
   const STOP_UNSAID='Dream answered without saying whether it interrupted anything. Treat the turn as still running.';
-  async function stopTurn(){
+  async function stopTurn(button){
     if(stopBusy||!S.turn) return;
-    const b=$('nd-stop'), st=$('nd-status'), mine=++stopReq, key=turnKey();
+    const b=button instanceof HTMLElement?button:$('nd-stop'), st=$('nd-status'), mine=++stopReq, key=turnKey();
     const say=(text,bad)=>{ if(mine!==stopReq||key!==turnKey()||!S.turn) return;   // asked of a turn that is gone
       st.textContent=stopNote=text; if(bad) st.dataset.error='true'; else delete st.dataset.error; };
     stopBusy=true; stopNote=''; b.disabled=true; b.textContent='Stopping…'; st.textContent=''; delete st.dataset.error;
@@ -708,7 +805,16 @@
   const laneFocus=(id,where)=>{ const k=CSS.escape(id);
     return where==='d'?$('nd-pin-btn')||$('nd-back'):page.querySelector(`.nd-${where==='c'?'card':'win'}[data-run-id="${k}"]`)||page.querySelector(`.nd-pips [data-run-id="${k}"]`); };
   async function control(id,action){
-    const l=S.lanes.get(id); if(!l||l.busy||FINAL.has(l.state)||sdk(l)) return;   // the SDK's worker: never a request
+    const l=S.lanes.get(id); if(!l||l.busy||FINAL.has(l.state)) return;
+    if(l.external){   // DREAM-707: a quiz problem is paused, resumed and stopped by its own runner; its state comes back in its lines
+      if(!xctl) return;
+      l.busy=true; l.note=''; schedule();
+      try{ await xctl(id,action); if(!FINAL.has(l.state)) l.state=action==='agent_stop'?'stopping':action==='agent_pause'?'pausing':l.state; }
+      catch(e){ l.note=e.message; announce(e.message); }
+      finally{ l.busy=false; schedule(); }
+      return;
+    }
+    if(sdk(l)) return;   // the SDK's worker: never a request
     const a=document.activeElement, fk=a&&page.contains(a)&&a.dataset.fk?a.dataset.fk:null, where=fk&&(fk.match(/^ctl-([wcd])-/)||[])[1];
     const seqs=new Map([[l,l.seq]]);
     l.busy=true; l.note=''; schedule();
@@ -734,18 +840,39 @@
   // refused request, or a settings file Dream cannot use -- shows the field off with Dream's reason.
   const maxCtl={shown:false,value:null,off:false,busy:false,note:'',hint:MAX_HINT};
   let maxSaved=0, maxDirty=false;   // the saves answered so far; the owner has typed since the field last showed an answer
+  const maxScope=()=>JSON.stringify([window.DREAM_SESSION?.workspace??null,window.DREAM_SESSION?.session_id??null]);
+  const maxIdentity=v=>v&&(typeof v.workspace==='string'||v.workspace===null)&&typeof v.session_id==='string'&&v.session_id?JSON.stringify([v.workspace,v.session_id]):null;
+  let maxEpoch=0,maxObserved=maxScope(),maxOrigin=null;
+  const maxDrafts=new Map();
+  function maxReset(force=false){
+    const next=maxScope();if(!force&&next===maxObserved)return;
+    if(maxDirty&&maxIdentity(maxOrigin))maxDrafts.set(maxIdentity(maxOrigin),$('nd-max').value);
+    maxObserved=force?null:next;maxEpoch++;maxSaved++;maxOrigin=null;maxDirty=false;
+    maxCtl.value=null;maxCtl.off=true;maxCtl.busy=false;
+    maxCtl.note=maxDrafts.size?'Unsaved Max agents value is kept for its original workspace and session.':'Refresh Max agents for this workspace.';
+    maxField();schedule();if(!force&&!page.hidden)maxRead();
+  }
+  window.addEventListener('dream:project-reset',()=>maxReset(true));
+  window.addEventListener('dream:session',()=>maxReset());
   function maxView(v){
     if(v&&v.ok===false) throw new Error(typeof v.error==='string'&&v.error?v.error:'Dream could not read its settings.');
-    let row=null; for(const s of Array.isArray(v?.sections)?v.sections:[]) for(const r of Array.isArray(s?.rows)?s.rows:[]) if(r&&r.key===MAX) row=r;
-    if(!row){ maxCtl.shown=false; return; }
+    let row=v?.relocated?.[MAX]||null; for(const s of Array.isArray(v?.sections)?v.sections:[]) for(const r of Array.isArray(s?.rows)?s.rows:[]) if(r&&r.key===MAX) row=r;
+    if(!row){ maxCtl.shown=false; maxOrigin=null; return; }
     maxCtl.shown=true; maxCtl.value=row.value??null;
-    maxCtl.off=!row.edit;   // a row Dream will not change here (set by the environment): read-only, its reason as the hint
+    maxOrigin=maxIdentity(v)?v:null;
+    maxCtl.off=!row.edit||!maxOrigin;   // a row Dream will not change here (set by the environment): read-only, its reason as the hint
     maxCtl.hint=[typeof row.help==='string'&&row.help?row.help:MAX_HINT,typeof row.locked==='string'?row.locked:''].filter(Boolean).join(' ');
   }
   async function maxRead(){
-    const at=maxSaved;
-    try{ const v=await post('settings_get',{}); if(at!==maxSaved) return; maxView(v); maxCtl.note=''; }
-    catch(e){ if(at!==maxSaved) return; maxCtl.shown=true; maxCtl.value=null; maxCtl.off=true; maxCtl.note=e.message; }
+    const at=maxSaved,epoch=maxEpoch,scope=maxScope();
+    try{ const v=await post('settings_get',{}); if(at!==maxSaved||epoch!==maxEpoch||scope!==maxScope()) return;
+      const session=window.DREAM_SESSION;
+      if(maxIdentity(v)&&session&&(v.workspace!==(session.workspace??null)||(v.settings_session_kind!=='startup'&&v.session_id!==session.session_id)))throw new Error('Refresh Max agents: the workspace or session changed.');
+      const returning=maxIdentity(maxOrigin)!==maxIdentity(v);
+      maxView(v);maxCtl.note=maxOrigin?'':'Refresh Settings: the workspace identity is unavailable.';
+      if(returning&&maxOrigin&&maxDrafts.has(maxIdentity(maxOrigin))){$('nd-max').value=maxDrafts.get(maxIdentity(maxOrigin));maxDirty=true;maxCtl.note='Restored unsaved Max agents value for this workspace and session.';}
+    }
+    catch(e){ if(at!==maxSaved||epoch!==maxEpoch||scope!==maxScope()) return; maxCtl.shown=true; maxCtl.value=null; maxCtl.off=true; maxCtl.note=e.message; }
     schedule();
   }
   // What the owner typed, as the server is sent it: empty is no limit (null), a whole number is that number, anything
@@ -753,10 +880,16 @@
   async function maxSave(){
     const box=$('nd-max'); if(maxCtl.busy||maxCtl.off||!box) return;
     const text=box.value.trim(), value=text===''?null:/^\d+$/.test(text)?Number(text):text;
+    const epoch=maxEpoch,scope=maxScope(),origin=maxOrigin;
+    if(!maxIdentity(origin)||(window.DREAM_SESSION&&(origin.workspace!==(window.DREAM_SESSION.workspace??null)||(origin.settings_session_kind!=='startup'&&origin.session_id!==window.DREAM_SESSION.session_id)))){maxCtl.note='Refresh Settings before saving Max agents.';schedule();return;}
     maxCtl.busy=true; maxCtl.note=''; schedule();
-    try{ const res=await post('settings_save',{key:MAX,value,scope:'global'}); maxSaved++; maxView(res?.settings); }
-    catch(e){ maxSaved++; maxCtl.note=e.message; }   // said once, by the note (a polite live region)
-    finally{ maxCtl.busy=false; maxDirty=false; schedule(); }
+    try{ const res=await post('settings_save',{key:MAX,value,scope:'global',expected_workspace:origin.workspace,expected_session_id:origin.session_id});
+      if(epoch!==maxEpoch||scope!==maxScope())return;
+      if(maxIdentity(res?.settings)!==maxIdentity(origin))throw new Error('Refresh Max agents: the response belongs to another workspace or session.');
+      maxSaved++;maxDrafts.delete(maxIdentity(origin));maxView(res?.settings);
+    }
+    catch(e){ if(epoch!==maxEpoch||scope!==maxScope())return;maxSaved++; maxCtl.note=e.message; }   // said once, by the note (a polite live region)
+    finally{ if(epoch!==maxEpoch||scope!==maxScope())return;maxCtl.busy=false; maxDirty=false; schedule(); }
   }
   function maxField(){
     const w=$('nd-maxw'), box=$('nd-max');
@@ -770,9 +903,9 @@
   function announce(text){ const r=$('nd-live'); r.textContent=''; requestAnimationFrame(()=>{ r.textContent=text; }); }
   // The same two buttons in a window's header, a card's foot and the drawer's detail (`where` keeps their focus keys apart).
   function ctlHTML(l,where){
-    if(sdk(l)){   // the SDK's worker: both off, saying why to the pointer (title) and to a screen reader (described by)
-      const why=`nd-ro-${where}-${l.n}`, b=(cls,fk,label,icon)=>`<button type="button" class="nd-iconbtn nd-ctl ${cls}" data-fk="ctl-${where}-${fk}-${l.n}" disabled aria-describedby="${why}" title="${SDK_ONE}">${icon}<span class="nd-sr">${label}</span></button>`;
-      return `<span class="nd-ctls" role="group" aria-label="Controls for ${l.n} ${esc(l.agent)}">${b('nd-ctl-pause','p','Pause',ICON.pause)}${b('nd-ctl-stop','s','Stop',ICON.stop)}<span class="nd-sr" id="${why}">${SDK_ONE}</span></span>`;
+    if(sdk(l)&&!(l.external&&xctl)){   // the SDK's worker: both off, saying why to the pointer (title) and to a screen reader (described by)
+      const why=`nd-ro-${where}-${l.n}`, b=(cls,fk,label,icon)=>`<button type="button" class="nd-iconbtn nd-ctl ${cls}" data-fk="ctl-${where}-${fk}-${l.n}" disabled aria-describedby="${why}" title="${roWhy(l)}">${icon}<span class="nd-sr">${label}</span></button>`;
+      return `<span class="nd-ctls" role="group" aria-label="Controls for ${l.n} ${esc(l.agent)}">${b('nd-ctl-pause','p','Pause',ICON.pause)}${b('nd-ctl-stop','s','Stop',ICON.stop)}<span class="nd-sr" id="${why}">${roWhy(l)}</span></span>`;
     }
     const done=FINAL.has(l.state), off=l.busy||done||l.state==='stopping', resume=l.state==='pausing'||l.state==='paused', busy=l.busy?' aria-busy="true"':'';
     const b=(cls,act,fk,label,icon,title,no)=>`<button type="button" class="nd-iconbtn nd-ctl ${cls}" data-ctl="${act}" data-run="${esc(l.id)}" data-fk="ctl-${where}-${fk}-${l.n}"${off||no?' disabled':''}${busy} title="${done?'This worker has finished':title}">${icon}<span class="nd-sr">${label}</span></button>`;
@@ -806,7 +939,7 @@
   // while a turn runs, a message between turns), in words that say which worker and what ended it.
   const retryText=l=>`Please retry the ${l.agent} worker; it ${l.state==='stopped'?'was stopped':'failed'}${l.text?`: ${l.text.slice(0,300)}`:'.'}`;
   const retried=new Set();   // run ids whose retry the orchestrator has taken: said, and not sent again
-  const retryHTML=(l,where)=>`${retried.has(l.id)?'<span class="nd-retried">Retry asked</span>':''}<button type="button" class="nd-pill nd-retry" data-retry="${esc(l.id)}" data-fk="retry-${where}-${l.n}"${where==='s'?` aria-label="Ask the orchestrator to retry ${esc(l.agent)}" title="Ask the orchestrator to retry ${esc(l.agent)}"`:''}${sending||retried.has(l.id)?' disabled':''}>${where==='s'?'Retry':`Ask the orchestrator to retry ${esc(l.agent)}`}</button>`;
+  const retryHTML=(l,where)=>l.external?'':`${retried.has(l.id)?'<span class="nd-retried">Retry asked</span>':''}<button type="button" class="nd-pill nd-retry" data-retry="${esc(l.id)}" data-fk="retry-${where}-${l.n}"${where==='s'?` aria-label="Ask the orchestrator to retry ${esc(l.agent)}" title="Ask the orchestrator to retry ${esc(l.agent)}"`:''}${sending||retried.has(l.id)?' disabled':''}>${where==='s'?'Retry':`Ask the orchestrator to retry ${esc(l.agent)}`}</button>`;
   // P6 (DREAM-193): a message to one worker, from its pinned window or the drawer's detail. Each composer is built once
   // per lane and place and kept across renders and reconnects (by run id). It POSTs agent_message {run_id, text} with
   // the token; the answer's `pending` shows as "N waiting" until the worker's message rows count it down (less the rows
@@ -838,10 +971,10 @@
     cnt.textContent=text?`${c.toLocaleString()} / ${LIMIT.toLocaleString()}${over?' · too long to send':''}`:''; cnt.classList.toggle('nd-over',over);
     n.querySelector('.nd-say-wait').textContent=l.pending?`${l.pending} waiting`:'';
     // Under a window's box, as in the mockup: where its request stands, and its context (the drawer's detail has them above).
-    const facts=b.where==='w'?`${l.request?`<span class="nd-request">${esc(l.request)}</span>`:''}${ctxHTML(l)}`:'', f=n.querySelector('.nd-say-facts');
+    const facts=b.where==='w'?`${l.request?`<span class="nd-request">${esc(l.request)}</span>`:''}${ctxHTML(l)}${speedHTML(l)}`:'', f=n.querySelector('.nd-say-facts');
     if(f.innerHTML!==facts) f.innerHTML=facts;
     n.querySelector('.nd-say-foot').hidden=!(l.pending||text||facts);
-    note.textContent=ro?SDK_ONE:off&&ta.value?`This worker ${l.state==='stopping'?'is stopping':'has finished'}; your draft stays here. Message the orchestrator instead.`:b.note;
+    note.textContent=ro?roWhy(l):off&&ta.value?`This worker ${l.state==='stopping'?'is stopping':'has finished'}; your draft stays here. Message the orchestrator instead.`:b.note;
     n.classList.toggle('nd-off',off); n.classList.toggle('nd-ro',ro);
   }
   async function say(b){
@@ -881,7 +1014,7 @@
     if(e.key==='Enter'&&e.target.classList?.contains('nd-card')&&e.target.dataset.runId){ e.preventDefault(); drawerOpen(e.target.dataset.runId); return; }
     if(e.target.id==='nd-max'&&!e.isComposing){   // Max agents: Enter saves what is typed, Escape puts the answer back
       if(e.key==='Enter'){ e.preventDefault(); if(!e.repeat) maxSave(); return; }
-      if(e.key==='Escape'&&maxDirty){ e.preventDefault(); e.stopPropagation(); maxDirty=false; maxField(); return; }
+      if(e.key==='Escape'&&maxDirty){ e.preventDefault(); e.stopPropagation(); maxDirty=false;maxDrafts.delete(maxIdentity(maxOrigin)); maxField(); return; }
     }
     const say_=e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.target.matches?.('.nd-say textarea')?boxes.get(e.target.closest('.nd-say').dataset.say):null;   // Enter sends, Shift+Enter is a new line
     if(say_){ e.preventDefault(); if(!e.repeat) say(say_); return; }   // a held Enter sends once: a refused draft stays in the box
@@ -893,7 +1026,14 @@
     const n=e.target.closest&&e.target.closest('.nd-say'), b=n&&boxes.get(n.dataset.say), l=b&&S.lanes.get(b.run); if(l) syncSay(b,l); });   // the count as the owner types
   $('nd-max').addEventListener('change',()=>{ if(maxDirty) maxSave(); });   // left with a changed value: saved as typed
   // What the drawer and layout modules read and call (never the state itself).
-  window.DreamNested={WORD,ICON,esc,tail,written,thinking,ranHTML,toolHTML,order:()=>S.order,lane:id=>S.lanes.get(id)||null,pins:()=>S.pins.slice(),pin,unpin,controlsHTML:ctlHTML,noteHTML,control,
+  // DREAM-699: the quiz's problems, in and out. Nothing else feeds a lane from outside the session's own events.
+  function dropExternal(prefix){   // DREAM-717: with a prefix, only that source's workers
+    const mine=l=>l.external&&(typeof prefix!=='string'||l.id.startsWith(prefix));
+    const gone=S.order.filter(mine); if(!gone.length) return;
+    for(const l of gone){ S.lanes.delete(l.id); const i=S.pins.indexOf(l.id); if(i>=0) S.pins[i]=null; for(const k of [...boxes.keys()]) if(k.endsWith(':'+l.id)) boxes.delete(k); }
+    S.order=S.order.filter(l=>!mine(l)); S.picked=false; schedule();
+  }
+  window.DreamNested={feed:d=>{ if(d&&d.external===true){ lane(d,false); schedule(); } },dropExternal,setExternalControl:(fn,prefix)=>{ setXctl(fn,prefix); schedule(); },view:()=>FEED?'feed':'cards',speedHTML,select,selected:()=>S.pins[0],doing,stateHTML,turnRunning:()=>S.turn,stopTurn,WORD,ICON,esc,tail,written,thinking,ranHTML,toolHTML,order:()=>S.order,lane:id=>S.lanes.get(id)||null,pins:()=>S.pins.slice(),pin,unpin,controlsHTML:ctlHTML,noteHTML,control,
     stateOf,clockHTML,asksHTML:(l,where)=>asksOf(l).map(a=>askHTML(a,where)).join(''),retryHTML,sayNode:(l,where)=>sayBox(l,where).node,syncSay:(l,where)=>syncSay(sayBox(l,where),l),
     layout:()=>({...L}),setLayout,resetLayout,prefs:()=>({...P}),setPref,session:()=>S.session,provider:()=>S.provider,silent:()=>SILENT.has(S.provider),visible:()=>!page.hidden,
     claude:()=>S.provider===CLAUDE,readOnly:sdk,
@@ -915,6 +1055,15 @@
   async function submit(given){   // the composer's words, or a retry's (DREAM-194)
     const own=given===undefined, text=(own?compose.value:given).trim(); if(!text||sending) return;
     sending=true; sendBtn.disabled=true; status.textContent=''; delete status.dataset.error; stopNote=''; schedule();   // the line is the send's now
+    if(RECOVERY_COMMAND.test(text)){
+      const typed=compose.value;
+      try{
+        const asked=await recoveryCommand(text,[],S.turn?'steer':'queue',(message,bad)=>{status.textContent=message;if(bad)status.dataset.error='true';});
+        if(asked&&own&&compose.value===typed) compose.value='';
+        if(asked) status.textContent=/^\/(?:sessions|resume(?:\s+list)?)\s*$/i.test(text)?'Choose a saved conversation.':'Recovery completed. See Chat.';
+        return asked;
+      }finally{sending=false;sendBtn.disabled=false;schedule();}
+    }
     if(LOGIN_COMMAND.test(text)){
       // DREAM-246: a sign-in request, not a message to the orchestrator. The chat's loginCommand sends it; it is never
       // steered or queued, takes no steering receipt id, and the status line shows the session's own answer as text.
@@ -930,7 +1079,7 @@
     }
     const steer=S.turn, body={prompt:text,attachments:[]};
     if(steer){ let d=drafts.get(text); if(!d){ d={id:crypto.randomUUID().replaceAll('-',''),target:S.steeringTarget}; drafts.set(text,d); } body.delivery='steer'; body.steering_id=d.id; body.steering_target=d.target; }
-    else if(document.getElementById('read-twice')?.getAttribute('aria-pressed')==='true') body.read_twice=true;   // the chat's Read x2 toggle; a queued send only
+    else if(own&&window.DreamReadTwice?.()===true) body.read_twice=true;   // the chat's Read x2 toggle; a queued send only
     try{
       const r=await fetch('/api/prompt',{method:'POST',headers:{'Content-Type':'application/json','X-Dream-Token':TOKEN},body:JSON.stringify(body)});
       const data=await r.json().catch(()=>({}));

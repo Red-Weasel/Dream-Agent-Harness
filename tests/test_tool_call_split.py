@@ -155,10 +155,10 @@ def test_the_rule():
                               _call(TOOL, {"code": "import bpy\nprint(bpy.data)"})]) == {}
     assert _abandoned_starts([_call(TOOL, {"code": SCRIPT}), _call(TOOL, {"code": FRAGMENT})]) == {}
     # `see` is Dream's own vision tool (not run by a fake handler above): its path refinement is pinned here.
-    assert _abandoned_starts([_call("see", {"paths": ["renders/a"]}),
-                              _call("see", {"paths": ["renders/a_side.png"]})]) == {}
-    assert _abandoned_starts([_call("see", {"path": "renders/a"}),
-                              _call("see", {"path": "renders/a_side_view_of_the_car.png"})]) == {}
+    assert _abandoned_starts([_call("view_image", {"paths": ["renders/a"]}),
+                              _call("view_image", {"paths": ["renders/a_side.png"]})]) == {}
+    assert _abandoned_starts([_call("view_image", {"path": "renders/a"}),
+                              _call("view_image", {"path": "renders/a_side_view_of_the_car.png"})]) == {}
     assert _abandoned_starts([{"id": "", "name": TOOL, "args": "{bad"}, _call(TOOL, {"code": SCRIPT})]) == {}
     assert _abandoned_starts([_call(TOOL, {"code": "o"}), _call(TOOL, {"code": SCRIPT})]) == {}
     assert len(json.loads(json.dumps(SCRIPT))) >= 4 * len(FRAGMENT)

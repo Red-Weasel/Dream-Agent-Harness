@@ -13,7 +13,7 @@
       <textarea id="po-draft" rows="5" maxlength="16000" placeholder="What would you like the agent to do?"></textarea>
       <label for="po-ideal">Ideal outcome <span>Optional</span></label>
       <textarea id="po-ideal" rows="2" maxlength="8000" placeholder="Describe what a good result looks like."></textarea>
-      <div class="po-files"><button id="po-add-file" type="button">Attach reference files</button><span>Up to 8 files · 25 MB each</span><input id="po-file-input" type="file" multiple hidden><ul id="po-files" aria-label="Optimizer reference files"></ul></div>
+      <div class="po-files"><button id="po-add-file" type="button">Attach reference files</button><span>Up to 8 files · 25 MiB each</span><input id="po-file-input" type="file" multiple hidden><ul id="po-files" aria-label="Optimizer reference files"></ul></div>
       <div class="po-options"><label for="po-reasoning">Reasoning<select id="po-reasoning"><option value="standard">Standard</option><option value="careful">Careful</option><option value="alternatives">Compare alternatives</option></select></label><label for="po-target">Prompt guidance<select id="po-target"><option value="auto">Auto</option><option value="astra">Astra</option><option value="fable">Fable 5.1</option><option value="general">General</option></select></label></div>
       <p class="po-help">Writing guidance only; model and effort stay in Controls.</p>
       <details id="po-details"><summary>Context, constraints and verification</summary><label for="po-context">Context</label><textarea id="po-context" rows="2" maxlength="8000"></textarea><label for="po-constraints">Constraints</label><textarea id="po-constraints" rows="2" maxlength="8000" placeholder="What must stay unchanged? What should be avoided?"></textarea><label for="po-verification">Verification</label><textarea id="po-verification" rows="2" maxlength="8000" placeholder="How should the result be checked?"></textarea></details>
@@ -22,12 +22,13 @@
       <div id="po-questions" hidden><h3>A few details that matter</h3><p class="po-help">Answer what you know, then optimize again.</p><div id="po-question-fields"></div></div>
       <details id="po-saved-answers" hidden><summary>Clarifications kept with this draft</summary><div id="po-saved-answer-list"></div></details>
       <div class="po-actions"><button id="po-optimize" class="po-primary" type="button">Optimize prompt</button><button id="po-quick" type="button">Quick structure</button></div>
-      <p class="po-help">Optimize uses the current agent when chat is idle. Quick structure formats your inputs without a model.</p>
+      <p class="po-help">Optimize uses the configured evaluator, or the current chat model, when chat is idle. Quick structure uses no model.</p>
       <p id="po-status" role="status" aria-live="polite"></p>
       <section id="po-output" hidden aria-label="Prepared prompt"><label for="po-result">Prepared prompt <span>Editable</span></label><textarea id="po-result" rows="10" maxlength="48000"></textarea><ul id="po-notes" class="po-notes"></ul><details id="po-evidence" hidden><summary>Source evidence</summary><ul id="po-evidence-list"></ul></details><div class="po-actions"><button id="po-use" class="po-primary" type="button">Use in chat</button><button id="po-copy" type="button">Copy</button></div><div id="po-append-choice" class="po-warning" hidden><p>Chat already has a draft. Keep it and append this prompt?</p><button id="po-append" type="button">Append to chat</button></div></section>
       <p class="po-private">Drafts stay in this tab’s memory. Copy anything you want to keep before reloading.</p>
     </div>`;
   document.querySelector('.split').append(panel);
+  let openedView = null;
   let bound = null, revision = 0, generation = 0, request = null, files = [], questions = [], dirty = false;
   let answers = new Map();
   const current = () => ({workspace: window.DREAM_SESSION?.workspace || '', session_id: window.DREAM_SESSION?.session_id || ''});
@@ -49,13 +50,12 @@
   }
   function show(){
     if(!bound) bound = current();
-    panel.hidden = false; root.classList.add('prompt-optimizer-open');
-    root.dataset.dreamView = 'optimizer'; controls(); byId('po-draft').focus();
+    openedView = root.dataset.dreamView; panel.hidden = false; root.classList.add('prompt-optimizer-open');
+    controls(); byId('po-draft').focus();
   }
   function hide(focus = true){
     panel.hidden = true; root.classList.remove('prompt-optimizer-open');
-    if(root.dataset.dreamView === 'optimizer') root.dataset.dreamView = 'chat';
-    if(focus) byId('dream-nav-optimizer')?.focus();
+    if(focus){const opener=byId('dream-optimize-open'); if(opener?.getClientRects().length) opener.focus(); else (document.querySelector('#nd-menu > summary')?.getClientRects().length ? document.querySelector('#nd-menu > summary') : document.querySelector('#chat-menu > summary')?.getClientRects().length ? document.querySelector('#chat-menu > summary') : byId('dream-command-open'))?.focus();}
   }
   function renderFiles(){
     const list = byId('po-files'); list.replaceChildren();
@@ -88,7 +88,7 @@
     for(const file of selected){
       if(files.length>=8){status('Attach at most 8 files. Remove one before adding another.',true);break;}
       const item={name:file.name,size:file.size,file}; files.push(item); changed();
-      if(file.size>25*1024*1024){item.error='Over 25 MB. Choose a smaller file.';item.file=null;renderFiles();}
+      if(file.size>25*1024*1024){item.error='Over 25 MiB. Choose a smaller file.';item.file=null;renderFiles();}
       else upload(item);
     }
   }
@@ -135,14 +135,15 @@
   async function optimize(mode){
     if(request || !matches() || files.some(f=>!f.id) || !byId('po-draft').value.trim()) return;
     const savedRevision=revision, savedGeneration=generation, origin=key(bound), controller=new AbortController();
-    request=controller; controls(); status(mode==='quick'?'Structuring your inputs without a model…':'Optimizing with the current agent…');
+    request=controller; panel.dataset.draftingModel=''; controls(); status(mode==='quick'?'Structuring your inputs without a model…':'Optimizing with the configured drafting model…');
     try{
       const response=await fetch('/api/prompt-optimizer',{method:'POST',headers:{'Content-Type':'application/json','X-Dream-Token':TOKEN},body:JSON.stringify(payload(mode)),signal:controller.signal});
       const data=await response.json();
       if(savedGeneration!==generation || origin!==key(current())) return;
       if(savedRevision!==revision){status('Your draft changed while this ran. The result was not applied; optimize again when ready.');return;}
       if(!response.ok) throw Error(data.error || 'The optimizer could not finish. Your draft is kept.');
-      result(data); status(mode==='quick'?'Quick structure is ready. No model was used.':'Prepared prompt is ready to review and edit.');
+      if(data.drafting_model) panel.dataset.draftingModel=[data.drafting_model.provider,data.drafting_model.model].filter(Boolean).join(' · ');
+      result(data); status(mode==='quick'?'Quick structure is ready. No model was used.':'Prepared prompt is ready to review and edit.' + (panel.dataset.draftingModel ? ' Drafted with ' + panel.dataset.draftingModel + '.' : ''));
     }catch(error){if(savedGeneration===generation && error.name!=='AbortError') status(error.message || 'Could not reach the optimizer. Your draft is kept.',true);}
     finally{if(request===controller){request=null;controls();}}
   }
@@ -175,7 +176,7 @@
     if(key(bound)!==key(current())){generation++;request?.abort();request=null;for(const file of files){file.controller?.abort();if(!file.id)file.error='Session changed. Attach this file in a new draft.';}status('Session changed. Your original draft is kept; it will not be sent into the new session.',true);renderFiles();}
   });
   window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});
-  new MutationObserver(()=>{if(!panel.hidden && (root.dataset.dreamView!=='optimizer'||!root.classList.contains('dream-design')))hide(false);}).observe(root,{attributes:true,attributeFilter:['data-dream-view','class']});
+  new MutationObserver(()=>{if(!panel.hidden && (root.dataset.dreamView!==openedView||!root.classList.contains('dream-design')))hide(false);}).observe(root,{attributes:true,attributeFilter:['data-dream-view','class']});
   window.PromptOptimizer={show,hide,isOpen:()=>!panel.hidden};
   controls();
 })();

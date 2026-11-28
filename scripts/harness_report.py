@@ -50,7 +50,7 @@ def main(output: Path | None = None):
             # The mandatory floor: the pinned schemas, whole, plus the lookup tool naming every deferred tool.
             # At 8K it alone exceeds the target, and DREAM-035 made it exempt there: exactly the floor must be
             # sent (no optional schema, no catalog line), as tests/test_schema_budget_real.py asserts. From 16K
-            # up the whole array, floor included, stays within 15% (owner decision, DREAM-150), so a growing
+            # up the whole array, floor included, stays within 15% (an engineering guard from DREAM-150; not an owner decision), so a growing
             # pinned schema still fails here. The floor's size is reported so its growth stays visible.
             pinned = [s for s in backend.tool_schemas if s["function"]["name"] in backend._pinned]
             optional = [s for s in backend.tool_schemas if s["function"]["name"] not in backend._pinned]

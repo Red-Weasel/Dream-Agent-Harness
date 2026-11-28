@@ -13,7 +13,8 @@ async def test_settings_names_the_window_this_session_compacts_against(tmp_path)
     app = App(provider='machx', model='fixture', workspace=tmp_path)
     app.renderer = Renderer(Console(width=200, record=True))
     app.engine = SimpleNamespace(provider=SimpleNamespace(key='machx'), model='fixture',
-                                 backend=SimpleNamespace(_window=lambda: 262000))
+                                 backend=SimpleNamespace(_window=lambda: 262000,
+                                     capability_status=lambda: {'context_tokens': {'known': True, 'value': 262000}}))
     await app._settings_command('')
     text = app.renderer.console.export_text()
     assert "context window in use: 262,000 tokens, as the model server reports it" in text

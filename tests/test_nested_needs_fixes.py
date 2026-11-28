@@ -119,8 +119,8 @@ async def test_at_short_heights_the_first_request_send_and_the_footer_stay_in_vi
         await expect(first.locator('.nd-opt')).to_have_count(3)
         for i in range(3):                                                              # every choice of the first request
             assert await first.locator('.nd-opt').nth(i).evaluate(SEEN), (w, h, i)
-        assert await page.locator('#nd-send').evaluate(SEEN), (w, h)
-        foot = await page.locator('#nd-foot').evaluate('e => e.getBoundingClientRect().bottom')
+        assert await page.locator('#send').evaluate(SEEN), (w, h)
+        foot = await page.locator('#cw-dock').evaluate('e => e.getBoundingClientRect().bottom')
         assert foot <= await s.page.evaluate('innerHeight') + 0.5, (w, h, foot)
         assert await page.locator('.nd-hero').evaluate('e => e.getBoundingClientRect().height') < 128, (w, h)   # the picture gave way first
         assert s.errors == []
@@ -134,8 +134,8 @@ async def test_at_short_heights_nothing_waiting_costs_no_line(studio, w, h):
         await expect(page.locator('#nd-plan')).to_be_visible()
         await s.page.wait_for_timeout(300)
         assert await page.locator('#nd-needs-sec').evaluate('e => e.getBoundingClientRect().height') == 0, (w, h)
-        assert await page.locator('#nd-send').evaluate(SEEN), (w, h)
-        foot = await page.locator('#nd-foot').evaluate('e => e.getBoundingClientRect().bottom')
+        assert await page.locator('#send').evaluate(SEEN), (w, h)
+        foot = await page.locator('#cw-dock').evaluate('e => e.getBoundingClientRect().bottom')
         assert foot <= await s.page.evaluate('innerHeight') + 0.5, (w, h, foot)
         assert s.errors == []
 
@@ -152,7 +152,7 @@ async def test_a_digit_outside_a_request_answers_nothing_and_every_needing_worke
         await expect(page.locator('#nd-stack .nd-ask[data-ask]')).to_have_count(3)
         bodies = []
         await fake_permission(s, bodies, ok)
-        compose = page.locator('#nd-compose')
+        compose = page.locator('#input')
         await compose.click()
         await s.page.keyboard.type('1 2 3 then 9')
         await expect(compose).to_have_value('1 2 3 then 9')                             # typed as typed
@@ -302,7 +302,7 @@ async def test_the_real_shell_request_keeps_every_choice_in_view_at_short_height
         room = await first.evaluate("""a => document.querySelector('#dream-nested-page .nd-composer').getBoundingClientRect().top
             - Math.max(...[...a.querySelectorAll('.nd-opt')].map(o => o.getBoundingClientRect().bottom))""")
         assert room >= 8, (w, h, n, room)                                               # not flush against the composer
-        assert await page.locator('#nd-send').evaluate(HIT), (w, h, n)
+        assert await page.locator('#send').evaluate(HIT), (w, h, n)
         more = first.get_by_role('button', name='Show the whole reason', exact=True)
         await first.locator('.nd-opt').last.focus()
         await s.page.keyboard.press('Tab')                                              # the toggle, after the choices
@@ -628,9 +628,9 @@ async def test_typing_in_the_composer_leaves_the_choices_in_view(studio, w, h):
             if (b.height === 0 || b.top < -0.5 || b.bottom > innerHeight + 0.5) return false; const y = (b.top + b.bottom) / 2;
             return [b.left + 10, (b.left + b.right) / 2, b.right - 10].every(x => { const t = document.elementFromPoint(x, y); return !!t && (t === e || e.contains(t)); }); })"""
         assert all(await s.page.evaluate(choices)), (w, h, 'at rest')
-        box = await page.locator('#nd-compose').bounding_box()
+        box = await page.locator('#input').bounding_box()
         await s.page.mouse.click(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)   # as a mouse does it
-        await expect(page.locator('#nd-compose')).to_be_focused()
+        await expect(page.locator('#input')).to_be_focused()
         for word in ('Please ', 'also ', 'check ', 'the ', 'second ', 'part ', 'of ', 'the ', 'tests.'):
             await s.page.keyboard.type(word)
             await s.page.wait_for_timeout(120)
@@ -641,7 +641,7 @@ async def test_typing_in_the_composer_leaves_the_choices_in_view(studio, w, h):
         await s.page.wait_for_timeout(150)
         seen = await s.page.evaluate(choices)
         assert all(seen), (w, h, 'second line', seen)
-        await expect(page.locator('#nd-compose')).to_have_value('Please also check the second part of the tests.\nAnd the docs.')
+        await expect(page.locator('#input')).to_have_value('Please also check the second part of the tests.\nAnd the docs.')
         assert s.errors == []
 
 

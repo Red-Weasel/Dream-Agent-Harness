@@ -7,16 +7,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_qualification_managed_gates import qualifier, checkout
+from test_qualification_managed_gates import qualifier as _qualifier, checkout as _checkout
+
+qualifier = _qualifier
+checkout = _checkout
 
 
 FIXTURES = (
-    "tests/test_session_navigation_ui.py",
-    "tests/test_session_navigation_mobile_ui.py",
+    "tests/test_home_settings_flow.py",
+    "tests/test_settings_navigation.py",
     "tests/test_antigravity_adapter.py",
     "tests/test_antigravity_routing.py",
     "tests/test_antigravity_integration.py",
-    "tests/test_council_login_ui.py",
+    "tests/test_studio_accounts.py",
+    "tests/test_cleanup_ui.py",
     "tests/test_provider_login.py",
     "tests/test_picker.py",
     "tests/test_council_startup.py",
@@ -31,7 +35,9 @@ FIXTURES = (
     "tests/test_council_config.py",
     "tests/test_gemini_thinking_overlay.py",
     "tests/test_gemini_thinking_integration.py",
-    "tests/test_council_ui.py",
+    "tests/test_council_retirement.py",
+    "tests/test_dream_agents.py",
+    "tests/test_chat_workbench.py",
 )
 
 
@@ -50,7 +56,7 @@ def test_cli_gate_executes_all_registration_and_startup_regressions(
                          '<testcase classname="synthetic" name="cli_contract"/></testsuite>')
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(qualifier.subprocess, "run", process)
+    monkeypatch.setattr(qualifier, "_run_fixture_process", process)
     output = tmp_path / "qualification.json"
     assert qualifier.main(["--gate", "cli_sdk", "--output", str(output)]) == 0
     report = json.loads(output.read_text())

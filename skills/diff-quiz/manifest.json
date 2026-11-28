@@ -1,0 +1,11 @@
+{
+  "format": "dream-skill/v1",
+  "name": "diff-quiz",
+  "version": "1.0.0",
+  "portable": true,
+  "capabilities": [
+    "read_file",
+    "run_bash",
+    "quiz_display_v0"
+  ]
+}

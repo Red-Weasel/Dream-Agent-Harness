@@ -1,0 +1,12 @@
+/* Reuse the approved tools palette; state and actions stay readable on black. */
+#chat-tools-dock .sa-panel{padding:18px 20px;min-width:0;overflow-wrap:anywhere}
+.sa-panel h3{margin:0 0 10px;font-size:18px;font-weight:500}.sa-panel h4{margin:0 0 12px;font-size:15px;font-weight:600}.sa-panel h5{margin:0 0 8px;font:12px var(--mono);color:var(--dim)}
+.sa-help,.sa-reason{color:var(--dim);font-size:12px;line-height:1.6;margin:0 0 12px}.sa-condition{white-space:pre-wrap;font-size:13px;line-height:1.6;margin:0 0 10px;color:var(--fg)}
+.sa-status{color:var(--dim);font-size:12px;min-height:18px;margin:12px 0}.sa-warning{font-size:12px;line-height:1.5;border-left:2px solid var(--palette-yellow,#f5cf74);padding-left:10px}
+.sa-actions{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}.sa-goal,.sa-loops{border-top:1px solid var(--line);padding-top:18px;margin-top:18px}.sa-job{border-top:1px solid var(--line);padding:16px 0}.sa-job:first-of-type{border-top:0;padding-top:0}
+.sa-state{font-size:12px;color:var(--palette-pink,#f0609e);margin:0 0 12px}.sa-goal[data-state=failed] .sa-state,.sa-goal[data-state=impossible] .sa-state{color:var(--err)}
+.sa-stats{margin:0 0 14px;font-size:12px}.sa-stats>div{display:grid;grid-template-columns:100px minmax(0,1fr);gap:10px;padding:4px 0}.sa-stats dt{color:var(--dim)}.sa-stats dd{margin:0;white-space:pre-wrap}
+#chat-tools-dock .sa-panel button[data-sa-focus=stop-all]{border-color:var(--palette-pink,#f0609e);color:var(--palette-pink,#f0609e)}
+@media(max-width:600px){#chat-tools-dock .sa-panel{padding:16px 14px}.sa-stats>div{grid-template-columns:88px minmax(0,1fr)}}
+
+.sa-explanation{border-top:1px solid var(--line);margin-top:18px;padding-top:14px;font-size:12px;color:var(--dim)}.sa-explanation summary{cursor:pointer;margin-bottom:12px;color:var(--fg)}.sa-explanation summary:focus-visible{outline:2px solid var(--palette-pink,#f0609e);outline-offset:2px}

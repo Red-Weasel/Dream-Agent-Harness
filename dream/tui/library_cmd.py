@@ -196,7 +196,7 @@ def _expand_id(lib: Library, prefix: str) -> str:
 
 
 async def file_session(log_path: Path, session_id: str, lib: Library, out: Print,
-                       *, tools: bool = True) -> None:
+                       *, tools: bool = True, title: str | None = None) -> None:
     """`/export library` — put this session into the Library instead of a loose file.
 
     A session transcript is the one deliverable Dream produces on every run, and
@@ -207,7 +207,6 @@ async def file_session(log_path: Path, session_id: str, lib: Library, out: Print
     import asyncio
     import tempfile
 
-    from ..tools.project import project_title
     from .export import export_session
 
     if not log_path.exists():
@@ -218,7 +217,8 @@ async def file_session(log_path: Path, session_id: str, lib: Library, out: Print
         tmp = Path(td) / f"dream-{session_id}.md"
         # Off the event loop: a long session is a real amount of work, and the
         # sibling /export path already does this.
-        title = project_title() or None
+        # This owner command runs outside tool dispatch. Its caller supplies the
+        # owning Engine's title; another task's tool context is not its identity.
         _, n = await asyncio.to_thread(export_session, log_path, tmp, fmt="md", tools=tools,
                                        title=title)
         # Exporting the same session twice is one document with two versions, not

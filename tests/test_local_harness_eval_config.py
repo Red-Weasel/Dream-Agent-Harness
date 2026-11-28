@@ -105,7 +105,9 @@ def test_only_real_shared_lease_override_is_preserved(monkeypatch, tmp_path, pyt
     monkeypatch.setenv('DREAM_INFERENCE_LEASE_DIR', lease)
     if pytest_flag: monkeypatch.setenv(pytest_flag, 'synthetic-test-runtime')
     env = local.child_environment(tmp_path/'run', config())
-    if pytest_flag: assert 'DREAM_INFERENCE_LEASE_DIR' not in env
+    # DREAM-683: under a test run the operator's folder is not passed on AND the child is given its own, inside its
+    # run directory; with nothing set it would use the computer's real lease folder
+    if pytest_flag: assert env['DREAM_INFERENCE_LEASE_DIR'] == str((tmp_path/'run').resolve()/'leases') != lease
     else: assert env['DREAM_INFERENCE_LEASE_DIR'] == lease
     assert 'PYTEST_CURRENT_TEST' not in env and 'PYTEST_VERSION' not in env
 

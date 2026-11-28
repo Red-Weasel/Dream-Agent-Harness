@@ -116,26 +116,33 @@ def pending(store: Any) -> bool:
         return _legacy_rows(store._conn)
 
 
-def prepare(db_path: Path | str | None = None) -> Path | None:
+def prepare(db_path: Path | str | None = None, *, timeout: float = 5.0) -> Path | None:
     """Called before anything at startup touches the database or memory/: when legacy
     items exist, back both up as they are and return the backup. None otherwise."""
     db = Path(db_path or config.DB_PATH)
     legacy = migrated = False
     if db.is_file():
-        conn = sqlite3.connect(db)
+        conn = sqlite3.connect(db, timeout=timeout)
         try:
-            legacy, migrated = _legacy_rows(conn), _migrated(conn)
+            # WAL permits reads while another writer owns the database. Test
+            # writer admission before backups or per-file synchronization.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                legacy, migrated = _legacy_rows(conn), _migrated(conn)
+            finally:
+                conn.rollback()
         finally:
             conn.close()
     if not legacy and not migrated:
         legacy = _legacy_files()
-    return backup(db) if legacy else None
+    return backup(db, timeout=timeout) if legacy else None
 
 
 # --- the backup ------------------------------------------------------------------------------
 
 
-def backup(db_path: Path | str | None = None, *, conn: sqlite3.Connection | None = None) -> Path:
+def backup(db_path: Path | str | None = None, *, conn: sqlite3.Connection | None = None,
+           timeout: float = 5.0) -> Path:
     """data/backups/memory-scope-<stamp>/ with dream.db and memory/, as they are now.
     Only this migration's own older backups are pruned, to the last KEEP_BACKUPS."""
     root = config.DATA_DIR / "backups"
@@ -149,10 +156,23 @@ def backup(db_path: Path | str | None = None, *, conn: sqlite3.Connection | None
     dest.mkdir()
     db = Path(db_path or config.DB_PATH)
     if conn is not None or db.is_file():
-        source = conn or sqlite3.connect(db)
-        target = sqlite3.connect(dest / "dream.db")
+        source = conn or sqlite3.connect(db, timeout=timeout)
+        target = sqlite3.connect(dest / "dream.db", timeout=timeout)
+        busy_since = None
+
+        def bound_contention(status, remaining, total):
+            nonlocal busy_since
+            if status not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                busy_since = None
+                return
+            now = time.monotonic()
+            if busy_since is None:
+                busy_since = now
+            if now - busy_since >= timeout:
+                raise TimeoutError("another connection holds the memory database during backup")
+
         try:
-            source.backup(target)
+            source.backup(target, pages=128, progress=bound_contention, sleep=0.025)
             if target.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise OSError(f"the database backup in {dest} failed its integrity check")
         finally:
@@ -519,13 +539,13 @@ def _report_path(when: datetime) -> Path:
 
 
 def run(store: Any, *, dry_run: bool = False, report_path: Path | None = None,
-        backup_path: Path | None = None) -> Result:
+        backup_path: Path | None = None, lock_timeout: float = 30.0) -> Result:
     """File every legacy item. Nothing legacy: nothing happens (no backup, no report).
     ``backup_path`` is a backup ``prepare`` already made before startup changed anything."""
     lock_path = config.DATA_DIR / "memory-migration.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "a+") as lock:
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + lock_timeout
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -548,7 +568,7 @@ def run(store: Any, *, dry_run: bool = False, report_path: Path | None = None,
                 TaskStore(store)  # gives an old task table its project column
             if backup_path is None:
                 with store._lock:
-                    backup_path = backup(store.db_path, conn=store._conn)
+                    backup_path = backup(store.db_path, conn=store._conn, timeout=min(5.0, lock_timeout))
             result.backup = backup_path
             result.errors = _apply(store, decisions)
             store.mark_scope_migrated()

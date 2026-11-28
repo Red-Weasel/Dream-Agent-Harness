@@ -191,7 +191,9 @@ async def test_claude_local_helpers_keep_each_captured_session_rules_after_disk_
         assert 'SESSION_GLOBAL_' + suffix in text and 'SESSION_PROJECT_' + suffix in text
         assert 'LATER_' not in text and 'WAKE_PRIVATE' not in text
         assert 'SESSION_PROJECT_' + ('B' if suffix == 'A' else 'A') not in text
-        assert 'ROLE_READ_ONLY' in text and payload['tools'] == []
+        assert 'ROLE_READ_ONLY' in text
+        assert sorted(t['function']['name'] for t in payload['tools']) == [
+            'list_worker_peers', 'send_worker_message']
 
 
 def test_legacy_worker_fallback_reads_without_bootstrapping_files(tmp_path, monkeypatch):
