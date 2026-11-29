@@ -755,7 +755,7 @@ def _helper_names(rows: list[dict]) -> str:
 
 
 def model_note(provider: str, model: str, *, told: str | None, present: bool,
-               signed_in=None, served=None) -> tuple[str | None, str | None]:
+               signed_in=None, served=None, routing: bool = True) -> tuple[str | None, str | None]:
     """What to tell the main model before the person's next message, if anything: (note, what it has now been told).
     `told` is what this conversation's model was last told ("" for off, a fingerprint for on, None for nothing);
     `present` says whether that note is still in the conversation (a compaction can take it away)."""
@@ -770,16 +770,18 @@ def model_note(provider: str, model: str, *, told: str | None, present: bool,
     rows = [row for row in candidates("advise", main=(provider, model), signed_in=signed_in, served=served)[0]]
     names = _helper_names(rows)
     level = strength(provider, model)
-    mark = f"on|{'auto' if approved else 'ask'}|{level}|{names}"
+    mark = f"on|{'auto' if approved else 'ask'}|{level}|{names}" + ("" if routing else "|no-routing")
     if told == mark and present:
         return None, told
     if not rows:
         return (NOTE_OPENING + " is on, but no other model can be asked right now (none is switched on, signed in "
                 "or loaded). Work as usual.]"), mark
     # DREAM-794: Sandman also routes work. One sentence, so the model knows the model may be left to Dream.
-    who = (f"Models that can be asked now: {names}. To hand one of them a piece of work (research, a review, a "
-           "design, code), call agent_start without provider and model: Dream picks the owner's model for that "
-           "kind of work and tells you which.")
+    # DREAM-803: only when this conversation has agent_start (`routing`); a note never names a tool it lacks.
+    who = f"Models that can be asked now: {names}." + (
+        " To hand one of them a piece of work (research, a review, a design, code), call agent_start without "
+        "provider and model: Dream picks the owner's model for that kind of work and tells you which."
+        if routing else "")
     if level == "small":
         text = (
             " is on. You may ask the owner's other models for help by yourself, without being told to.\n"

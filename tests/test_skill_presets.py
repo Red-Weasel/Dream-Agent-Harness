@@ -109,14 +109,16 @@ def test_legal_cuts_the_tools_to_the_core_and_its_groups():
     names = set(built["names"])
     groups = {t.name: t.handler.__module__.rsplit(".", 1)[-1] for t in built["catalog"]}
     # Catalog includes subsequent memory/Craft tool additions; Legal membership remains exact below.
-    assert len(built["catalog"]) == 136 and len(names) == 36      # 136: + agent_wait and plan_gate (DREAM-781); 134 had Sandman's two (DREAM-739), without consult and council (DREAM-740)
-    assert names == set(presets.CORE_TOOLS) | {n for n, g in groups.items() if g in LEGAL_GROUPS} | {"show_to_user"}
+    assert len(built["catalog"]) == 136 and len(names) == 38      # 38: + Sandman's two, which no preset removes (DREAM-803). 136: + agent_wait and plan_gate (DREAM-781); 134 had Sandman's two (DREAM-739), without consult and council (DREAM-740)
+    assert names == (set(presets.CORE_TOOLS) | {n for n, g in groups.items() if g in LEGAL_GROUPS} | {"show_to_user"}
+                     | {"sandman_advise", "sandman_verify"})
 
 
 def test_the_core_tools_survive_an_empty_preset():
     _user_file(json.dumps({"active": "Bare", "presets": {"Bare": {}}}))
     assert presets.start_session() == ("Bare", None)
-    assert set(registry.build(extra_tools=EXTRA)["names"]) == set(presets.CORE_TOOLS)
+    # ...and Sandman's two: they belong to the owner's Sandman switch, not to a tool group (DREAM-803).
+    assert set(registry.build(extra_tools=EXTRA)["names"]) == set(presets.CORE_TOOLS) | {"sandman_advise", "sandman_verify"}
     assert len(presets.CORE_TOOLS) == 20                          # artifact_read joined the core (DREAM-251..285)
 
 

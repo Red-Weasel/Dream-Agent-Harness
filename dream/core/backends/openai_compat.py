@@ -5808,12 +5808,16 @@ class OpenAICompatBackend(Backend):
         if (context is None or getattr(context, "bot", None) is not None
                 or getattr(context, "sandman", None) is None or active_worker() is not None):
             return
+        # DREAM-803: a note never sends the model to a tool this conversation does not have.
+        if not {"sandman_advise", "sandman_verify"} <= set(self.tools_by_name):
+            return
         try:
             from .. import sandman
             present = any(m.get("name") == "dream_live_state" and isinstance(m.get("content"), str)
                           and m["content"].startswith(sandman.NOTE_OPENING) for m in self.messages)
             note, told = sandman.model_note(self.provider.key, str(self.model or ""),
-                                            told=getattr(self, "_sandman_told", None), present=present)
+                                            told=getattr(self, "_sandman_told", None), present=present,
+                                            routing="agent_start" in self.tools_by_name)
         except Exception:
             return                               # a note is a help, never a reason for a turn to fail
         self._sandman_told = told

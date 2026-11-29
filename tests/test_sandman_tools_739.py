@@ -93,7 +93,7 @@ async def test_the_main_model_is_told_once_before_the_owners_message_and_again_o
     async def binding(kind, helper):
         return {"text": "unused"}
     owner = ToolContext(None, None, None, "owner", workspace=home, sandman=binding)
-    b = _backend()
+    b = _backend(tools=sandman_tools.SANDMAN_TOOLS)       # DREAM-803: the note is for a conversation that has them
     b._client = _ScriptedClient([_text_round("ok")])
     def notes(payload):
         return [m["content"] for m in payload["messages"] if m.get("name") == "dream_live_state"]
