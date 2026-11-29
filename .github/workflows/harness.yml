@@ -75,9 +75,11 @@ jobs:
         run: |
           mapfile -t known < <(python3 scripts/ci_known_failing.py deselect)
           mapfile -t files < <(python3 scripts/ci_shard.py ${{ matrix.part }} 6)
-          if uv run --locked pytest -q --junitxml=artifacts/harness-validation/regressions-${{ matrix.part }}.xml "${known[@]}" "${files[@]}"; then
-            exit 0
-          fi
+          code=0
+          uv run --locked pytest -q --junitxml=artifacts/harness-validation/regressions-${{ matrix.part }}.xml "${known[@]}" "${files[@]}" || code=$?
+          if [ "$code" -eq 0 ]; then exit 0; fi
+          # Exit 1 is "tests failed". Anything else (interrupted, an internal error, a bad option) is not run again.
+          if [ "$code" -ne 1 ]; then echo "pytest ended with exit $code, not with test failures."; exit "$code"; fi
           echo "Running what failed once more."
           uv run --locked pytest -q --last-failed --last-failed-no-failures none --junitxml=artifacts/harness-validation/regressions-${{ matrix.part }}-again.xml "${known[@]}" "${files[@]}"
 

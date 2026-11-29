@@ -93,6 +93,7 @@ def test_a_load_is_the_windows_own_load_with_that_models_settings(machine):
     assert options["stdin"] is page_engine.subprocess.DEVNULL and options["start_new_session"] is True
     request_file = folder / "engine-load-request.json"
     assert stat.S_IMODE(request_file.stat().st_mode) == 0o600 and stat.S_IMODE(folder.stat().st_mode) == 0o700
+    assert stat.S_IMODE((folder / "load.log").stat().st_mode) == 0o600
     request = json.loads(request_file.read_text())
     assert request["choice"]["path"] == machine.beta and request["choice"]["kind"] == "local"
     assert request["choice"]["provider"] == "machx"
@@ -123,6 +124,32 @@ def test_nothing_is_loaded_over_a_loaded_model_or_beside_a_load(machine):
     with pytest.raises(ValueError, match="already loaded. Unload it first"):
         machine.engine.load(machine.beta)
     assert len(machine.spawned) == 1
+
+
+def test_two_presses_at_once_start_one_load(machine):
+    """Noted by the gate: the check and the start were not one step."""
+    import threading
+    machine.engine.status(with_models=True)
+    real, gate, outcomes = machine.engine._spawn, threading.Event(), []
+
+    def slow(command, **options):
+        gate.wait(5)
+        return real(command, **options)
+    machine.engine._spawn = slow
+
+    def press():
+        try:
+            outcomes.append(machine.engine.load(machine.alpha)["state"])
+        except ValueError as refused:
+            outcomes.append(str(refused))
+    presses = [threading.Thread(target=press) for _ in range(2)]
+    for thread in presses:
+        thread.start()
+    gate.set()
+    for thread in presses:
+        thread.join(10)
+    assert len(machine.spawned) == 1
+    assert sorted(outcomes) == ["A model is already being loaded. Wait for it to finish.", "loading"]
 
 
 def test_what_the_load_said_at_its_end_is_what_the_page_is_told(machine):

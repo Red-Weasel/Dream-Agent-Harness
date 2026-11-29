@@ -21,6 +21,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ class PageEngine:
         self.loader: Any = None             # the load process while it runs
         self.note = ""                      # the last thing a finished load or an unload said
         self._listed: dict[str, dict] = {}  # the rows last shown to the page, by id
+        self._acting = threading.Lock()     # one load or unload at a time: two presses cannot start two loads
 
     # ------------------------------------------------------------------------------------------ where
     def folder(self) -> Path:
@@ -106,6 +108,10 @@ class PageEngine:
     # ---------------------------------------------------------------------------------------- acting
     def load(self, model_id: Any) -> dict:
         """Start loading one of the listed models with its saved (else recommended) settings."""
+        with self._acting:
+            return self._load(model_id)
+
+    def _load(self, model_id: Any) -> dict:
         from ..desktop import startup
         self._finish()
         if self.loader is not None:
@@ -126,6 +132,7 @@ class PageEngine:
         request_path.chmod(0o600)
         self.status_path.unlink(missing_ok=True)
         self.note = ""
+        (self.folder() / "load.log").touch(mode=0o600)
         with open(self.folder() / "load.log", "wb") as log:
             self.loader = self._spawn(
                 engine_controls.load_command(self.python, str(request_path), str(self.status_path)),
@@ -134,6 +141,10 @@ class PageEngine:
         return self.status()
 
     def unload(self) -> dict:
+        with self._acting:
+            return self._unload()
+
+    def _unload(self) -> dict:
         self._finish()
         if self.loader is not None:
             raise ValueError("A model is being loaded. Wait for it to finish.")
