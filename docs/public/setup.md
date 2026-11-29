@@ -13,6 +13,7 @@ below are the intended way but have not been tested by the project on those syst
 | Windows | [Windows](#windows) | Dream in your Windows browser |
 | A Mac | [Mac](#mac) | Dream in your Mac's browser |
 | An AI coding agent that can do it for you | [Hand it to your agent](#hand-it-to-your-agent) | Whichever of the above fits |
+| An Intel Arc card and the MachX engine | [Local models](#local-models-the-machx-engine), after one of the Linux ways | Your own models in Dream |
 
 ## What every way needs
 
@@ -83,6 +84,28 @@ Good to know:
   works without it.
 - `--serve` is the way without a terminal. Plain `dream` and `dream --gui` are for a terminal and close when
   their input ends. [More on this way](getting-started.md#in-a-browser-without-the-desktop-app).
+
+## Local models (the MachX engine)
+
+Local models need Linux and an Intel Arc card. Install the engine once
+([steps in the README](../../README.md#local-models-with-the-machx-engine)). Dream looks for it at
+`~/machx-inference-engine` (or where `DREAM_MACHX_DIR` points) and for model files (`.gguf`) in `~/models`
+(or `DREAM_MODELS_DIR`) and in the engine's own `models/` folder. Model files are not included. Dream starts
+and stops the engine itself.
+
+- **In the desktop app:** press **Load model** on the Home screen, or **Choose an agent**.
+- **In a browser:** a local model is chosen when Dream starts, in a terminal that stays open (over SSH, run it
+  inside `tmux` so it survives the connection):
+
+  ```bash
+  DREAM_GUI_PORT=8765 uv run --locked dream local --gui
+  ```
+
+  It asks which model, how much context and which cards, loads the model, and prints `Dream Studio →` with
+  the address to open (key and all). `--serve` cannot load a local model yet, because it has no terminal to ask
+  in; and in a browser the Home screen's Load model, Choose an agent and Choose workspace buttons only say how
+  to choose at the start. If the engine is not where Dream looks, it says so and names `DREAM_MACHX_DIR`.
+- Look at the cards first (memory in use, other jobs) before loading a large model.
 
 ## Windows
 

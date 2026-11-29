@@ -47,7 +47,9 @@
       feedback('');
       const bridge = window.webkit?.messageHandlers?.dreamStartupAction;
       if(bridge) { bridge.postMessage(action); return; }
-      feedback('Open Dream Desktop to choose an agent, workspace or local model. This browser keeps the current connection.');
+      // DREAM-798: a person in a browser may have no desktop app to open (a Mac, Windows, a server).
+      feedback('In a browser these are chosen when Dream is started: the agent with --provider and --model, the folder '
+        + 'with --workspace, a local model with "dream local --gui" in a terminal. The desktop app changes them from here.');
     }
     function accounts(source = 'dream-home-accounts') {
       window.dispatchEvent(new CustomEvent('dream:settings-open', {detail:{section:'accounts', source}}));
