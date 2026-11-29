@@ -94,17 +94,16 @@ Local models need Linux and an Intel Arc card. Install the engine once
 and stops the engine itself.
 
 - **In the desktop app:** press **Load model** on the Home screen, or **Choose an agent**.
-- **In a browser:** a local model is chosen when Dream starts, in a terminal that stays open (over SSH, run it
-  inside `tmux` so it survives the connection):
-
-  ```bash
-  DREAM_GUI_PORT=8765 uv run --locked dream local --gui
-  ```
-
-  It asks which model, how much context and which cards, loads the model, and prints `Dream Studio →` with
-  the address to open (key and all). `--serve` cannot load a local model yet, because it has no terminal to ask
-  in; and in a browser the Home screen's Load model, Choose an agent and Choose workspace buttons only say how
-  to choose at the start. If the engine is not where Dream looks, it says so and names `DREAM_MACHX_DIR`.
+- **In a browser:** press **Load model** on the Home screen. It lists the local models Dream found; choose one
+  and press **Load**. Dream checks the cards first (it refuses when they are busy, hot or in use by another
+  program, and says why), loads the model with its saved or recommended settings, and shows what the engine
+  says while it loads. **Use it in Chat** then opens the model choice with the local model selected; press
+  **Use as main** there. **Unload model** (pressed twice) frees the cards. This works with `--serve`, with no
+  terminal. If the engine is not where Dream looks, the panel says so and names `DREAM_MACHX_DIR`.
+- In a terminal instead: `uv run --locked dream local --gui` asks which model, how much context and which
+  cards, loads it, and prints the address to open.
+- In a browser the Home screen's other two buttons work too: **Change model** opens the model choice, and
+  **Open workspace** opens Projects, where a project can use a folder Dream makes or an existing one you name.
 - Look at the cards first (memory in use, other jobs) before loading a large model.
 
 ## Windows

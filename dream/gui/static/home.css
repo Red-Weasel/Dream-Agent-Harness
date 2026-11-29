@@ -19,6 +19,21 @@ html.dream-design.companion[data-dream-view=home] #studio-composer{display:none}
 .dh-shortcuts button{border-color:transparent;background:transparent;padding-inline:0;margin-right:16px;color:var(--palette-muted,#b8b8b8)}
 .dh-content .dh-session{font:12px/1.6 var(--sans);color:var(--palette-muted,#b8b8b8);max-width:50ch;margin:16px 0 0}
 #dream-home-feedback{font:13px/1.6 var(--sans);color:var(--palette-pink,#f0609e);max-width:50ch}
+/* DREAM-800: Load model in a browser. One quiet panel under the shortcuts; nothing of it shows until asked for. */
+.dh-engine{margin-top:16px;padding:14px 16px;max-width:60ch;border:1px solid var(--palette-gray,#505050);border-radius:10px;background:var(--palette-field,#050505)}
+.dh-engine[hidden]{display:none}
+.dh-engine p{font:13px/1.6 var(--sans);color:var(--palette-text,#f2f2f2);margin:0;overflow-wrap:anywhere}
+.dh-engine-list{display:grid;gap:6px;margin-top:12px;max-height:38vh;overflow-y:auto}
+.dh-engine-list[hidden]{display:none}
+.dh-engine-list button{text-align:left;background:transparent;border:1px solid var(--palette-gray,#505050);color:var(--palette-text,#f2f2f2);border-radius:8px;min-height:40px;padding:9px 12px;font:13px/1.4 var(--sans);overflow-wrap:anywhere;white-space:normal}
+.dh-engine-list button:hover{border-color:var(--palette-pink,#f0609e)}
+.dh-engine-list button[aria-checked="true"]{border-color:var(--palette-pink,#f0609e);background:var(--palette-hover,#101010)}
+.dh-engine-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.dh-engine-actions button{background:var(--palette-field,#050505);border:1px solid var(--palette-gray,#505050);color:var(--palette-text,#f2f2f2);border-radius:8px;min-height:40px;padding:9px 13px;font:13px var(--sans)}
+.dh-engine-actions button[hidden]{display:none}
+.dh-engine-actions button:disabled{opacity:.5}
+.dh-engine-actions button:not(:disabled):hover{border-color:var(--palette-pink,#f0609e)}
+#dream-home-engine-load:not(:disabled){border-color:var(--palette-pink,#f0609e);color:var(--palette-pink,#f0609e)}
 .dh-art{position:absolute;inset:0;z-index:0;background:url('/assets/dream-eclipse-v2.png') right center/cover no-repeat;pointer-events:none}
 .dh-quote-wrap{position:relative;z-index:1;max-width:1800px;margin-inline:auto;padding:clamp(28px,3.2vw,52px) clamp(24px,4vw,72px) 0}
 .dh-quote{max-width:31ch;margin:0;color:#e5d4f5;font:400 clamp(28px,2.7vw,44px)/1.2 'Almendra',Georgia,serif;border:0;text-align:left;text-wrap:balance;text-shadow:0 2px 18px #000}

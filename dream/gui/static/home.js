@@ -30,6 +30,16 @@
             <button type="button" id="dream-home-load">Load model</button>
             <button type="button" id="dream-home-accounts">Accounts and API keys</button>
           </div>
+          <section id="dream-home-engine" class="dh-engine" aria-label="Local model" hidden>
+            <p id="dream-home-engine-state" role="status"></p>
+            <div id="dream-home-engine-list" class="dh-engine-list" role="radiogroup" aria-label="Local models" hidden></div>
+            <div class="dh-engine-actions">
+              <button type="button" id="dream-home-engine-load" hidden disabled>Load</button>
+              <button type="button" id="dream-home-engine-unload" hidden>Unload model</button>
+              <button type="button" id="dream-home-engine-use" hidden>Use it in Chat</button>
+              <button type="button" id="dream-home-engine-close">Close</button>
+            </div>
+          </section>
           <p id="dream-home-feedback" role="status" hidden></p>
           <p id="dream-home-session" class="dh-session"></p>
         </div>
@@ -47,10 +57,89 @@
       feedback('');
       const bridge = window.webkit?.messageHandlers?.dreamStartupAction;
       if(bridge) { bridge.postMessage(action); return; }
-      // DREAM-798: a person in a browser may have no desktop app to open (a Mac, Windows, a server).
-      feedback('In a browser these are chosen when Dream is started: the agent with --provider and --model, the folder '
-        + 'with --workspace, a local model with "dream local --gui" in a terminal. The desktop app changes them from here.');
+      // DREAM-800: in a browser (a Mac, Windows, a server: no desktop app to open) the page loads a local model itself.
+      if(action === 'load-model') { engine.open(); return; }
+      // DREAM-798: these two are reached only before a conversation is running; once it runs they read
+      // "Change model" and "Open workspace" and work in the page.
+      feedback('In a browser the agent and the folder are chosen when Dream is started (--provider, --model, '
+        + '--workspace). Once a conversation is running, Change model and Open workspace change them here.');
     }
+    // DREAM-800: Load model in a browser. The page asks the session, which runs the desktop window's own load
+    // and unload (dream/local/page_engine.py): the same checks of the cards, the same polite stop.
+    const engine = (() => {
+      const box = find('dream-home-engine'), state = find('dream-home-engine-state'), list = find('dream-home-engine-list');
+      const load = find('dream-home-engine-load'), unload = find('dream-home-engine-unload'), use = find('dream-home-engine-use');
+      let chosen = '', timer = null, armed = false, busy = false, last = '';
+      async function ask(payload) {
+        const reply = await fetch('/api/control', {method:'POST',
+          headers:{'Content-Type':'application/json', 'X-Dream-Token':dreamToken()}, body:JSON.stringify(payload)});
+        const data = await reply.json().catch(() => ({}));
+        if(!reply.ok || data.error) throw new Error(data.error || `Dream answered ${reply.status}.`);
+        return data.result;
+      }
+      function draw(s) {
+        clearTimeout(timer); armed = false;
+        const models = s.models || [];
+        if(!models.some(model => model.id === chosen)) chosen = '';
+        state.textContent = s.message || '';
+        list.replaceChildren(...models.map(model => {
+          const row = document.createElement('button');
+          row.type = 'button'; row.setAttribute('role', 'radio'); row.dataset.id = model.id;
+          row.textContent = model.label; row.setAttribute('aria-checked', String(model.id === chosen));
+          row.onclick = () => {
+            chosen = model.id; load.disabled = busy;
+            for(const other of list.children) other.setAttribute('aria-checked', String(other === row));
+          };
+          return row;
+        }));
+        list.hidden = !models.length;
+        load.hidden = !s.load || !models.length; load.disabled = busy || !chosen;
+        unload.hidden = !s.unload; unload.textContent = 'Unload model';
+        use.hidden = s.state !== 'loaded';
+        if(s.state === 'loading') timer = setTimeout(() => refresh(false), 1500);
+        // A load that ended without a model (its reason is the message): show the models again.
+        else if(s.state === 'empty' && !models.length && last === 'loading') refresh(true);
+        else if(s.state === 'empty' && !models.length && s.listed)
+          state.textContent = (s.message ? s.message + ' ' : '') + 'No local model files were found. Put them in '
+            + '~/models, or set DREAM_MODELS_DIR, and press Load model again.';
+        last = s.state;
+      }
+      async function refresh(models) {
+        if(box.hidden) return;
+        try { const s = await ask({action:'local_engine_status', models}); s.listed = models; draw(s); }
+        catch(error) { state.textContent = 'Could not read the local model state: ' + error.message; }
+      }
+      async function act(payload) {
+        if(busy) return;
+        busy = true; load.disabled = unload.disabled = true;
+        try { const s = await ask(payload); s.listed = payload.action === 'local_engine_unload'; draw(s); }
+        catch(error) { state.textContent = error.message; }
+        finally { busy = false; unload.disabled = false; load.disabled = !chosen; }
+      }
+      load.onclick = () => { if(chosen) act({action:'local_engine_load', id:chosen}); };
+      unload.onclick = () => {
+        if(!armed) { armed = true; unload.textContent = 'Press again to unload'; return; }
+        act({action:'local_engine_unload'});
+      };
+      use.onclick = () => {
+        // Chat's own Main model choice, opened with the local provider chosen in it. He still presses
+        // "Use as main" there: the conversation changes model on his word, not on a load.
+        navigate('chat'); document.getElementById('cw-main-model')?.click();
+        let tries = 0;
+        const pick = setInterval(() => {
+          const provider = document.querySelector('#cw-dialog select[aria-label="Main provider"]');
+          if(provider || ++tries > 60) clearInterval(pick);
+          if(provider && provider.value !== 'machx' && [...provider.options].some(o => o.value === 'machx' && !o.disabled)) {
+            provider.value = 'machx'; provider.dispatchEvent(new Event('change', {bubbles:true}));
+          }
+        }, 150);
+      };
+      find('dream-home-engine-close').onclick = () => { clearTimeout(timer); box.hidden = true; };
+      return {open() {
+        box.hidden = false; state.textContent = 'Looking for local models…';
+        refresh(true); box.scrollIntoView({block:'nearest'});
+      }};
+    })();
     function accounts(source = 'dream-home-accounts') {
       window.dispatchEvent(new CustomEvent('dream:settings-open', {detail:{section:'accounts', source}}));
     }

@@ -2862,6 +2862,8 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             return await asyncio.to_thread(save_profile, payload, self._settings_session()[0])
         if action in ("settings_get", "settings_save"):
             return await asyncio.to_thread(self._studio_settings, action, payload)
+        if action in ("local_engine_status", "local_engine_load", "local_engine_unload"):
+            return await self._page_engine_control(action, payload)
         if action == "performance":
             setter = getattr(getattr(getattr(self, "engine", None), "backend", None), "set_performance_mode", None)
             if not callable(setter):
@@ -3447,8 +3449,34 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
         from ..gui.server import READ_AGAIN
         return line + READ_AGAIN + line
 
+    async def _page_engine_control(self, action: str, payload: dict):
+        """DREAM-800: Load model and Unload model from the page, for a Dream used in a browser. The desktop window
+        does this through its own bridge; without the window the page asks here. What decides anything about the
+        GPUs is the window's own load and unload (dream.local.page_engine)."""
+        if getattr(self, "bot", None) is not None:
+            raise ValueError("A bot does not load or unload models.")
+        from ..local.page_engine import PageEngine
+        engine = getattr(self, "_page_engine", None)
+        if engine is None:
+            engine = self._page_engine = PageEngine()
+        if action == "local_engine_status":
+            if set(payload) - {"action", "models"} or type(payload.get("models", False)) is not bool:
+                raise ValueError("Invalid local model status request.")
+            return await asyncio.to_thread(engine.status, with_models=payload.get("models", False))
+        if action == "local_engine_load":
+            if set(payload) != {"action", "id"}:
+                raise ValueError("Choose a model from the list.")
+            return await asyncio.to_thread(engine.load, payload["id"])
+        if set(payload) != {"action"}:
+            raise ValueError("Invalid unload request.")
+        return await asyncio.to_thread(engine.unload)
+
     async def _shutdown(self, *, allow_consolidation: bool = True) -> None:
         self._accepting_input = False
+        page_engine = getattr(self, "_page_engine", None)
+        if page_engine is not None:          # DREAM-800: a model the page loaded is stopped as the window's is
+            self._page_engine = None
+            await asyncio.to_thread(page_engine.close)
         side=getattr(self,'_side_question_lane',None)
         if side is not None:await side.cancel()
         automation=getattr(self,'_session_automation',None)
