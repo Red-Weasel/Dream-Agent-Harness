@@ -20,6 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import system_gtk
+
 from dream.workspaces import host as host_module
 from dream.workspaces import worker as worker_module
 from dream.workspaces.client import Client
@@ -421,7 +423,7 @@ print('PASS: window leftover stop')
 """
 
 
-@pytest.mark.skipif(not Path('/usr/bin/python3').exists(), reason='system Python with GTK bindings')
+@pytest.mark.skipif(not system_gtk.available(), reason=system_gtk.REASON)
 def test_the_window_offers_stop_for_a_leftover_and_stop_all_ends_it():
     probe = subprocess.run(['/usr/bin/python3', '-c', 'import gi'], capture_output=True)
     if probe.returncode:

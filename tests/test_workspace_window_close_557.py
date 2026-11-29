@@ -13,6 +13,8 @@ import subprocess
 
 import pytest
 
+import system_gtk
+
 SCRIPT = r"""
 from types import SimpleNamespace
 import dream.desktop.workspace_window as ww
@@ -109,7 +111,7 @@ print('PASS: window close')
 """
 
 
-@pytest.mark.skipif(not Path('/usr/bin/python3').exists(), reason='system Python with GTK bindings')
+@pytest.mark.skipif(not system_gtk.available(), reason=system_gtk.REASON)
 def test_closing_the_window_waits_for_what_it_stopped_and_cannot_be_blocked_by_a_frozen_page():
     root = Path(__file__).resolve().parents[1]
     probe = subprocess.run(['/usr/bin/python3', '-c', 'import gi'], capture_output=True)

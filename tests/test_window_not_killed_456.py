@@ -58,7 +58,8 @@ loop.run()
 
 
 def test_the_window_no_longer_answers_the_desktops_are_you_there(tmp_path):
-    if not PYTHON.exists() or not shutil.which('Xvfb'):
+    import system_gtk
+    if not system_gtk.available() or not shutil.which('Xvfb'):
         pytest.skip('needs Xvfb and the system Python with GTK')
     display = ':93'
     server = subprocess.Popen(['Xvfb', display, '-screen', '0', '800x600x24', '-nolisten', 'tcp'],

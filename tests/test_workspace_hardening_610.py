@@ -23,6 +23,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import system_gtk
+
 from dream.workspaces import client as client_module
 from dream.workspaces import host as host_module
 from dream.workspaces import worker as worker_module
@@ -509,7 +511,7 @@ print('PASS: window 610')
 """
 
 
-@pytest.mark.skipif(not Path('/usr/bin/python3').exists(), reason='system Python with GTK bindings')
+@pytest.mark.skipif(not system_gtk.available(), reason=system_gtk.REASON)
 def test_stop_all_waits_for_every_conversation_and_a_lost_selection_is_sent_again():
     probe = subprocess.run(['/usr/bin/python3', '-c', 'import gi'], capture_output=True)
     if probe.returncode:

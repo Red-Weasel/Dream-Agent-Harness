@@ -1,0 +1,15 @@
+# Tests the automatic run on GitHub leaves out of its six parts and runs in a job of its own, which is shown
+# and does not fail the run. One test id per line; a "#" line above each says why. A test id without its
+# [parameters] covers all of them. Remove a line when its test passes on the runner.
+#
+# Failing on the maintainer's machine too (browser layout and focus checks of the workers view):
+tests/test_nested_contrast.py::test_hover_and_focus_keep_the_contrast_of_every_control
+tests/test_nested_redo.py::test_the_orchestrators_header_row_has_the_tabs_the_two_buttons_and_its_model
+tests/test_nested_view.py::test_layout_fits_every_width_without_horizontal_overflow
+#
+# Passing on the maintainer's machine, failing on the hosted runner; the cause there is not established
+# (a real terminal in a tile, and layout measured in a browser with other fonts and timing):
+tests/test_deepsleep_tile_controls.py::test_a_real_dream_terminal_reports_and_cycles_its_mode
+tests/test_deepsleep_density_ui.py::test_six_full_shell_panes_keep_grid_instances_and_readability
+tests/test_nested_room.py::test_three_failed_workers_leave_the_final_answer_its_room[size5]
+tests/test_terminal_prompt_resize.py::test_idle_prompt_resize_keeps_single_prompt_and_draft

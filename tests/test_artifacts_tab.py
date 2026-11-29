@@ -66,7 +66,7 @@ async def test_the_nav_entry_reads_artifacts_and_its_home_says_what_will_appear(
     await shot(page, "tab-home-empty-1100x800.png")
     # the command palette and the classic bar name the same place
     await page.keyboard.press("Control+k")
-    await page.locator("#dream-command-search").fill("art")
+    await page.locator("#dream-command-search").fill("artif")     # "art" also finds ARTEX (its page came later)
     await expect(page.locator("#dream-command-list button")).to_have_text(["Artifacts"])
     await page.locator("#dream-command-list button").click()
     assert (await page.evaluate(GEOMETRY))["view"] == "studio"
