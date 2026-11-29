@@ -38,7 +38,7 @@ async def test_end_to_end_cards_widget_images_research_and_sendprompt(tmp_path):
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             page = await browser.new_page(viewport={"width": 1600, "height": 900})
-            await page.goto(url, wait_until="load")
+            await page.goto(url.replace('/#', '/?companion=0#'), wait_until="load")
             await page.wait_for_function("document.getElementById('stat').textContent === 'live'", timeout=5000)
 
             def pub(widget, data, text=""):
@@ -137,7 +137,7 @@ async def test_the_csp_holds_when_the_artifact_carries_a_stray_html_or_head(tmp_
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             page = await browser.new_page(viewport={"width": 1600, "height": 900})
-            await page.goto(url, wait_until="load")
+            await page.goto(url.replace('/#', '/?companion=0#'), wait_until="load")
             await page.wait_for_function("document.getElementById('stat').textContent === 'live'", timeout=5000)
             for i, code in enumerate(variants):
                 for op in ("widget", "show"):
@@ -198,7 +198,7 @@ async def test_gate8_pass_observations_svg_sizing_sendprompt_gesture_and_self_na
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             page = await browser.new_page(viewport={"width": 1600, "height": 900})
-            await page.goto(url, wait_until="load")
+            await page.goto(url.replace('/#', '/?companion=0#'), wait_until="load")
             await page.wait_for_function("document.getElementById('stat').textContent === 'live'", timeout=5000)
 
             def widget(title, kind, code):

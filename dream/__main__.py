@@ -116,8 +116,16 @@ def _main() -> None:
     )
     parser.add_argument(
         "--gui", action="store_true",
-        help="Start Dream Studio — a browser pane showing this session live, "
-             "alongside the terminal; its address is printed once. Loopback only, token-guarded.",
+        help="Start Dream Studio — Dream's whole interface for this session, in your browser, "
+             "alongside the terminal; its address is printed once. Loopback only, token-guarded. "
+             "To use it from another machine, set DREAM_GUI_PORT to a fixed port, forward that port "
+             "over SSH (ssh -L PORT:127.0.0.1:PORT host) and open the printed address there, key and all.",
+    )
+    parser.add_argument(
+        "--serve", action="store_true",
+        help="Dream for a browser with no terminal: for another machine, a service, or a start by an agent. "
+             "Implies --gui, reads nothing from this shell, prints the address on a line of its own and runs "
+             "until it is stopped (Ctrl-C or kill). Questions Dream would ask in the terminal are asked in the page.",
     )
     parser.add_argument("--bot", metavar="HOME", default=None,
                         help="Run manually as the bot whose folder is HOME (the Bots host runs engines in-process).")
@@ -228,9 +236,10 @@ def _main() -> None:
             provider=args.provider, model=args.model,
             consolidate_on_exit=config.CONSOLIDATE_ON_EXIT and not args.no_consolidate,
             workspace=args.workspace,
-            gui=args.gui or config.GUI,
+            gui=args.gui or args.serve or config.GUI,
             bot=args.bot,
         )
+        app.serve = bool(args.serve)
         # A headless loop has nobody to answer a permission prompt, so accept-edits —
         # which asks for EVERY shell command — silently refuses all of them. Measured:
         # Dream was blocked in 11 of 11 unattended benchmark runs and solved the tasks

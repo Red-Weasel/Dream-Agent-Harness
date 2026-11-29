@@ -202,6 +202,30 @@ uv run --locked dream             # the terminal version
 Choose your project folder when you start a conversation. See
 [installation and provider setup](docs/public/getting-started.md).
 
+### In a browser, on another machine, or set up by an agent
+
+The desktop app needs a Linux desktop. Without one (a server you reach over SSH, or a Mac or Windows computer
+in front of you with Dream running on a Linux machine), Dream's whole interface runs in a browser:
+
+```bash
+uv run --locked dream --serve --workspace /path/to/your/project
+```
+
+`--serve` needs no terminal. It prints one address on a line of its own, like
+`http://127.0.0.1:PORT/#token=LONG-KEY`, and runs until you stop it. Open that whole address: the page is the
+same interface the desktop app shows. Dream listens on its own machine only. To use it from another computer,
+pin the port and forward it over SSH, then open the printed address on your computer:
+
+```bash
+DREAM_GUI_PORT=8765 uv run --locked dream --serve --workspace /path/to/your/project   # on the machine running Dream
+ssh -N -L 8765:127.0.0.1:8765 you@that-machine                                          # on your computer
+```
+
+**If you are an agent setting Dream up for someone:** start it with `--serve` (plain `dream` and `dream --gui`
+expect a terminal and close when their input ends), keep that process running, and give the person the whole
+printed address, including everything after `#`: the key in it is what lets a browser in, so pass it to them
+only. [The guide](docs/public/getting-started.md#in-a-browser-without-the-desktop-app) has the full steps.
+
 ### Local models with the MachX engine
 
 [MachX](https://github.com/Red-Weasel/machx-inference-engine) is the companion inference engine for Intel Arc GPUs.

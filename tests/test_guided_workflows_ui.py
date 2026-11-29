@@ -15,7 +15,7 @@ async def test_guided_review_queue_missing_output_and_animation_handoff(tmp_path
         try:
             page = await browser.new_page(viewport={'width':1100,'height':900})
             errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
-            await page.goto(server.url)
+            await page.goto(server.url.replace('/#', '/?companion=0#'))
             await page.locator('#dream-create-open').click()
             await page.locator('#mc-guided-open').click(timeout=1500)
             await page.get_by_role('button',name='Document or report',exact=True).click()

@@ -269,7 +269,7 @@ async def test_the_panel_renders_the_offer_cards_and_buttons_fill_the_composer(t
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             page = await browser.new_page(viewport={"width": 1600, "height": 900})
-            await page.goto(url, wait_until="load")
+            await page.goto(url.replace('/#', '/?companion=0#'), wait_until="load")
             await page.wait_for_function("document.getElementById('stat').textContent === 'live'", timeout=5000)
             srv.bus.publish(Event("studio", {"op": "widget", "widget": "suggest_plugins",
                                              "data": {"items": [{"id": "deckmaker", "what": "<b>Builds</b> decks"}]}}))

@@ -16,7 +16,7 @@ async def test_create_scene_revision_export_and_narrow_layout(tmp_path):
             page = await browser.new_page(viewport={'width': 1440, 'height': 1000})
             errors = []
             page.on('pageerror', lambda error: errors.append(str(error)))
-            await page.goto(server.url)
+            await page.goto(server.url.replace('/#', '/?companion=0#'))
             await page.locator('#dream-create-open').click()
             await page.locator('#mc-name').fill('Software story')
             await page.locator('#mc-new button').click()
@@ -57,7 +57,7 @@ async def test_source_validation_canvas_and_revision(tmp_path):
             page = await browser.new_page(viewport={'width': 1440, 'height': 1000})
             errors = []
             page.on('pageerror', lambda error: errors.append(str(error)))
-            await page.goto(server.url)
+            await page.goto(server.url.replace('/#', '/?companion=0#'))
             await page.locator('#dream-create-open').click()
             await page.locator('#mc-name').fill('Draft protection')
             await page.locator('#mc-new button').click()
@@ -104,7 +104,7 @@ async def test_missing_video_tools_and_cancelled_job_update(tmp_path, monkeypatc
         browser = await pw.chromium.launch()
         try:
             page = await browser.new_page(viewport={'width': 1440, 'height': 1000})
-            await page.goto(server.url)
+            await page.goto(server.url.replace('/#', '/?companion=0#'))
             await page.locator('#dream-create-open').click()
             await page.locator('#mc-projects button').click()
             await page.locator('#mc-title').wait_for(state='visible')

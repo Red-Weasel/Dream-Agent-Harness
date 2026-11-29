@@ -357,7 +357,7 @@ async def test_scoped_red_team_expiry_and_keyboard_external_mode(controls, tmp_p
     await expect(page.get_by_role("tab", name="General", exact=True)).to_be_focused()
     await page.keyboard.press("Escape")
     await page.set_viewport_size({"width": 1280, "height": 900})
-    await page.goto(url.replace("?companion=1", ""))
+    await page.goto(url.replace("?companion=1", "?companion=0"))
     await expect(page.locator("#input")).to_be_visible()
     await page.locator("#dream-controls-open").click()
     await expect(page.get_by_role("region", name="Settings", exact=True)).to_be_visible()

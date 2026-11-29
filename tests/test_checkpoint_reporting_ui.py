@@ -10,7 +10,7 @@ from test_desktop_companion import studio  # noqa: F401
 async def test_checkpoint_error_does_not_look_empty_and_retry_recovers(studio, companion, status):
     _, page, url, _, errors = studio
     if not companion:
-        url = url.replace('?companion=1', '')
+        url = url.replace('?companion=1', '?companion=0')
     reason = 'Cannot read checkpoints: PermissionError <img src=x onerror=alert(1)>'
     await page.route('**/api/checkpoints', lambda route: route.fulfill(status=status, json={'error': reason}))
     await page.goto(url)

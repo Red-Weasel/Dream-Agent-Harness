@@ -59,7 +59,7 @@ async def test_end_to_end_form_tweaks_and_point_mode(tmp_path):
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             page = await browser.new_page(viewport={"width": 1600, "height": 900})
-            await page.goto(url, wait_until="load")
+            await page.goto(url.replace('/#', '/?companion=0#'), wait_until="load")
             await page.wait_for_function("document.getElementById('stat').textContent === 'live'", timeout=5000)
 
             # 1. a question form: fill, submit, and the answers become a prompt

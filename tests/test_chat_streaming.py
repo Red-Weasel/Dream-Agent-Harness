@@ -305,7 +305,7 @@ async def test_status_line_sits_in_the_column_above_the_composer(chat, width):
 async def test_the_plain_browser_page_follows_the_same_way_without_the_button(chat):
     """The plain browser page keeps its layout (spec default 2): the same streaming and following, no new control."""
     srv, page, _, _ = chat
-    await page.goto(srv.url)
+    await page.goto(srv.url.replace('/#', '/?companion=0#'))
     await expect(page.locator('#stat')).to_have_text('live')
     body = await streaming(srv, page)
     await expect(body.locator('p').last.locator('.cursor')).to_have_count(1)   # the cursor at the end of the text

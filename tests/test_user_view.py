@@ -192,7 +192,7 @@ async def test_end_to_end_the_real_panel_answers_an_eval_and_a_snapshot(tmp_path
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             page = await browser.new_page()
-            await page.goto(url, wait_until="load")
+            await page.goto(url.replace('/#', '/?companion=0#'), wait_until="load")
             # the panel writes "live" once its websocket is open
             await page.wait_for_function("document.getElementById('stat').textContent === 'live'", timeout=5000)
             # nothing open: the panel answers "no" itself

@@ -15,9 +15,12 @@
   // origin only, gone when the tab closes), and only once that has taken it: with storage refused, the
   // fragment is what a reload reads. The desktop pane (?companion=1) has no address bar and keeps it in
   // the URL, because the shell recognises its own authenticated document by that URL (DREAM-187).
+  // DREAM-798: every browser gets Dream's whole interface. It used to be switched on only by ?companion=1,
+  // which only the desktop window adds, so the address `dream --gui` prints opened the older bare page (a
+  // user running Dream on another machine found the switch by accident). ?companion=0 asks for the bare page.
   const hash = new URLSearchParams(location.hash.slice(1)), query = new URLSearchParams(location.search);
-  const companion = query.get('companion') === '1';
-  document.documentElement.classList.toggle('companion', companion);
+  const companion = query.get('companion') === '1';       // the desktop window's own pane
+  document.documentElement.classList.toggle('companion', query.get('companion') !== '0');
   let token = hash.get('token') || '', stored = false;
   try {
     if (token) { sessionStorage.setItem('dream-token', token); stored = true; }

@@ -304,6 +304,21 @@ if(COMPANION){
     // A slow first connection gets guidance too, without flashing a banner on
     // every normal startup. Reconnect never replaces the current artifact.
     setTimeout(() => { if(!connected) $('studio-connection').hidden = false; }, 1200);
+    // DREAM-798: a browser page opened without Dream's key, or with the key of a Dream that has since been
+    // started again, never connects. It says so and what to open, instead of promising to reconnect. (The
+    // desktop window's own pane is given its key by the window and is not told to look in a terminal.)
+    const keyRefused = async () => {
+      if(new URLSearchParams(location.search).get('companion') === '1') return;
+      let refused = !TOKEN;
+      if(!refused){
+        try{ refused = (await fetch('/api/session', {headers:{'X-Dream-Token':TOKEN}})).status === 401; }
+        catch(e){ return; }      // Dream cannot be reached at all: the notice above is the true one
+      }
+      if(!refused || connected) return;
+      $('stat').textContent = 'No key';
+      $('studio-connection-title').textContent = TOKEN ? 'This page has the key of an earlier Dream' : 'This page was opened without its key';
+      $('studio-connection-detail').textContent = 'Open the whole address Dream printed in its terminal. It ends with #token= and a long key; without that part Dream lets no browser in.';
+    };
     return {
       compose, reveal, empty, error, interactions, inspectorTab, artifacts: artifactsChanged,
       message(){ $('studio-interactions-empty').hidden = stream.children.length > 0; },
@@ -341,6 +356,7 @@ if(COMPANION){
           $('stat').textContent = 'Reconnecting';
           $('studio-connection-title').textContent = 'Connection interrupted';
           $('studio-connection-detail').textContent = 'Your preview is kept here. Studio will reconnect automatically while the terminal is running.';
+          keyRefused();
         }
       },
       loadError(el, name, retryLoad){

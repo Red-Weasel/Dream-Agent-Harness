@@ -751,6 +751,10 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
         never the target — Ctrl-D and /quit stay the only deliberate exits."""
         task = self._interrupt_target
         if task is None or task.done():
+            stop = getattr(self, "_serve_stop", None)
+            if stop is not None:    # --serve: with nothing in flight, Ctrl-C (or kill -INT) ends the session
+                with contextlib.suppress(RuntimeError):
+                    self._serve_loop.call_soon_threadsafe(stop.set)
             return
         task.cancel()
         try:  # the loop may be parked in select() with a long timeout
@@ -1330,6 +1334,11 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             # turn aims it at its own task; a Ctrl-C with nothing in flight does
             # nothing (prompt_toolkit owns Ctrl-C at the prompt and raises
             # KeyboardInterrupt below, without the signal ever firing).
+            if getattr(self, "serve", False):
+                # DREAM-798: no terminal is read. The session ends when it is told to stop.
+                self._serve_stop, self._serve_loop = asyncio.Event(), asyncio.get_running_loop()
+                with contextlib.suppress(NotImplementedError, ValueError, RuntimeError):
+                    self._serve_loop.add_signal_handler(signal.SIGTERM, self._serve_stop.set)
             with self._sigint_cancels(None):
                 while True:
                     try:
@@ -1412,6 +1421,13 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
                         self.renderer.system("interrupted — Ctrl-D or /quit to exit")
                     except EOFError:  # Ctrl-D — the real exit
                         close_intent.adopt(self)             # DREAM-687: with the window's answer, if it gave one
+                        if (self.studio is not None and not getattr(self, "serve", False)
+                                and not getattr(self, "_window_close", False) and not sys.stdin.isatty()):
+                            # DREAM-798: started without a terminal (by an agent, a service, nohup), the prompt
+                            # reads end-of-input at once. Say why Dream is closing and what stays up instead.
+                            print("Dream is closing, and its browser page with it: this shell has no terminal, so "
+                                  "its prompt read end-of-input. To keep Dream up for a browser without a "
+                                  "terminal, start it with --serve.", flush=True)
                         break
                     except Exception as e:
                         self.renderer.error(f"{type(e).__name__}: {e}")
@@ -2356,6 +2372,11 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             # Printed once, never handed to a browser: the URL carries the session token,
             # which a browser's history and sync would keep (DREAM-187).
             self.renderer.system(f"Dream Studio → {url}")
+            if getattr(self, "serve", False):
+                # DREAM-798: plain lines, never wrapped, for whoever (or whatever) started Dream to pass on.
+                print("Dream is serving its interface. Open this address in a browser, key and all:\n"
+                      f"{url}\n"
+                      "This shell is not read. Stop Dream with Ctrl-C or kill.", flush=True)
         except Exception as e:
             set_studio(None)
             studio, self.studio = self.studio, None
@@ -3232,7 +3253,8 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
 
     async def _typed_or_gui(self, start: dict):
         """The terminal's prompt and the GUI's queue together: a typed line comes back as _Typed."""
-        typed = asyncio.ensure_future(self.session.prompt_async(PROMPT, **start))
+        typed = asyncio.ensure_future(self._serve_until_stopped() if getattr(self, "serve", False)
+                                      else self.session.prompt_async(PROMPT, **start))
         from_gui = asyncio.ensure_future(self._gui_prompts.get())
         automation=self._automation(False)
         automatic=asyncio.create_task(automation.wait_ready()) if automation is not None else None
@@ -3260,6 +3282,12 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             self.renderer.system(f"⟵ studio: {(line.text if isinstance(line, (QueuedPrompt, LinkedPrompt)) else line)[:80]}")
             return line
         return _Typed(winner.result())
+
+    async def _serve_until_stopped(self):
+        """--serve (DREAM-798): there is no terminal to read, so the typed line never comes. A request to stop
+        ends the session the way Ctrl-D does."""
+        await self._serve_stop.wait()
+        raise EOFError
 
     def _typed_during_turn(self, text: str) -> None:
         task = asyncio.ensure_future(self._send_typed(text))
