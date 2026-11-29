@@ -120,7 +120,11 @@ async def start_bot_engine(engine) -> None:
     )
     if not protected:
         engine.execution_capability = await probe_sandbox(engine.execution_scope)
+    # DREAM-792: a Bot uses the skills its apps ship, but is never the one to ask the owner about a remote app's
+    # skill; one he has not allowed yet is refused there with the way to allow it.
     engine._mcp = McpClients()
+    if getattr(engine._mcp, "skills", None) is not None:
+        engine._mcp.skills.asks = False
     engine._tool_context.program_executor = engine._execute_tool_program
     # Apps are selected by exact server id. Reading the shared catalog is allowed;
     # importing global Python plugins or starting unselected servers is not.
@@ -134,6 +138,9 @@ async def start_bot_engine(engine) -> None:
         record = BotStore(engine.bot.root).get(engine.bot.home.name)
         configs, config_warnings = selected_mcp_configs(record, engine.bot)
         mcp_tools, mcp_warnings = await engine._mcp.start(configs)
+        engine._tool_context.app_skills = getattr(engine._mcp, "skills", None)
+        if getattr(engine._mcp, "servers", None) and hasattr(engine._mcp, "helper_tools"):
+            mcp_tools = [*mcp_tools, *engine._mcp.helper_tools()]     # DREAM-793: answer an app, follow its task
         tools = [*NATIVE_TOOLS, *bot_tools.BOT_TOOLS, *PROGRAM_TOOLS, notes.note, notes.read_notes,
              web.web_search, web.browse, widgets.ask_user_input,
              installed_skill_tools.skill_find, installed_skill_tools.skill_open,

@@ -17,11 +17,11 @@ SCHEMA = {"type": "object", "properties": {"count": {"type": "integer"}}, "requi
 
 
 async def call(server, name="remote__count", arguments=None):
-    request = types.CallToolRequest(
-        method="tools/call", params=types.CallToolRequestParams(name=name, arguments=arguments or {}),
-    )
-    result = await server["instance"].request_handlers[types.CallToolRequest](request)
-    return result.root
+    # MCP SDK 2 (DREAM-791): the server's registered tools/call handler, given the request's typed params as
+    # the SDK's runner gives them. It returns the CallToolResult itself.
+    entry = server["instance"].get_request_handler("tools/call")
+    assert entry.params_type is types.CallToolRequestParams
+    return await entry.handler(None, types.CallToolRequestParams(name=name, arguments=arguments or {}))
 
 
 async def test_sdk_dispatch_delegates_external_validation_before_handler(monkeypatch):
@@ -41,7 +41,7 @@ async def test_sdk_dispatch_delegates_external_validation_before_handler(monkeyp
     server = registry.create_sdk_mcp_server("test", tools=[tool])
     result = await call(server, arguments={"count": 1})
     assert validations == [(SCHEMA, {"count": 1}, "input")]
-    assert result.isError and not executions
+    assert result.is_error and not executions
     assert result.content[0].text == "External schema refused. Nothing ran."
 
 
@@ -59,10 +59,8 @@ def make_tool(schema=SCHEMA, *, external=False, name="remote__count", result=Non
 
 
 async def listed(server):
-    result = await server["instance"].request_handlers[types.ListToolsRequest](
-        types.ListToolsRequest(method="tools/list"),
-    )
-    return result.root.tools
+    entry = server["instance"].get_request_handler("tools/list")
+    return (await entry.handler(None, entry.params_type())).tools
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -73,10 +71,10 @@ async def test_real_dispatch_validates_local_defs_and_keeps_argument_values_priv
     }
     tool, executions = make_tool(schema, external=external)
     server = registry.create_sdk_mcp_server("test", tools=[tool])
-    assert not (await call(server, arguments={"count": 0})).isError
+    assert not (await call(server, arguments={"count": 0})).is_error
     for args in ({}, {"count": "private-input-value"}, {"count": -1}):
         result = await call(server, arguments=args)
-        assert result.isError
+        assert result.is_error
         assert "private-input-value" not in result.content[0].text
     assert executions == [{"count": 0}]
 
@@ -85,9 +83,9 @@ async def test_external_schema_without_properties_is_not_reinterpreted():
     schema = {"type": "object", "required": ["count"], "additionalProperties": True}
     tool, executions = make_tool(schema, external=True)
     server = registry.create_sdk_mcp_server("test", tools=[tool])
-    assert (await listed(server))[0].inputSchema == schema
-    assert (await call(server)).isError
-    assert not (await call(server, arguments={"count": 2})).isError
+    assert (await listed(server))[0].input_schema == schema
+    assert (await call(server)).is_error
+    assert not (await call(server, arguments={"count": 2})).is_error
     assert executions == [{"count": 2}]
 
 
@@ -108,7 +106,7 @@ async def test_native_shorthand_and_typed_dict_keep_sdk_wire_semantics_without_e
     server = registry.create_sdk_mcp_server("test", tools=[tool])
     expected = await listed(sdk_factory("reference", tools=[tool]))
     assert (await listed(server))[0].model_dump() == expected[0].model_dump()
-    assert not (await call(server, "native", args)).isError
+    assert not (await call(server, "native", args)).is_error
     assert executions == [args]
 
 
@@ -119,7 +117,7 @@ async def test_wire_annotations_and_always_load_survive_but_host_identity_is_abs
     tool, _ = make_tool(external=True, annotations=annotations)
     server = always_load(registry.create_sdk_mcp_server("test", tools=[tool]), [tool.name])
     wire = (await listed(server))[0]
-    assert wire.annotations.readOnlyHint and not wire.annotations.destructiveHint
+    assert wire.annotations.read_only_hint and not wire.annotations.destructive_hint
     assert wire.meta == {"anthropic/maxResultSizeChars": 321, ALWAYS_LOAD_META: True}
     assert "_dream_" not in wire.model_dump_json()
 
@@ -136,9 +134,9 @@ async def test_image_text_resource_and_error_conversion(flag):
     ]}
     tool, executions = make_tool(result=result)
     answer = await call(registry.create_sdk_mcp_server("test", tools=[tool]), arguments={"count": 1})
-    assert answer.isError
+    assert answer.is_error
     assert [item.type for item in answer.content] == ["text", "image", "text", "text"]
-    assert answer.content[1].data == "YWJj" and answer.content[1].mimeType == "image/png"
+    assert answer.content[1].data == "YWJj" and answer.content[1].mime_type == "image/png"
     assert answer.content[2].text == "Example\nfile:///example\nresource"
     assert answer.content[3].text == "embedded"
     assert len(executions) == 1
@@ -151,9 +149,9 @@ async def test_unknown_tool_handler_exception_and_cancellation():
     tool = SdkMcpTool("broken", "broken", {}, broken)
     server = registry.create_sdk_mcp_server("test", tools=[tool])
     unknown = await call(server, "missing")
-    assert unknown.isError and "not found" in unknown.content[0].text
+    assert unknown.is_error and "not found" in unknown.content[0].text
     failed = await call(server, "broken")
-    assert failed.isError and failed.content[0].text == "handler failed"
+    assert failed.is_error and failed.content[0].text == "handler failed"
 
     async def cancelled(args):
         raise asyncio.CancelledError
@@ -190,7 +188,7 @@ async def test_guards_checkpoint_and_custom_registry_wrappers_preserve_host_mark
 
     monkeypatch.setattr(tool_validation, "validate_external", refused)
     result = await call(built["server"], arguments={"count": 3})
-    assert result.isError and calls == [{"count": 3}] and not executions
+    assert result.is_error and calls == [{"count": 3}] and not executions
 
 
 async def test_names_and_json_cannot_forge_host_marker(monkeypatch):
@@ -209,7 +207,7 @@ async def test_names_and_json_cannot_forge_host_marker(monkeypatch):
     monkeypatch.setattr(tool_validation, "validate_external", forbidden)
     result = await call(registry.create_sdk_mcp_server("test", tools=[tool]), "external__marked",
                         {"_dream_external_tool": True})
-    assert not result.isError and len(executions) == 1
+    assert not result.is_error and len(executions) == 1
 
 
 async def test_external_validation_cancellation_never_enters_handler(monkeypatch):
@@ -273,7 +271,7 @@ async def test_external_validation_never_calls_inline_jsonschema(monkeypatch):
     monkeypatch.setattr(tool_validation, "validate_arguments", forbidden)
     tool, executions = make_tool(external=True)
     server = registry.create_sdk_mcp_server("test", tools=[tool])
-    assert not (await call(server, arguments={"count": 1})).isError
+    assert not (await call(server, arguments={"count": 1})).is_error
     assert executions == [{"count": 1}]
 
 
@@ -296,7 +294,7 @@ async def test_hostile_external_schema_is_bounded_at_actual_sdk_boundary(kind):
     start = time.monotonic()
     result = await asyncio.wait_for(call(server, arguments=args), timeout=8)
     elapsed = time.monotonic() - start
-    assert result.isError and not executions
+    assert result.is_error and not executions
     assert elapsed < 8
     assert len(result.content[0].text) <= 300
     assert "private-input-value" not in result.content[0].text

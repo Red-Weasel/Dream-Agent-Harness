@@ -3,7 +3,7 @@ import asyncio
 import json
 import time
 
-import httpx
+import httpx2 as httpx   # DREAM-791: the MCP library takes httpx2 objects
 import pytest
 
 from dream import mcp_client, mcp_limits
@@ -33,6 +33,27 @@ async def test_current_and_unknown_expiry_tokens_each_request(setup):
         for method in ('GET', 'POST', 'DELETE'):
             await http.request(method, auth.endpoint)
     assert seen == [(method, 'Bearer synthetic-access') for method in ('GET', 'POST', 'DELETE')]
+
+
+@pytest.mark.parametrize('status', [401, 403])
+async def test_a_refused_version_question_does_not_cost_the_sign_in(setup, status):
+    """DREAM-791: the 2026 version question is the first request every server now receives. An older server or
+    its gateway may refuse a method it has never heard of with 401 or 403; that is not a refusal of the grant.
+    The grant stays, and a refusal of the request that follows is still final."""
+    auth, prep = await runtime(setup)
+    seen = []
+    async def handler(request):
+        seen.append(request.headers.get('mcp-method'))
+        return httpx.Response(status, text='private-remote-error')
+    async with client(auth, httpx.MockTransport(handler)) as http:
+        answer = await http.post(auth.endpoint, json={}, headers={
+            'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'server/discover'})
+        assert answer.status_code == status
+        assert (await setup[3].status(prep.oauth_ref))['state'] != 'reauthorize', 'the sign-in is kept'
+        with pytest.raises(mcp_limits.ProtocolLimitError):
+            await http.post(auth.endpoint, json={})
+    assert seen == ['server/discover', None]
+    assert (await setup[3].status(prep.oauth_ref))['state'] == 'reauthorize', 'the handshake refusal is final'
 
 
 @pytest.mark.parametrize('status', [401, 403])
@@ -95,18 +116,21 @@ async def activate_at(setup, url, transport='http', *, response=None):
 @pytest.mark.parametrize('transport', ['http', 'sse'])
 async def test_real_mcp_socket_session_reads_current_head_and_stops_after_401(setup, transport, monkeypatch):
     from contextlib import AsyncExitStack
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
     from starlette.responses import Response
     from test_mcp_sse_client import loopback
     from sse_starlette.sse import AppStatus
     # The test runs multiple independent Uvicorn servers in one process.
     # sse-starlette otherwise retains a prior server's shutdown flag globally.
     monkeypatch.setattr(AppStatus, 'should_exit', False)
-    server = FastMCP('fixture', host='127.0.0.1', json_response=True)
+    server = MCPServer('fixture')
     @server.tool()
     def ping() -> str:
         return 'pong'
-    app = server.streamable_http_app() if transport == 'http' else server.sse_app()
+    # Handshake era for HTTP: this test pins the session's GET stream beside its POSTs.
+    from mcp_eras import handshake_era
+    app = (handshake_era(server.streamable_http_app(host='127.0.0.1', json_response=True)) if transport == 'http'
+           else server.sse_app(host='127.0.0.1'))
     seen = []
     denied = False
     async def logged(scope, receive, send):
@@ -146,12 +170,13 @@ async def test_real_mcp_socket_session_reads_current_head_and_stops_after_401(se
 async def test_real_http_cleanup_delete_uses_current_token(setup, monkeypatch):
     from sse_starlette.sse import AppStatus
     monkeypatch.setattr(AppStatus, 'should_exit', False)
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
     from test_mcp_sse_client import loopback
-    server = FastMCP('fixture', host='127.0.0.1', json_response=True)
+    server = MCPServer('fixture')
     @server.tool()
     def ping() -> str: return 'pong'
-    app = server.streamable_http_app()
+    from mcp_eras import handshake_era      # the DELETE that ends a session exists only in the handshake era
+    app = handshake_era(server.streamable_http_app(host='127.0.0.1', json_response=True))
     seen = []
     async def logged(scope, receive, send):
         seen.append((scope['method'], dict(scope['headers']).get(b'authorization')))

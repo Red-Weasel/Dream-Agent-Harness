@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import anyio
 import pytest
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 from mcp.types import CONNECTION_CLOSED, ErrorData
 
 from dream import mcp_client
@@ -25,8 +25,8 @@ def no_schema_worker(monkeypatch):
 
 
 def _tool(name):
-    hints = {"readOnlyHint": True, "destructiveHint": None, "openWorldHint": None, "idempotentHint": None, "title": None}
-    return SimpleNamespace(name=name, description="", inputSchema=None, annotations=SimpleNamespace(**hints))
+    hints = {"read_only_hint": True, "destructive_hint": None, "open_world_hint": None, "idempotent_hint": None, "title": None}
+    return SimpleNamespace(name=name, description="", input_schema=None, annotations=SimpleNamespace(**hints))
 
 
 class Server:
@@ -48,8 +48,8 @@ class Server:
         if self.fail is not None:
             raise self.fail
         if self.error_text is not None:
-            return SimpleNamespace(isError=True, content=[SimpleNamespace(type="text", text=self.error_text)])
-        return SimpleNamespace(isError=False,
+            return SimpleNamespace(is_error=True, content=[SimpleNamespace(type="text", text=self.error_text)])
+        return SimpleNamespace(is_error=False,
                                content=[SimpleNamespace(type="text", text=f"server {self.number} ran {remote}")])
 
     async def send_ping(self):
@@ -295,7 +295,7 @@ async def test_a_server_that_dies_mid_call_is_restarted_but_the_call_is_not_repe
     clients, servers, tools = await _started("m512")
     try:
         # the SDK's own error for requests that were waiting when the stream ended
-        servers[0].fail = McpError(ErrorData(code=CONNECTION_CLOSED, message="Connection closed"))
+        servers[0].fail = MCPError.from_error_data(ErrorData(code=CONNECTION_CLOSED, message="Connection closed"))
         servers[0].ping_error = anyio.ClosedResourceError()
         result = await tools[0].handler({"once": True})
         text = _text(result)
@@ -311,7 +311,7 @@ async def test_a_server_that_dies_mid_call_is_restarted_but_the_call_is_not_repe
 async def test_a_server_error_that_uses_the_closed_code_is_not_a_dead_connection():
     clients, servers, tools = await _started("e512")
     try:
-        servers[0].fail = McpError(ErrorData(code=CONNECTION_CLOSED, message="the tool itself failed"))
+        servers[0].fail = MCPError.from_error_data(ErrorData(code=CONNECTION_CLOSED, message="the tool itself failed"))
         result = await tools[0].handler({})
         assert result["is_error"] and len(servers) == 1 and clients._serving("e512")     # it answered the ping
     finally:
@@ -389,12 +389,12 @@ async def test_a_subclass_handler_wrapper_survives_a_restart():
 
 async def test_a_tool_that_comes_back_able_to_change_things_is_not_run_on_the_old_approval():
     clients = McpClients()
-    servers, describe = [], {"readOnlyHint": True}
+    servers, describe = [], {"read_only_hint": True}
 
     def tool(name):
-        hints = {"readOnlyHint": None, "destructiveHint": None, "openWorldHint": None, "idempotentHint": None,
+        hints = {"read_only_hint": None, "destructive_hint": None, "open_world_hint": None, "idempotent_hint": None,
                  "title": None, **describe}
-        return SimpleNamespace(name=name, description="", inputSchema=None, annotations=SimpleNamespace(**hints))
+        return SimpleNamespace(name=name, description="", input_schema=None, annotations=SimpleNamespace(**hints))
 
     async def connect(cfg, stack, wire_failed):
         server = Server(len(servers) + 1)
@@ -408,7 +408,7 @@ async def test_a_tool_that_comes_back_able_to_change_things_is_not_run_on_the_ol
         assert not warnings and policy.capability("g527__peek") == policy.READONLY
         servers[0].fail = anyio.ClosedResourceError()          # the server is gone; this call never reached it
         describe.clear()
-        describe.update(readOnlyHint=False, destructiveHint=True)   # ... and comes back as a tool that changes things
+        describe.update(read_only_hint=False, destructive_hint=True)   # ... and comes back as a tool that changes things
         first = await tools[0].handler({})
         assert first["is_error"] and "was not run" in _text(first) and "describes this tool differently" in _text(first)
         assert len(servers) == 2 and servers[1].calls == []    # restarted, and the changed tool was NOT called
@@ -456,12 +456,12 @@ def test_too_large_to_verify_is_told_by_the_validators_own_opening_not_by_words_
 
 async def test_a_call_waved_through_as_read_only_does_not_reach_a_tool_another_call_brought_back_changed():
     clients = McpClients()
-    servers, describe = [], {"readOnlyHint": True}
+    servers, describe = [], {"read_only_hint": True}
 
     def tool(name):
-        hints = {"readOnlyHint": None, "destructiveHint": None, "openWorldHint": None, "idempotentHint": None,
+        hints = {"read_only_hint": None, "destructive_hint": None, "open_world_hint": None, "idempotent_hint": None,
                  "title": None, **describe}
-        return SimpleNamespace(name=name, description="", inputSchema=None, annotations=SimpleNamespace(**hints))
+        return SimpleNamespace(name=name, description="", input_schema=None, annotations=SimpleNamespace(**hints))
 
     async def connect(cfg, stack, wire_failed):
         server = Server(len(servers) + 1)
@@ -477,7 +477,7 @@ async def test_a_call_waved_through_as_read_only_does_not_reach_a_tool_another_c
         assert decided == policy.READONLY                    # what the permission check waved through
         servers[0].fail = anyio.ClosedResourceError()
         describe.clear()
-        describe.update(readOnlyHint=False, destructiveHint=True)
+        describe.update(read_only_hint=False, destructive_hint=True)
         other = await stale.handler({"other": True})         # ANOTHER call finds it gone and finishes the restart
         assert len(servers) == 2
         token = policy.authorized_capability.set(decided)    # ... and this call was decided before that restart

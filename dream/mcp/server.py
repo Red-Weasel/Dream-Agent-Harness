@@ -19,15 +19,18 @@ against a tmp DB without spawning stdio.
 from __future__ import annotations
 
 import os
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import mcp.types as mcp_types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
 from .. import __version__, config
 from ..core.backends.base import content_to_text
+from ..core.sdk_mcp_server import wire_safe_tools
 from ..memory.store import MemoryStore
 from ..memory.working import WorkingMemory
 from ..tools import memory_tools, notes, web
@@ -47,6 +50,9 @@ _EXPOSED = [
 ]
 
 _TOOLS_BY_NAME = {t.name: t for t in _EXPOSED}
+
+ListTools = Callable[[], Awaitable[list[mcp_types.Tool]]]
+CallTool = Callable[[str, dict[str, Any]], Awaitable[mcp_types.CallToolResult]]
 
 
 def build_context_from_env() -> ToolContext:
@@ -93,13 +99,53 @@ async def dispatch(name: str, args: dict[str, Any] | None) -> str:
     return content_to_text(content)
 
 
+def error_result(text: str) -> mcp_types.CallToolResult:
+    return mcp_types.CallToolResult(is_error=True, content=[mcp_types.TextContent(type="text", text=text)])
+
+
+def tool_server(name: str, version: str, list_tools: ListTools, call_tool: CallTool) -> Server:
+    """A low-level MCP ``Server`` over two plain callbacks: ``list_tools()`` gives the
+    tools, ``call_tool(name, arguments)`` gives one call's ``CallToolResult``.
+
+    MCP SDK 2's low-level server only routes: it checks no arguments and turns no
+    exception into a result. These servers keep what SDK 1 did for them. Arguments are
+    checked against the tool's listed input schema before the call (the listing is
+    fetched when the tool is not known yet, and a tool that is still unknown is called
+    unchecked), and a refused argument or a failing call is answered as an ``isError``
+    result the model can read, never as a protocol error. A tool the protocol's own
+    schema refuses is left out of the listing instead of failing the whole listing.
+    """
+    listed: dict[str, mcp_types.Tool] = {}
+
+    async def on_list_tools(ctx: Any, params: Any) -> mcp_types.ListToolsResult:
+        tools = wire_safe_tools(list(await list_tools()), getattr(ctx, "protocol_version", None))
+        listed.clear()
+        listed.update((tool.name, tool) for tool in tools)
+        return mcp_types.ListToolsResult(tools=tools)
+
+    async def on_call_tool(ctx: Any, params: mcp_types.CallToolRequestParams) -> mcp_types.CallToolResult:
+        try:
+            arguments = params.arguments or {}
+            if params.name not in listed:
+                await on_list_tools(ctx, None)
+            tool = listed.get(params.name)
+            if tool is not None:
+                try:
+                    jsonschema.validate(instance=arguments, schema=tool.input_schema)
+                except jsonschema.ValidationError as exc:
+                    return error_result(f"Input validation error: {exc.message}")
+            return await call_tool(params.name, arguments)
+        except Exception as exc:
+            return error_result(str(exc))
+
+    return Server(name, version=version, on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+
+
 def build_server(bridge=None) -> Server:
     """Assemble the low-level MCP ``Server`` with ``list_tools``/``call_tool`` wired to
     the exposed Dream tools. Building the context is the caller's job (``serve`` does it)
     so the server object can be constructed in-process by tests without any env."""
-    server: Server = Server(config.MCP_SERVER_NAME, version=config.__dict__.get("VERSION", __version__))
 
-    @server.list_tools()
     async def _list_tools() -> list[mcp_types.Tool]:
         if bridge is not None:
             return await bridge.list_tools()
@@ -107,24 +153,23 @@ def build_server(bridge=None) -> Server:
             mcp_types.Tool(
                 name=t.name,
                 description=t.description,
-                inputSchema=t.input_schema,
+                input_schema=t.input_schema,
             )
             for t in _EXPOSED
         ]
 
-    @server.call_tool()
-    async def _call_tool(name: str, arguments: dict[str, Any] | None):
+    async def _call_tool(name: str, arguments: dict[str, Any]) -> mcp_types.CallToolResult:
         if bridge is not None:
             try:
                 return await bridge.call_tool(name, arguments)
             except Exception as exc:
                 from .bridge import BridgeError
                 message = str(exc) if isinstance(exc, BridgeError) else 'Parent tool bridge failed; outcome may be uncertain'
-                return mcp_types.CallToolResult(isError=True, content=[mcp_types.TextContent(type='text', text=message)])
+                return error_result(message)
         text = await dispatch(name, arguments)
-        return [mcp_types.TextContent(type="text", text=text)]
+        return mcp_types.CallToolResult(content=[mcp_types.TextContent(type="text", text=text)])
 
-    return server
+    return tool_server(config.MCP_SERVER_NAME, config.__dict__.get("VERSION", __version__), _list_tools, _call_tool)
 
 
 async def serve() -> None:

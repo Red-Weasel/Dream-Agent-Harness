@@ -339,17 +339,17 @@ async def test_two_hundred_tasks_reach_dream_and_every_one_runs_within_the_limit
         delegate_tools.delegate_local_tool(model="qwen-local", limit=None, names=["worker"])])["instance"]
     context = ToolContext(None, None, None, "s")
     context.local_helpers = _helpers(engine.url)
-    call = types.CallToolRequest(method="tools/call", params=types.CallToolRequestParams(
-        name="delegate_local", arguments={"tasks": _tasks(200)}))
+    # MCP SDK 2 (DREAM-791): the SDK server's registered tools/call handler, given the request's typed params.
+    call = types.CallToolRequestParams(name="delegate_local", arguments={"tasks": _tasks(200)})
     try:
         with bind_context(context):
-            result = (await server.request_handlers[types.CallToolRequest](call)).root
+            result = await server.get_request_handler("tools/call").handler(None, call)
     finally:
         engine.close()
     (content,) = result.content
     text = content.text
     header, sections = _sections(text)
-    assert not result.isError and engine.chats == 200 and len(text) <= 60_000
+    assert not result.is_error and engine.chats == 200 and len(text) <= 60_000
     assert header.startswith("[Dream] delegate_local ran 200 tasks on the local engine's qwen-local, 4 at a time")
     assert [title for title, _ in sections] == [f"Task {i} · worker · completed" for i in range(1, 201)]
     for _, body in sections:

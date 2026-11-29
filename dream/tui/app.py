@@ -880,6 +880,11 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
         if tool_name in {"computer_action", f"mcp__{config.MCP_SERVER_NAME}__computer_action"}:
             target = str(tool_input.get('target_id', ''))
             return f"{tool_name}\x00{target}\x00{self._target_identity(target)}"
+        if tool_name in policy.OWN_QUESTIONS:
+            # DREAM-792/793: Dream's own questions about a connected app are never kept by this prompt (see
+            # _decide's boundary). Should one ever be, it covers exactly what was asked and nothing else.
+            import json as _json
+            return f"{tool_name}\x00{_json.dumps(tool_input, sort_keys=True, default=str)}"
         return tool_name
 
     def _target_identity(self, target_id: str) -> str:
@@ -1013,6 +1018,11 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
         boundary = reason.startswith("outside workspace")
         if bot_ask:
             boundary = True   # M4: a bot's ask never offers "Allow this session"; the grant is keyed by tool name
+        if tool_name in policy.OWN_QUESTIONS:
+            # DREAM-792/793: Dream's own question about a connected app (open this skill, open this page, give
+            # this answer). It is answered each time it is asked: no "Allow this session" is offered and this
+            # prompt keeps nothing. What a yes holds for is Dream's to keep, bound to what was asked.
+            boundary = True
         host_option = native_shell and not getattr(getattr(engine, "execution_scope", None), "red_team", False)
         # ...except the loop's own scratch directory. `var/loops/<run>/` is created
         # BY Dream for this run and holds progress.md, which the loop instructs the

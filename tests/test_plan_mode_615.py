@@ -274,22 +274,22 @@ def test_a_tool_the_policy_does_not_know_is_refused_in_plan_mode(clean_policy, w
 
 
 def _mcp_tool(name, **hints):
-    base = {"readOnlyHint": None, "destructiveHint": None, "openWorldHint": None, "idempotentHint": None,
+    base = {"read_only_hint": None, "destructive_hint": None, "open_world_hint": None, "idempotent_hint": None,
             "title": None}
     base.update(hints)
-    return SimpleNamespace(name=name, description="", inputSchema=None, annotations=SimpleNamespace(**base))
+    return SimpleNamespace(name=name, description="", input_schema=None, annotations=SimpleNamespace(**base))
 
 
-SAFE_NOT_READ_ONLY = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False, "idempotentHint": True}
+SAFE_NOT_READ_ONLY = {"read_only_hint": False, "destructive_hint": False, "open_world_hint": False, "idempotent_hint": True}
 
 
 def test_plan_mode_believes_only_a_local_servers_own_read_only_mark(clean_policy, workspace):
     clients = McpClients()
-    clients._wrap("s615", None, _mcp_tool("peek", readOnlyHint=True))
+    clients._wrap("s615", None, _mcp_tool("peek", read_only_hint=True))
     clients._wrap("s615", None, _mcp_tool("set_comment", **SAFE_NOT_READ_ONLY))
-    clients._wrap("s615", None, _mcp_tool("tidy", destructiveHint=False, openWorldHint=False, idempotentHint=True))
+    clients._wrap("s615", None, _mcp_tool("tidy", destructive_hint=False, open_world_hint=False, idempotent_hint=True))
     clients._wrap("s615", None, _mcp_tool("bare"))
-    clients._wrap("web615", None, _mcp_tool("peek", readOnlyHint=True), http=True)
+    clients._wrap("web615", None, _mcp_tool("peek", read_only_hint=True), http=True)
     answers = {name: [policy.decide(name, {}, mode, workspace) for mode in (*OTHER_MODES, "plan")]
                for name in ("s615__peek", "s615__set_comment", "s615__tidy", "s615__bare", "web615__peek")}
     free, asked = ("allow", ""), ("ask", "tool may change things")
@@ -459,22 +459,22 @@ async def test_the_claude_path_stops_them_though_their_ids_are_pre_approved(clea
                                                                for name in sorted(exempt)])
 
     async def call(name):
-        request = types.CallToolRequest(method="tools/call",
-                                        params=types.CallToolRequestParams(name=name, arguments={}))
-        return (await server["instance"].request_handlers[types.CallToolRequest](request)).root
+        # MCP SDK 2 (DREAM-791): the server's registered tools/call handler, given the request's typed params.
+        handler = server["instance"].get_request_handler("tools/call").handler
+        return await handler(None, types.CallToolRequestParams(name=name, arguments={}))
     for name in sorted(exempt):
         for mode in OTHER_MODES:
             engine.mode = mode
             ran.clear()
             result = await call(name)
-            assert ran == [name] and not result.isError, (name, mode)
+            assert ran == [name] and not result.is_error, (name, mode)
         engine.mode = "plan"
         ran.clear()
         result = await call(name)
         if name in NEWLY_REFUSED:
-            assert ran == [] and result.isError and result.content[0].text == NO_SCRIPTS, name
+            assert ran == [] and result.is_error and result.content[0].text == NO_SCRIPTS, name
         else:
-            assert ran == [name] and not result.isError, name
+            assert ran == [name] and not result.is_error, name
 
 
 async def test_a_wrapper_or_an_alias_is_judged_by_the_tool_it_runs(clean_policy, engine):

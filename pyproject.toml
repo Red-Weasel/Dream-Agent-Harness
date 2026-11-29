@@ -5,9 +5,10 @@ description = "Your models. Your workspace. A multi-model agent harness."
 requires-python = ">=3.12"
 license-files = ["NOTICE", "licenses/*.txt"]
 dependencies = [
-    "claude-agent-sdk>=0.2.110",
-    # Dream's stdio server uses the MCP 1.x low-level server contract.
-    "mcp>=1.28.1,<2",
+    # 0.2.140 is the first release that accepts the MCP 2.x library beside 1.x.
+    "claude-agent-sdk>=0.2.140",
+    # MCP 2.x speaks the 2026-07-28 protocol revision and still serves and reaches every earlier one (DREAM-791).
+    "mcp>=2.3.0,<3",
     "rich>=14",
     # Text tool-call recovery needs CommonMark block boundaries.
     "markdown-it-py>=2.2",

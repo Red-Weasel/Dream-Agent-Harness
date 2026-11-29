@@ -27,14 +27,14 @@ async def test_engine_bridge_uses_parent_policy_context_toggle_and_cleanup(tmp_p
         client = ParentBridgeClient(env["DREAM_PARENT_BRIDGE_FILE"])
         assert [item.name for item in await client.list_tools()] == ["bridge_fixture"]
         denied = await client.call_tool("bridge_fixture", {"value": "no"})
-        assert denied.isError and calls == [] and attempts == ["bridge_fixture"]
+        assert denied.is_error and calls == [] and attempts == ["bridge_fixture"]
         permitted = True
         result = await client.call_tool("bridge_fixture", {"value": "yes"})
-        assert not result.isError and result.content[0].text == "yes"
+        assert not result.is_error and result.content[0].text == "yes"
         assert calls == [engine.session_id]
         extensions.set_enabled("tool:bridge_fixture", False)
         assert await client.list_tools() == []
-        assert (await client.call_tool("bridge_fixture", {"value": "disabled"})).isError
+        assert (await client.call_tool("bridge_fixture", {"value": "disabled"})).is_error
         assert calls == [engine.session_id]
     finally:
         if client:

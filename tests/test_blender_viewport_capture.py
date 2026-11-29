@@ -14,6 +14,7 @@ about the picture is checked against a fake Blender connection.
 """
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import os
@@ -293,7 +294,8 @@ BASE = {"success": True, "method": "offscreen", "engine": "CYCLES", "view": "PER
 
 def _shot(bridge, monkeypatch, result: dict):
     monkeypatch.setattr(bridge, "get_blender_connection", lambda: _FakeBlender(result))
-    return bridge.get_viewport_screenshot()
+    # DREAM-791: the tool is `async def` now (MCP SDK 2 would run a plain `def` tool on a worker thread).
+    return asyncio.run(bridge.get_viewport_screenshot())
 
 
 def _text(bridge, monkeypatch, **result) -> str:

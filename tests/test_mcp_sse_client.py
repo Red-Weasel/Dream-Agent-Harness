@@ -3,10 +3,10 @@ import asyncio
 from contextlib import asynccontextmanager
 import socket
 
-import httpx
+import httpx2 as httpx   # DREAM-791: the MCP library takes httpx2 objects
 import pytest
 import uvicorn
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from dream import mcp_client
 
@@ -42,7 +42,7 @@ async def test_real_fastmcp_sse_roundtrip_and_owned_client_cleanup(monkeypatch):
         errors.append(repr(exc))
         return original_failure(exc, **kwargs)
     monkeypatch.setattr(mcp_client, "_failure", failure)
-    server = FastMCP('fixture', host='127.0.0.1')
+    server = MCPServer('fixture')
     @server.tool()
     def add(a: int, b: int) -> str:
         return str(a + b)
@@ -55,7 +55,7 @@ async def test_real_fastmcp_sse_roundtrip_and_owned_client_cleanup(monkeypatch):
             assert not self.follow_redirects and not self._trust_env
     monkeypatch.setattr(httpx, 'AsyncClient', Client)
     seen = []
-    app = server.sse_app()
+    app = server.sse_app(host='127.0.0.1')
     async def logged(scope, receive, send):
         seen.append((scope['method'], dict(scope['headers'])))
         await app(scope, receive, send)
@@ -130,11 +130,11 @@ async def test_sse_cancel_owns_stream_and_does_not_replay(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('json_response', [False, True])
 async def test_real_streamable_http_still_works(json_response):
-    server = FastMCP('fixture', host='127.0.0.1', json_response=json_response)
+    server = MCPServer('fixture')
     @server.tool()
     def echo(value: str) -> str:
         return value
-    app = server.streamable_http_app()
+    app = server.streamable_http_app(host='127.0.0.1', json_response=json_response)
     async with server.session_manager.run():
         async with loopback(app) as url:
             clients = mcp_client.McpClients()
@@ -151,11 +151,11 @@ async def test_real_streamable_http_still_works(json_response):
 @pytest.mark.asyncio
 async def test_sse_revoked_authorization_closes_without_replay(caplog):
     from starlette.responses import Response
-    server = FastMCP('fixture', host='127.0.0.1')
+    server = MCPServer('fixture')
     @server.tool()
     def ping() -> str:
         return 'pong'
-    app = server.sse_app()
+    app = server.sse_app(host='127.0.0.1')
     denied = False
     refused = []
     async def authenticated(scope, receive, send):

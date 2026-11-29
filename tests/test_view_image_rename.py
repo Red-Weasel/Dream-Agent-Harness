@@ -76,7 +76,7 @@ async def test_parent_bridge_rejects_invalid_calls_before_callback(name, args):
         raise AssertionError('invalid call reached callback')
     async with bridge_for([vision.view_image], call) as client:
         result = await client.call_tool(name, args)
-    assert result.isError and calls == []
+    assert result.is_error and calls == []
 
 
 async def test_sdk_only_executes_canonical_name(tmp_path):
@@ -86,10 +86,10 @@ async def test_sdk_only_executes_canonical_name(tmp_path):
     server = create_sdk_mcp_server('image-fixture', tools=[extensions.guard_tool(vision.view_image)])
     assert [t.name for t in await listed(server)] == ['view_image']
     with bind_context(ToolContext(None, None, None, 'rename', workspace=tmp_path, multimodal=True)):
-        assert (await call(server, 'see', {'path': 'fixture.png'})).isError
-        assert (await call(server, 'view_image', {'paths': 'invalid'})).isError
+        assert (await call(server, 'see', {'path': 'fixture.png'})).is_error
+        assert (await call(server, 'view_image', {'paths': 'invalid'})).is_error
         result = await call(server, 'view_image', {'path': 'fixture.png'})
-        assert not result.isError and any(c.type == 'image' for c in result.content)
+        assert not result.is_error and any(c.type == 'image' for c in result.content)
 
 
 def test_preset_selection_uses_exact_name():

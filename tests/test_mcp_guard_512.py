@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 from mcp.types import ErrorData
 
 from dream import _mcp_stdio_guard as guard
@@ -144,8 +144,8 @@ async def test_the_model_is_told_the_tool_ran_and_to_narrow_the_request():
     stand_in = json.loads(guard.too_large(5, 9_000_000))
 
     async def call_tool(remote, args):
-        raise McpError(ErrorData(**stand_in["error"]))        # what the SDK raises for the guard's frame
-    tool = SimpleNamespace(name="list_strings", inputSchema={"type": "object", "properties": {}}, description="")
+        raise MCPError.from_error_data(ErrorData(**stand_in["error"]))        # what the SDK raises for the guard's frame
+    tool = SimpleNamespace(name="list_strings", input_schema={"type": "object", "properties": {}}, description="")
     wrapped = mcp_client.McpClients()._wrap("big512", SimpleNamespace(call_tool=call_tool), tool)
     result = await wrapped.handler({})
     text = result["content"][0]["text"]

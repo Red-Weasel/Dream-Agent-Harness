@@ -2,7 +2,7 @@
 
 **Your models. Your workspace. One place to build.**
 
-> ☕ **Dream is free. Please support it.** extremely grateful for any support. If Dream is useful
+> ☕ **Dream is free. Please support it.** Extremely grateful for any support. If Dream is useful
 > to you, donations are welcome, one-time or monthly. All donations support the project.
 >
 > [![Buy me a coffee on Ko-fi](https://img.shields.io/badge/Buy%20me%20a%20coffee-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/redweasel) &nbsp; **[ko-fi.com/redweasel](https://ko-fi.com/redweasel)**
@@ -263,7 +263,7 @@ qualification were not performed, and they do not establish model compatibility 
 
 ## Support
 
-☕ **Buy me a coffee.** Unemployed and extremely grateful for any support. If Dream is useful to you, donations
+☕ **Buy me a coffee.** Extremely grateful for any support. If Dream is useful to you, donations
 are welcome, one-time or monthly. All donations support the project.
 
 [![Buy me a coffee on Ko-fi](https://img.shields.io/badge/Buy%20me%20a%20coffee-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/redweasel)

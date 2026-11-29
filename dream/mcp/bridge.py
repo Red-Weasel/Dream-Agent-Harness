@@ -169,10 +169,11 @@ class SessionToolBridge:
             if len({tool.name for tool in sdk_tools}) != len(sdk_tools):
                 raise BridgeError('Parent tool list contains duplicate names')
             sdk_server = create_sdk_mcp_server(name='dream-bridge-schemas', tools=sdk_tools)['instance']
-            listing = await sdk_server.request_handlers[mcp_types.ListToolsRequest](
-                mcp_types.ListToolsRequest(method='tools/list'))
+            # MCP SDK 2: the server's registered tools/list handler returns the listing itself. The SDK's
+            # handler reads neither the request context nor the params.
+            listing = await sdk_server.get_request_handler('tools/list').handler(None, None)
             sdk_schemas = {tool.name: tool.model_dump(mode='json', by_alias=True, exclude_none=True)
-                           for tool in listing.root.tools}
+                           for tool in listing.tools}
         result = []
         names = set()
         for tool in tools:

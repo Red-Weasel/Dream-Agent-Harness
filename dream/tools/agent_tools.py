@@ -156,7 +156,8 @@ async def agent_catalog(args):
       'Start an independent tool-using agent in this session workspace. Three ways to say which agent: `agent` (one '
       'of the owner’s saved agents, by name or id: it brings its own instructions, model, access, tools and skills, '
       'so provider and model may be left out), a template_id, or custom instructions (both need an explicit provider '
-      'and exact model). When the owner asks for an agent by name ("have the Verifier check this"), use `agent`. '
+      'and exact model, unless Sandman is on: then leave both out and Dream picks the owner’s model for that kind '
+      'of work). When the owner asks for an agent by name ("have the Verifier check this"), use `agent`. '
       'Read agent_catalog first. Supply a concrete task, assigned file scope and acceptance criteria. '
       'Returns immediately with a run_id. Carry on with your own work, then call agent_wait to get the result in '
       'this turn. Nothing calls you back after your turn ends (a result that arrives then is given to you at your '
@@ -181,6 +182,14 @@ async def agent_start(args):
                   required=('prompt',))
         if 'agent' in args:
             return await _start_saved(args)
+        routed = None
+        if 'provider' not in args and 'model' not in args:
+            # DREAM-794: Sandman routes. No model was named, so Dream picks which of the owner's models does
+            # this kind of work, from his own list of helpers and their roles, and says which and why.
+            routed = await _route(args)
+            args = {**args, 'provider': routed['row']['provider'], 'model': routed['row']['model']}
+            if 'effort' not in args and routed['row'].get('effort'):
+                args['effort'] = routed['row']['effort']
         if 'provider' not in args or 'model' not in args:
             raise ValueError('Missing required agent tool arguments: provider, model '
                              '(or name one of the owner’s saved agents with `agent`).')
@@ -199,9 +208,56 @@ async def agent_start(args):
         for key in ('effort', 'permission'):
             if key in args:
                 payload[key] = _text(args, key, 32)
-        return await _dispatch('session_agent_start', payload)
+        started = await _dispatch('session_agent_start', payload)
+        if not routed:
+            return started
+        # Counted as a job only now that the agent was actually started.
+        from ..core import sandman
+        await asyncio.to_thread(sandman.record, 'task', routed['row'], {}, 'agent_start', _context().session_id, 'routed')
+        return _said_route(started, routed)
     except (ValueError, TypeError, KeyError, OSError) as exc:
         return err(str(exc))
+
+
+async def _route(args) -> dict:
+    """DREAM-794: pick the owner's model for an agent the main model started without naming one. ValueError, in
+    words the model can act on, when Sandman is off or no helper can take it."""
+    from ..core import sandman
+    if not await asyncio.to_thread(sandman.on):
+        raise ValueError('Missing required agent tool arguments: provider, model (or name one of the owner’s saved '
+                         'agents with `agent`). With Sandman on, both may be left out and Dream picks the '
+                         'owner’s model for the kind of work; Sandman is off.')
+    context = _context()
+    try:
+        lead = await context.session_agents({'action': 'lead_model', 'session_id': context.session_id})
+        main = (lead['provider'], lead['model']) if lead.get('provider') and lead.get('model') else None
+    except (ValueError, TypeError, KeyError, AttributeError):
+        main = None
+    work = sandman.TEMPLATE_WORK.get(str(args.get('template_id') or ''), 'anything')
+    row, why, passed = await asyncio.to_thread(lambda: sandman.route(work, main=main))
+    if row is None:
+        skipped = ('; '.join(passed[:4]) + '. ') if passed else ''
+        raise ValueError('Sandman has no other model to give this to right now. ' + skipped + 'Do the work yourself, '
+                         'or name a provider and model, or one of the owner’s saved agents with `agent`.')
+    return {'row': row, 'why': why, 'work': work}
+
+
+def _said_route(started: dict, routed: dict) -> dict:
+    """The start's own answer, with who was chosen and why put first, for the model and the owner to read."""
+    row = routed['row']
+    note = f"Sandman gave this to {row['provider_label']} · {row['model_label']}: {routed['why']}."
+    content = list(started.get('content') or [])
+    for index, block in enumerate(content):
+        if isinstance(block, dict) and block.get('type') == 'text':
+            try:
+                body = json.loads(block.get('text') or '')
+            except ValueError:
+                body = None
+            text = (json.dumps({'sandman': note, **body}, ensure_ascii=False) if isinstance(body, dict)
+                    else f"{note}\n{block.get('text', '')}")
+            content[index] = {**block, 'text': text}
+            break
+    return {**started, 'content': content}
 
 
 async def _start_saved(args):

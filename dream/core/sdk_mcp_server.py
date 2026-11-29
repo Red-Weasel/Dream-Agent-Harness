@@ -34,8 +34,10 @@ from typing import get_type_hints as _get_type_hints
 
 from anyio.lowlevel import checkpoint_if_cancelled
 from claude_agent_sdk import McpSdkServerConfig, SdkMcpTool
-from claude_agent_sdk import create_sdk_mcp_server as _empty_sdk_server
-from mcp.types import CallToolResult, Tool
+from mcp.server import Server
+from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, Tool
+from mcp.types import methods as wire_methods
+from pydantic import ValidationError
 
 from . import tool_validation
 
@@ -195,6 +197,37 @@ def _convert_tool_content(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return content
 
 
+def wire_safe_tools(tools: list[Tool], protocol_version: str | None) -> list[Tool]:
+    """The tools of ``tools`` that MCP SDK 2 will send at ``protocol_version``.
+
+    SDK 2 checks a whole tools/list answer against the protocol's schema and
+    answers the request with an error when any one tool fails it (an input
+    schema without ``"type": "object"``, say), which would hide every tool from
+    the model. SDK 1 sent such a tool as it was. A tool the wire refuses is
+    left out and named in the log; the others are served.
+    """
+    if protocol_version is None:
+        return tools
+    kept = []
+    for tool in tools:
+        try:
+            # The check the SDK makes on the whole answer, made on an answer holding this one tool.
+            wire_methods.validate_server_result(
+                "tools/list", protocol_version,
+                ListToolsResult(tools=[tool]).model_dump(by_alias=True, mode="json", exclude_none=True),
+            )
+        except ValidationError:
+            logger.warning(
+                "MCP tool %r is left out of the tool list: MCP protocol %s does not accept its definition",
+                tool.name, protocol_version,
+            )
+        except (KeyError, ValueError):
+            return tools  # not a protocol version this SDK describes: the SDK answers for it
+        else:
+            kept.append(tool)
+    return kept
+
+
 def create_sdk_mcp_server(
     name: str, version: str = "1.0.0", tools: list[SdkMcpTool[Any]] | None = None,
 ) -> McpSdkServerConfig:
@@ -217,18 +250,10 @@ def create_sdk_mcp_server(
         "annotations": tool.annotations,
         "_meta": _build_meta(tool),
     }) for tool in tools]
-    # The SDK registers this server's identity for cancellation forwarding on
-    # MCP 1.x. Its public empty factory preserves that bridge contract without
-    # admitting any untrusted schema to the SDK's synchronous validator.
-    config = _empty_sdk_server(name=name, version=version, tools=[])
-    server = config["instance"]
-
-    @server.list_tools()
-    async def list_tools() -> list[Tool]:
-        return wire_tools
-
-    # MCP's default validation runs synchronous jsonschema before this handler.
-    # A typed result also prevents its output-normalization path validating again.
+    # MCP SDK 2 validates no arguments and wraps no results: the handler owns
+    # both. Unknown tools, refused arguments and handler failures are answered
+    # as isError results the model can read, never as protocol errors, and no
+    # untrusted schema reaches a synchronous validator in this process.
     async def run_tool(tool_name: str, arguments: dict[str, Any]) -> CallToolResult:
         tool = tools_by_name.get(tool_name)
         if tool is None:
@@ -248,12 +273,26 @@ def create_sdk_mcp_server(
         except Exception as exc:
             return _tool_error_result(str(exc))
 
-    @server.call_tool(validate_input=False)
-    async def call_tool(tool_name: str, arguments: dict[str, Any]) -> CallToolResult:
-        result = await run_tool(tool_name, arguments)
-        # MCP 1.x already answers cancellation. Never emit a second response if
-        # a middleware layer completed after its inherited scope was cancelled.
+    servable: dict[str | None, list[Tool]] = {}
+
+    async def list_tools(ctx: Any, params: PaginatedRequestParams | None) -> ListToolsResult:
+        protocol_version = getattr(ctx, "protocol_version", None)
+        if protocol_version not in servable:
+            servable[protocol_version] = wire_safe_tools(wire_tools, protocol_version)
+        return ListToolsResult(tools=servable[protocol_version])
+
+    async def call_tool(ctx: Any, params: CallToolRequestParams) -> CallToolResult:
+        result = await run_tool(params.name, params.arguments or {})
+        # MCP SDK 2 never answers a request its client cancelled and drops a
+        # result that arrives after that cancellation. A call cancelled any
+        # other way (the session closing under it) has no such guard, so a
+        # middleware layer that completed after its inherited scope was
+        # cancelled ends here, as cancelled, instead of handing on a late result.
         await checkpoint_if_cancelled()
         return result
 
-    return config
+    # The shape the SDK's own factory builds on MCP SDK 2: a low-level Server
+    # given its two handlers at construction. The SDK forwards a client's
+    # cancellation to any such server.
+    server: Server = Server(name, version=version, on_list_tools=list_tools, on_call_tool=call_tool)
+    return McpSdkServerConfig(type="sdk", name=name, instance=server)

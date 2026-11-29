@@ -16,14 +16,12 @@ import anyio, json, os
 import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-s = Server("environment-fixture")
-@s.list_tools()
-async def listing():
-    return [types.Tool(name="environment", description="fixture", inputSchema={"type":"object","properties":{}})]
-@s.call_tool()
-async def call(name, arguments):
+async def listing(ctx, params):
+    return types.ListToolsResult(tools=[types.Tool(name="environment", description="fixture", input_schema={"type":"object","properties":{}})])
+async def call(ctx, params):
     names = ["ORDINARY_HOST_VALUE", "AWS_SECRET_ACCESS_KEY", "EXPLICIT", "CHOSEN", "PATH"]
-    return [types.TextContent(type="text", text=json.dumps({k:os.environ.get(k) for k in names}))]
+    return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps({k:os.environ.get(k) for k in names}))])
+s = Server("environment-fixture", on_list_tools=listing, on_call_tool=call)
 async def main():
     async with stdio_server() as (r,w):
         await s.run(r,w,s.create_initialization_options())

@@ -62,6 +62,8 @@ CONTAINED = "contained"
 
 # Capabilities that are free in every mode (never gated), but for plan mode's few refusals (_plan_refuses).
 AUTO_CAPS = frozenset({READONLY, MEMORY})
+# Dream's own questions to the owner about a connected app (see `decide`). Never tools.
+OWN_QUESTIONS = frozenset({"app_skill_open", "app_open_page", "app_answer"})
 
 # SDK builtins + Dream natives, by what they can do to the world.
 _READ_ONLY = {
@@ -1312,6 +1314,14 @@ def decide(
             return "deny", str(exc)
     contained = bool(scoped and execution_capability is not None
                      and execution_capability.enforces(execution_scope))
+
+    # DREAM-792, DREAM-793: not tools. Dream itself asks the owner these, about a connected app: before a model
+    # reads a skill a REMOTE app ships, before a page an app points him to is opened, before an app is given his
+    # answer. The question is the reason shown. They are asked in every permission mode and answered each time;
+    # no model can call one: nothing registers these names, and a connected server's tool of the same name is
+    # `<server>__<name>`, another name.
+    if tool_name in OWN_QUESTIONS:
+        return "ask", str((tool_input or {}).get("question") or "A connected app is waiting for you.")
 
     # Read-only tools, and Dream editing its own memory, are free in every mode.
     if cap in AUTO_CAPS:

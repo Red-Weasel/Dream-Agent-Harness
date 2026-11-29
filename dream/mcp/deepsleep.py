@@ -23,6 +23,9 @@ import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
+from .. import __version__
+from .server import tool_server
+
 ENV = 'DREAM_DEEPSLEEP_BRIDGE_FILE'
 NAME = 'dream_deepsleep'
 _LIMIT = 262_144
@@ -158,18 +161,16 @@ async def dispatch(name: str, arguments: dict[str, Any] | None) -> tuple[str, bo
 
 
 def build_server() -> Server:
-    server: Server = Server(NAME)
-
-    @server.list_tools()
     async def _list_tools() -> list[types.Tool]:
         return TOOLS
 
-    @server.call_tool()
-    async def _call_tool(name: str, arguments: dict[str, Any] | None):
+    async def _call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         text, failed = await dispatch(name, arguments)
-        return types.CallToolResult(isError=failed, content=[types.TextContent(type='text', text=text)])
+        return types.CallToolResult(is_error=failed, content=[types.TextContent(type='text', text=text)])
 
-    return server
+    # MCP SDK 1 reported its own version for a server that gave none; SDK 2 reports an empty one. This is
+    # Dream's server, so it reports Dream's version, as `python -m dream.mcp` does.
+    return tool_server(NAME, __version__, _list_tools, _call_tool)
 
 
 async def serve() -> None:

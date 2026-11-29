@@ -57,7 +57,7 @@ async def test_actual_see_pixels_survive_parent_bridge(tmp_path, large_png, coun
     async with bridge_for([wrapped], call) as client:
         result = await client.call_tool('view_image', {'paths': [path.name] * count})
     images = [part for part in result.content if part.type == 'image']
-    assert not result.isError and len(images) == count and calls == ['view_image']
+    assert not result.is_error and len(images) == count and calls == ['view_image']
     assert all(base64.b64decode(part.data, validate=True) == large_png for part in images)
 
 

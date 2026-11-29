@@ -8,26 +8,26 @@ from dream.mcp_client import _mcp_safe_capability
 
 def _ann(**kw):
     # mimic the MCP SDK ToolAnnotations: every hint attribute EXISTS, defaulting to None when unset
-    base = {"readOnlyHint": None, "destructiveHint": None, "openWorldHint": None, "idempotentHint": None, "title": None}
+    base = {"read_only_hint": None, "destructive_hint": None, "open_world_hint": None, "idempotent_hint": None, "title": None}
     base.update(kw)
     return SimpleNamespace(**base)
 
 
 def test_mcp_safe_capability_requires_explicit_safe_hints():
-    # rea's 5 readOnlyHint tools -> READONLY
-    assert _mcp_safe_capability(_ann(readOnlyHint=True)) == policy.READONLY
+    # rea's 5 read_only_hint tools -> READONLY
+    assert _mcp_safe_capability(_ann(read_only_hint=True)) == policy.READONLY
     # rea binary_overview / read_bytes / pseudocode: non-destructive + closed-world + idempotent -> READONLY
-    assert _mcp_safe_capability(_ann(readOnlyHint=False, destructiveHint=False, openWorldHint=False,
-                                     idempotentHint=True)) == policy.READONLY
+    assert _mcp_safe_capability(_ann(read_only_hint=False, destructive_hint=False, open_world_hint=False,
+                                     idempotent_hint=True)) == policy.READONLY
     # FINDING 1: an annotations object with NO explicit safety hints (title only, or empty) must keep asking
     assert _mcp_safe_capability(_ann(title="Delete Everything")) is None
     assert _mcp_safe_capability(_ann()) is None
     assert _mcp_safe_capability(None) is None
     # FINDING 2: an additive writer (non-destructive + closed-world but NOT idempotent) keeps asking
-    assert _mcp_safe_capability(_ann(destructiveHint=False, openWorldHint=False, idempotentHint=False)) is None
+    assert _mcp_safe_capability(_ann(destructive_hint=False, open_world_hint=False, idempotent_hint=False)) is None
     # destructive (close_binary) and open-world (open_binary) keep asking
-    assert _mcp_safe_capability(_ann(destructiveHint=True, openWorldHint=False, idempotentHint=True)) is None
-    assert _mcp_safe_capability(_ann(destructiveHint=False, openWorldHint=True, idempotentHint=True)) is None
+    assert _mcp_safe_capability(_ann(destructive_hint=True, open_world_hint=False, idempotent_hint=True)) is None
+    assert _mcp_safe_capability(_ann(destructive_hint=False, open_world_hint=True, idempotent_hint=True)) is None
 
 
 def test_capability_registry_registers_and_clears():

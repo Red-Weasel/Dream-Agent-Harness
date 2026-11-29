@@ -16,7 +16,7 @@
 #     Blender starts on first use and a Blender that was closed is started again; the
 #     call that opened it says so at the top of its result (_with_note);
 #   - the address is 127.0.0.1:9876 inside the sandbox's own network namespace;
-#   - FastMCP logs warnings and errors only;
+#   - the MCP server (FastMCP upstream; MCPServer since MCP SDK 2) logs warnings and errors only;
 #   - DREAM-129: execute_blender_code and export_scene first save a numbered snapshot of the
 #     scene into the workspace (scene_snapshots.py) and say so on their result's first line;
 #     list_scene_snapshots and restore_scene_snapshot show and reopen them;
@@ -32,7 +32,10 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict
 
-from mcp.server.fastmcp import FastMCP, Image
+from importlib import metadata
+
+from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 import scene_snapshots  # Dream (DREAM-129), beside this file
 
@@ -195,7 +198,16 @@ class BlenderConnection:
 
 
 
-mcp = FastMCP("BlenderMCP", log_level="WARNING")  # Dream: no per-request INFO lines on Dream's stderr
+def _sdk_version() -> str:
+    """The installed MCP SDK's version, which MCP SDK 1 reported for a server that named none (SDK 2 reports "")."""
+    try:
+        return metadata.version("mcp")
+    except metadata.PackageNotFoundError:
+        return ""
+
+
+# Dream: no per-request INFO lines on Dream's stderr. MCP SDK 2 (DREAM-791) names this class MCPServer.
+mcp = MCPServer("BlenderMCP", version=_sdk_version(), log_level="WARNING")
 
 # Dream: set by live.py. ensure_blender() returns (host, port, generation) once Blender is
 # listening, starting it when it is not running; the generation changes with every new
@@ -385,8 +397,10 @@ def viewport_summary(result: dict) -> str:
     return "\n".join(lines)
 
 
+# Dream (DREAM-791): `async def`, as every other tool here. MCP SDK 2 runs a plain `def` tool on a worker
+# thread, where it could meet another tool in get_blender_connection(); SDK 1 ran it on the event loop.
 @mcp.tool()
-def get_viewport_screenshot(max_size: int = 1000):
+async def get_viewport_screenshot(max_size: int = 1000):
     """
     Capture a screenshot of the current Blender 3D viewport.
 
@@ -430,7 +444,9 @@ def get_viewport_screenshot(max_size: int = 1000):
     except Exception as e:
         logger.error(f"Error capturing screenshot: {str(e)}")
         note = _take_note()
-        raise Exception((f"[{note}] " if note else "") + f"Screenshot failed: {str(e)}")
+        # Dream (DREAM-791): ToolError, so the model still reads why. MCP SDK 2 hands on the text of a
+        # ToolError only; any other exception reaches the model as a bare "Error executing tool <name>".
+        raise ToolError((f"[{note}] " if note else "") + f"Screenshot failed: {str(e)}")
 
 
 @mcp.tool()

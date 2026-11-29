@@ -12,7 +12,8 @@ finished agents, sends one request through the owner's chat-turn path, and write
 state and reply to a log. It judges nothing: read the log, the plan file and what was built.
 
 It is isolated: an empty DREAM_ROOT of its own (only the runtime settings and model list are copied in, and the
-Sandman switches with --sandman), its own workspace, no GUI, no plugins, no connected apps, no memory models. It
+Sandman switches with --sandman), its own workspace, no GUI, no plugins, no memory models, and no connected apps
+unless --apps names an mcp.json of servers to start (a copy is used; the owner's own is never read). It
 never reads or writes the owner's conversations, memory or agents. It loads no model: a cloud provider uses no
 GPU, and --provider machx only attaches to a local engine that is already serving. It DOES spend the provider
 subscription it is pointed at, and with --sandman the other models Sandman asks.
@@ -26,7 +27,9 @@ conversation in Auto. Dream's own state is separate; what the model does in its 
 
 build sends the request as /build does (the orchestrator's playbook, then the goal). ask sends the words as they
 are. Options: --provider (default anthropic), --minutes (default 30), --sandman, --run DIR (default: a new folder
-under /tmp), --seed DIR (a folder copied into the workspace first: a .venv with pytest, sample files).
+under /tmp), --seed DIR (a folder copied into the workspace first: a .venv with pytest, sample files),
+--apps FILE (an mcp.json whose servers the trial's Dream connects to), --native (the provider's own agent
+program, handed Dream's tools over MCP, instead of Dream's tool loop).
 """
 from __future__ import annotations
 
@@ -105,7 +108,7 @@ async def child(args) -> None:
     def write(kind, **data):
         log.write(json.dumps({"t": round(time.monotonic() - began, 1), "kind": kind, **data}, ensure_ascii=False, default=str) + "\n")
 
-    account = {} if args.provider == "machx" else {"shared_signin": True}
+    account = {} if args.provider == "machx" or args.native else {"shared_signin": True}
     engine = Engine(provider=args.provider, model=args.model, workspace=workspace, mode_getter=lambda: "auto", **account)
     await engine.start()
     write("started", provider=engine.provider.key, kind_of_provider=engine.provider.kind, model=engine.model, session=engine.session_id)
@@ -180,15 +183,20 @@ def parent(args) -> int:
     for name in COPIED + (("sandman.json",) if args.sandman else ()):
         if (REPO / "data" / name).is_file() and not (root / "data" / name).exists():
             shutil.copyfile(REPO / "data" / name, root / "data" / name)
+    apps = root / "no-mcp.json"
+    if args.apps:
+        apps = root / "mcp.json"
+        shutil.copyfile(args.apps, apps)
     env = {**os.environ, **OFF, "DREAM_ROOT": str(root), "PYTHONPATH": str(REPO), "XDG_DATA_HOME": str(run / "xdg-data"),
            "XDG_STATE_HOME": str(run / "xdg-state"),
-           "DREAM_MCP_CONFIG": str(root / "no-mcp.json"), "DREAM_PLUGINS_DIR": str(root / "no-plugins")}
+           "DREAM_MCP_CONFIG": str(apps), "DREAM_PLUGINS_DIR": str(root / "no-plugins")}
     for key in DROPPED:
         env.pop(key, None)
     print(f"live trial: {args.provider} {args.model} (spends that subscription"
           + ("; Sandman may ask your other models" if args.sandman else "") + f"). Run folder: {run}", flush=True)
     done = subprocess.run([sys.executable, __file__, "--child", args.command, args.request, "--provider", args.provider,
-                           "--model", args.model, "--minutes", str(args.minutes), "--run", str(run)],
+                           "--model", args.model, "--minutes", str(args.minutes), "--run", str(run)]
+                          + (["--native"] if args.native else []),
                           env=env, cwd=str(workspace), stdout=open(run / "stdout.log", "ab"), stderr=subprocess.STDOUT)
     if (run / "log.jsonl").exists():
         print(summarize(run / "log.jsonl"))
@@ -208,6 +216,10 @@ def main(argv=None) -> int:
     parser.add_argument("--sandman", action="store_true", help="copy the owner's Sandman switches into the trial")
     parser.add_argument("--run", help="the run folder (default: a new one under /tmp)")
     parser.add_argument("--seed", help="a folder copied into the workspace before the run")
+    parser.add_argument("--apps", help="an mcp.json whose servers the trial's Dream connects to")
+    parser.add_argument("--native", action="store_true",
+                        help="the provider's own agent program (Claude Agent SDK) with Dream's tools over MCP, "
+                             "not Dream's tool loop")
     args = parser.parse_args(argv)
     if args.command == "read":
         log = Path(args.request) / "log.jsonl"

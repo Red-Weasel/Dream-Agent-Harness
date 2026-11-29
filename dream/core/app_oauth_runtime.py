@@ -10,6 +10,7 @@ import time
 import weakref
 
 import httpx
+import httpx2
 
 from .. import config, mcp_registry, mcp_limits
 from .app_oauth_discovery import _root_origin
@@ -41,7 +42,9 @@ async def _complete(task):
     return result
 
 
-class RuntimeOAuth(httpx.Auth):
+class RuntimeOAuth(httpx2.Auth):
+    # DREAM-791: the MCP library's HTTP client is httpx2, so the auth and the transport handed to it are httpx2
+    # types. The refresh exchange runs on Dream's own DiscoveryHTTP, which is httpx: both error families are caught.
     def __init__(self, bound, grants, *, http=None):
         self._bound = bound
         self._grants = grants
@@ -109,7 +112,7 @@ class RuntimeOAuth(httpx.Auth):
             request.headers['authorization'] = 'Bearer ' + lease.access_token
             self._leases[request] = lease
             yield request
-        except (ValueError, OSError, httpx.HTTPError):
+        except (ValueError, OSError, httpx.HTTPError, httpx2.HTTPError):
             raise _failure() from None
         finally:
             self._leases.pop(request, None)
@@ -119,11 +122,11 @@ class RuntimeOAuth(httpx.Auth):
         return OAuthDispatchTransport(self, inner)
 
 
-class OAuthDispatchTransport(httpx.AsyncBaseTransport):
+class OAuthDispatchTransport(httpx2.AsyncBaseTransport):
     """Must sit inside GuardedTransport, immediately outside actual network IO."""
     def __init__(self, auth, inner=None):
         self._auth = auth
-        self._inner = inner if inner is not None else httpx.AsyncHTTPTransport(trust_env=False)
+        self._inner = inner if inner is not None else httpx2.AsyncHTTPTransport(trust_env=False)
 
     async def handle_async_request(self, request):
         auth = self._auth
@@ -141,7 +144,10 @@ class OAuthDispatchTransport(httpx.AsyncBaseTransport):
             if auth._failed:
                 raise _failure()
             response = await self._inner.handle_async_request(request)
-            if response.status_code in (401, 403):
+            # DREAM-791: a refusal of the 2026 version question is not a refusal of the grant. An older server or
+            # its gateway may answer a method it has never heard of with 401 or 403; rejecting the lease for that
+            # would cost the owner a sign-in on the day Dream was upgraded. The handshake that follows decides.
+            if response.status_code in (401, 403) and not mcp_limits.version_question(request):
                 auth._failed = True
                 try:
                     async with asyncio.timeout(mcp_limits.SHUTDOWN_TIMEOUT_S / 2):
@@ -150,7 +156,7 @@ class OAuthDispatchTransport(httpx.AsyncBaseTransport):
                     await _complete(asyncio.create_task(auth._grants.reject_lease(lease)))
                 raise _failure()
             return response
-        except (ValueError, OSError, httpx.HTTPError):
+        except (ValueError, OSError, httpx.HTTPError, httpx2.HTTPError):
             raise _failure() from None
 
     async def aclose(self):

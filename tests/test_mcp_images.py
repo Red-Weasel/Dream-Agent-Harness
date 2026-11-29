@@ -22,11 +22,11 @@ PNG = base64.b64decode(
 
 SERVER = r'''
 import base64, sys
-from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.mcpserver import MCPServer, Image
 from mcp.types import ImageContent, TextContent
 
 PNG = base64.b64decode(sys.argv[1])
-mcp = FastMCP("pics")
+mcp = MCPServer("pics")
 
 @mcp.tool()
 def words() -> str:

@@ -798,6 +798,12 @@ class StudioServer:
             commands.append(dict(name='login ' + provider, kind='account', description='Open official browser sign-in for ' + label + '.', insert='/login ' + provider))
         for skill in await run_in_threadpool(installed):
             commands.append(dict(name=skill.name, kind='skill', description=' '.join(skill.description.split())[:400], insert='/skill ' + shlex.quote(skill.name) + ' '))
+        # DREAM-792: skills the connected apps of his live conversations ship, named app:skill.
+        from .. import mcp_skills
+        for skill in mcp_skills.live_listing():
+            commands.append(dict(name=skill.full_name, kind='skill',
+                                 description=(f'From your connected app {skill.app}: ' + ' '.join(skill.description.split()))[:400],
+                                 insert='/skill ' + shlex.quote(skill.full_name) + ' '))
         for plugin in plugins.loaded():
             if plugin.enabled:
                 commands.append(dict(name=plugin.name, kind='plugin', description=' '.join(plugin.description.split())[:400], insert='/plugin ' + shlex.quote(plugin.name) + ' '))

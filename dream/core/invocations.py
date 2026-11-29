@@ -42,6 +42,16 @@ def expand_invocation(text: str) -> str:
     from ..skills import loader
     if command == '/skill':
         matches = [s for s in installed() if s.name == name]
+        if not matches and ':' in name:
+            # DREAM-792: a skill shipped by a connected app, named app:skill. One of Dream's own skills of that
+            # name is found above and wins. Nothing is fetched or allowed here: the model opens it, the owner
+            # is asked then if it is a remote app's, and it is verified as it is read.
+            from .. import mcp_skills
+            if mcp_skills.is_live(name):
+                return _wrapped(
+                    f"The owner asked for the skill {name.lower()}, which a connected app ships. Open it with "
+                    f"skill_open(name=\"{name.lower()}\") and use it within the existing permissions.\n\n"
+                    'Owner task:\n', task)
         if len(matches) != 1:
             raise ValueError('That skill is not enabled in this session. Choose it from the slash menu.')
         skill = matches[0]

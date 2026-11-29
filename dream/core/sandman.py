@@ -54,6 +54,12 @@ _ROLE = {role["id"]: role for role in ROLES}
 # Which roles suit which kind of call, best first; a role not named comes after these, in the owner's order.
 _FIT = {"advise": ("anything", "code", "custom", "review"), "verify": ("review", "anything", "code", "custom")}
 KINDS = ("advise", "verify")
+# DREAM-794, routing: the kinds of work a helper AGENT may be given. Each goes to the helper the owner set to it,
+# else his first helper for Anything, else the first that is ready (`route`). "anything" is work of no named kind.
+WORK = ("research", "code", "review", "design", "anything")
+# The ready-made agents and the kind of work each does (dream.core.agent_templates).
+TEMPLATE_WORK = {"researcher": "research", "software-engineer": "code", "adversarial-reviewer": "review",
+                 "verifier": "review", "designer": "design", "planner": "code", "general-purpose": "anything"}
 NOTE_OPENING = "[Dream, not from the user: Sandman"
 _NOT_CHAT = re.compile(r"imagine|image|video|embed|tts|whisper|audio", re.IGNORECASE)
 _ODD = re.compile(r"non-reasoning|multi-agent|-\d{4}(?:-|$)", re.IGNORECASE)   # not an account's everyday model
@@ -385,6 +391,71 @@ def candidates(kind: str, *, main: tuple[str, str] | None = None, helper: str | 
     return ordered, passed
 
 
+def route(work: str, *, main: tuple[str, str] | None = None, signed_in=None, served=None) -> tuple[dict | None, str, list[str]]:
+    """DREAM-794: which of the owner's helpers does this kind of work, why, and who was passed over.
+
+    The choice is the owner's own list (Settings, Sandman), in his order: a helper set to that kind of work, else
+    the first set to Anything, else the first that is ready. Among helpers of the same standing a review goes to
+    a model of another maker than the one whose work it is. The main model is never handed its own work. Nothing
+    is guessed about which model is "best", and the reason given back is the rule that chose, said truthfully:
+    when a helper with that role exists but cannot take the work, that is what is said."""
+    signed_in, served = signed_in or _signed_in, served or _served
+    work = work if work in WORK else "anything"
+    loaded = served()
+    asking = ({"gemini": "antigravity"}.get(main[0], main[0]), main[1]) if main else None
+    rows = [describe(row, signed_in=signed_in, served=lambda: loaded)
+            for row in helpers(signed_in=signed_in, served=lambda: loaded)]
+    passed: list[str] = []
+    usable, unable = [], {}                # unable: id -> why a listed helper cannot take work now
+    for row in rows:
+        if not row["on"]:
+            unable[row["id"]] = "it is switched off"
+        elif asking and (row["provider"], row["model"]) == asking:
+            unable[row["id"]] = "it is the model that is asking"
+        elif row["state"] != "ready":
+            unable[row["id"]] = row["note"].rstrip(".").lower() or "it is not available"
+            passed.append(f"{row['model_label']}: {unable[row['id']]}")
+        else:
+            usable.append(row)
+    if not usable:
+        return None, "", passed
+    maker = _MAKER.get(asking[0]) if asking else None
+
+    def first(candidates):
+        if work == "review":                # the same standing: by preference another maker's model
+            other = [row for row in candidates if _MAKER.get(row["provider"]) != maker]
+            candidates = other or candidates
+        return candidates[0] if candidates else None
+
+    label = {"research": "Research", "code": "Code and engineering", "review": "Review and verify",
+             "design": "Design"}.get(work)
+    exact = first([row for row in usable if row["role"] == work]) if label else None
+    if exact is not None:
+        return exact, f"your {label} helper", passed
+    general = first([row for row in usable if row["role"] == "anything"])
+    chosen = general or first(usable)
+    if general is not None:
+        how = "it takes any kind of work"
+    elif chosen is usable[0]:
+        how = "it is the first of your helpers that is ready"
+    else:       # a review, and the first ready helper is of the same maker as the model whose work it is
+        how = "it is the first of your ready helpers from another maker than the model whose work it is"
+
+    def cannot(role: str, called: str) -> str:
+        """Why the work did not go to the helper the owner set to `role`: none is, or the one there is cannot
+        take it now. Said as it is, never "none" when there is one."""
+        listed = [row for row in rows if row["role"] == role]
+        if not listed:
+            return f"none of your helpers is set to {called}"
+        who = listed[0]
+        return (f"your helper for {called}, {who['model_label']}, cannot take it "
+                f"({unable.get(who['id'], 'it is not available')})")
+
+    if not label:
+        return chosen, (how if general is not None else cannot("anything", "any kind of work") + "; " + how), passed
+    return chosen, cannot(work, label) + "; " + how, passed
+
+
 # -------------------------------------------------------------------------------- the conversation a helper reads
 
 def _words(content: Any) -> str:
@@ -705,7 +776,10 @@ def model_note(provider: str, model: str, *, told: str | None, present: bool,
     if not rows:
         return (NOTE_OPENING + " is on, but no other model can be asked right now (none is switched on, signed in "
                 "or loaded). Work as usual.]"), mark
-    who = f"Models that can be asked now: {names}."
+    # DREAM-794: Sandman also routes work. One sentence, so the model knows the model may be left to Dream.
+    who = (f"Models that can be asked now: {names}. To hand one of them a piece of work (research, a review, a "
+           "design, code), call agent_start without provider and model: Dream picks the owner's model for that "
+           "kind of work and tells you which.")
     if level == "small":
         text = (
             " is on. You may ask the owner's other models for help by yourself, without being told to.\n"
@@ -797,7 +871,7 @@ def usage_summary(*, days: int | None = 7, session: str | None = None) -> list[d
             line = json.loads(raw)
         except ValueError:
             continue
-        if not isinstance(line, dict) or line.get("outcome") not in ("reviewed", "main"):
+        if not isinstance(line, dict) or line.get("outcome") not in ("reviewed", "main", "routed"):   # "routed": a job Sandman handed out (DREAM-794)
             continue
         if session is not None and line.get("session") != session:
             continue
@@ -830,7 +904,7 @@ def usage_lifetime() -> dict:
             line = json.loads(raw)
         except ValueError:
             continue
-        if not isinstance(line, dict) or line.get("outcome") not in ("reviewed", "main"):
+        if not isinstance(line, dict) or line.get("outcome") not in ("reviewed", "main", "routed"):   # "routed": a job Sandman handed out (DREAM-794)
             continue
         total["turns" if line.get("outcome") == "main" else "jobs" if line.get("kind") == "task" else "asks"] += 1
         total["tokens_in"] += int(line.get("prompt_tokens") or 0)

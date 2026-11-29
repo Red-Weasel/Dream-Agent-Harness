@@ -72,6 +72,11 @@ class ToolContext:
     bot_question: Any = None
     bot_skills: Any = None
     skill_selection: Any = None  # main session eligibility; None preserves legacy caller behavior
+    # DREAM-792: the skills this session's connected apps ship (dream.mcp_skills.AppSkills), or None.
+    app_skills: Any = None
+    # (skill) -> True / False / None: ask THIS session's owner about a remote app's skill. Unset where nobody
+    # can be asked (a Bot's engine, a standalone caller).
+    ask_app_skill: Any = None
     session_automation: Any = None  # App-owned lead callback, absent in standalone Engine/bot contexts
     # Exact owner-session dispatch; never installed on Bot Engines or inherited workers.
     session_agents: Callable[[dict[str, Any]], Any] | None = None

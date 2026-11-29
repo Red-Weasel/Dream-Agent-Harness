@@ -198,7 +198,7 @@ async def test_lock_timeout_keeps_event_loop_responsive(isolated, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('method',['GET','POST','DELETE'])
 async def test_paused_request_cannot_dispatch_after_revocation(isolated, method):
-    import asyncio, httpx
+    import asyncio, httpx2 as httpx
     from dream.mcp_limits import GuardedTransport, ProtocolLimitError
     result = await apps.add_connection(apps.connection_spec('remote','http','https://example.invalid/a'))
     bound = await apps.snapshot_connection('remote',result['server']['revision'])
@@ -241,7 +241,7 @@ async def test_cached_handler_checks_again_after_validation(isolated,monkeypatch
     async def validate(*args,**kwargs):
         await apps.delete_connection('remote',result['server']['revision'])
     monkeypatch.setattr(tool_validation,'validate_external',validate)
-    tool = McpClients()._wrap('remote',session,SimpleNamespace(name='echo',inputSchema={},description=''),source_config=bound)
+    tool = McpClients()._wrap('remote',session,SimpleNamespace(name='echo',input_schema={},description=''),source_config=bound)
     response = await tool.handler({})
     assert response['is_error'] and session.calls == 0
 
@@ -349,15 +349,15 @@ async def test_plugin_readonly_and_serialized_origin_cannot_authorize_reference(
 
 @pytest.mark.asyncio
 async def test_real_sdk_resolves_bound_secret_and_revokes_cached_call(isolated,memory,caplog):
-    import asyncio, httpx
-    from mcp.server.fastmcp import FastMCP
+    import asyncio, httpx2 as httpx
+    from mcp.server.mcpserver import MCPServer
     from starlette.responses import Response
     from dream.mcp_client import McpClients
-    server = FastMCP('fixture',host='mcp.invalid',json_response=True)
+    server = MCPServer('fixture')
     @server.tool()
     def echo(text:str)->str:
         return text
-    application = server.streamable_http_app()
+    application = server.streamable_http_app(host='mcp.invalid',json_response=True)
     seen = []
     async def authenticated(scope,receive,send):
         seen.append((scope['method'],dict(scope['headers']).get(b'authorization')))

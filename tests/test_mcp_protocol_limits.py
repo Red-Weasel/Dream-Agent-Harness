@@ -31,7 +31,7 @@ import asyncio
 import logging
 import sys
 
-import httpx
+import httpx2 as httpx   # DREAM-791: the MCP library takes httpx2 objects
 import pytest
 
 from dream import mcp_client
@@ -75,6 +75,11 @@ def protocol(pages, calls=None, delete_hangs=False):
             page_number += 1
         elif method == 'tools/call':
             result = calls or {'content': [{'type': 'text', 'text': 'done'}]}
+        elif method == 'server/discover':
+            # DREAM-791: this peer speaks the handshake era (2025-11-25). It answers the 2026-07-28 version
+            # question as such servers do, "unknown method", and is then given `initialize`.
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': data['id'],
+                                             'error': {'code': -32601, 'message': 'Method not found'}})
         else:
             raise AssertionError(method)
         return httpx.Response(200, json={'jsonrpc': '2.0', 'id': data['id'], 'result': result},
@@ -451,7 +456,7 @@ def test_oversized_image_rejected_before_base64_decode(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError('oversized encoded input must not reach decoder')
     monkeypatch.setattr(mcp_client.base64, 'b64decode', forbidden)
-    result = SimpleNamespace(content=[SimpleNamespace(type='image', mimeType='image/png', data='A' * 8)])
+    result = SimpleNamespace(content=[SimpleNamespace(type='image', mime_type='image/png', data='A' * 8)])
     blocks = mcp_client._content_with_images(result)
     assert len(blocks) == 1 and 'over the' in blocks[0]['text'] and 'limit' in blocks[0]['text']
 
@@ -499,6 +504,10 @@ for line in sys.stdin:
         result={{'protocolVersion':'2025-11-25','capabilities':{{'tools':{{}}}},'serverInfo':{{'name':'fixture','version':'1'}}}}
     elif request['method']=='tools/list':
         result={{'tools':[{{'name':'hang','inputSchema':{{'type':'object'}}}}]}}
+    elif request['method']!='tools/call':
+        # DREAM-791: a request this old server does not know (the 2026 version question). Only the CALL hangs.
+        print(json.dumps({{'jsonrpc':'2.0','id':request['id'],'error':{{'code':-32601,'message':'Method not found'}}}}),flush=True)
+        continue
     else:
         child=os.fork()
         if child==0:

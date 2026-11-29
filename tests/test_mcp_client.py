@@ -140,17 +140,15 @@ import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-server = Server("fake")
+async def list_tools(ctx, params):
+    return types.ListToolsResult(tools=[
+        types.Tool(name=n, description=f"fake {n}", input_schema={"type": "object", "properties": {}})
+        for n in ("dup", "solo", "dup")])
 
-@server.list_tools()
-async def list_tools():
-    return [types.Tool(name=n, description=f"fake {n}",
-                       inputSchema={"type": "object", "properties": {}})
-            for n in ("dup", "solo", "dup")]
+async def call_tool(ctx, params):
+    return types.CallToolResult(content=[types.TextContent(type="text", text=f"ran:{params.name}")])
 
-@server.call_tool()
-async def call_tool(name, arguments):
-    return [types.TextContent(type="text", text=f"ran:{name}")]
+server = Server("fake", on_list_tools=list_tools, on_call_tool=call_tool)
 
 async def main():
     async with stdio_server() as (r, w):

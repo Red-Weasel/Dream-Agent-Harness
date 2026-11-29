@@ -9,7 +9,6 @@ import sys
 import uuid
 
 import httpx
-import mcp.types as types
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 import pytest
@@ -48,13 +47,13 @@ async def test_dynamic_parent_tools_and_rich_results_survive(bridge):
     parent, client, calls, active, _ = bridge
     assert [tool.name for tool in await client.list_tools()] == ['studio_fixture']
     result = await client.call_tool('studio_fixture', {'value': 'inspect'})
-    assert result.isError and result.structuredContent == {'artifact': 'fixture-id'}
+    assert result.is_error and result.structured_content == {'artifact': 'fixture-id'}
     assert result.content[1].type == 'image'
     assert calls == [('studio_fixture', {'value': 'inspect'})]
     active.clear()
     assert await client.list_tools() == []
     result = await client.call_tool('studio_fixture', {})
-    assert result.isError and len(calls) == 1
+    assert result.is_error and len(calls) == 1
 
 
 async def test_real_sdk_type_maps_and_typeddicts_match_sdk_wire_schema(bridge):
@@ -78,19 +77,21 @@ async def test_real_sdk_type_maps_and_typeddicts_match_sdk_wire_schema(bridge):
     parent, client, calls, active, _ = bridge
     active[:] = [simple, SCHEMA, typed]
     expected_server = create_sdk_mcp_server(name='expected-schemas', tools=[simple, typed])['instance']
-    expected = await expected_server.request_handlers[types.ListToolsRequest](types.ListToolsRequest(method='tools/list'))
+    # MCP SDK 2 (DREAM-791): the SDK server's registered tools/list handler returns the listing itself.
+    entry = expected_server.get_request_handler('tools/list')
+    expected = await entry.handler(None, entry.params_type())
     listing = await client.list_tools()
     assert [item.name for item in listing] == ['sdk_simple', 'studio_fixture', 'sdk_typed']
-    by_name = {item.name: item.inputSchema for item in listing}
-    assert by_name['sdk_simple'] == expected.root.tools[0].inputSchema
-    assert by_name['sdk_typed'] == expected.root.tools[1].inputSchema
+    by_name = {item.name: item.input_schema for item in listing}
+    assert by_name['sdk_simple'] == expected.tools[0].input_schema
+    assert by_name['sdk_typed'] == expected.tools[1].input_schema
     assert by_name['sdk_simple']['properties']['value'] == {'type': 'string'}
     assert by_name['sdk_simple']['properties']['names']['items'] == {'type': 'string'}
     assert by_name['sdk_typed']['required'] == ['name']
     # Conversion is reused by the dispatch-side live-tool check too. Only the
     # parent callback runs, never the handler used to obtain the schema.
     result = await client.call_tool('sdk_simple', {'value': 'parent callback'})
-    assert result.isError and calls == [('sdk_simple', {'value': 'parent callback'})]
+    assert result.is_error and calls == [('sdk_simple', {'value': 'parent callback'})]
 
 
 async def test_discovery_private_session_bound_and_removed_on_close(bridge, tmp_path):
@@ -193,7 +194,7 @@ async def test_interrupt_cancels_parent_handler_but_preserves_bridge_for_next_tu
         assert all('uncertain' in status for status in parent._requests.values())
         assert [tool.name for tool in await client.list_tools()] == ['studio_fixture']
         result = await client.call_tool('studio_fixture', {'value': 'next'})
-        assert result.content[0].text == 'next turn works' and not result.isError
+        assert result.content[0].text == 'next turn works' and not result.is_error
         assert effects == ['long', 'next']
     finally:
         current.cancel()
@@ -314,7 +315,7 @@ async def test_real_stdio_mcp_proxies_parent_tools_without_opening_memory(tmp_pa
                     listing = await session.list_tools()
                     assert [tool.name for tool in listing.tools] == ['studio_fixture']
                     result = await session.call_tool('studio_fixture', {'value': 'real-stdio'})
-                    assert result.isError and result.structuredContent == {'artifact': 'fixture-id'}
+                    assert result.is_error and result.structured_content == {'artifact': 'fixture-id'}
                     assert result.content[1].type == 'image'
             assert calls == [('studio_fixture', {'value': 'real-stdio'})]
             assert not Path(client_env['DREAM_DB']).exists()

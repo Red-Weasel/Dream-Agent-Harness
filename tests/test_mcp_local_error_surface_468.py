@@ -9,13 +9,13 @@ from dream import mcp_client
 
 def _tool():
     return SimpleNamespace(name="list_documents",
-                           inputSchema={"type": "object", "properties": {}},
+                           input_schema={"type": "object", "properties": {}},
                            description="List provider documents.")
 
 
 def _session(text):
     async def call_tool(remote, args):
-        return SimpleNamespace(isError=True, content=[SimpleNamespace(type="text", text=text)])
+        return SimpleNamespace(is_error=True, content=[SimpleNamespace(type="text", text=text)])
     return SimpleNamespace(call_tool=call_tool)
 
 

@@ -2,10 +2,12 @@
 import asyncio
 import json
 
-import httpx
+import httpx2 as httpx   # DREAM-791: the MCP library takes httpx2 objects
 import pytest
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from starlette.responses import Response
+
+from mcp_eras import handshake_era
 
 from dream import mcp_client
 
@@ -61,12 +63,13 @@ class TrackedASGI(httpx.ASGITransport):
 
 @pytest.mark.asyncio
 async def test_real_mcp_initialize_list_call_auth_and_session_cleanup(monkeypatch):
-    server = FastMCP("fixture", host="mcp.invalid", json_response=True)
+    server = MCPServer("fixture")
     @server.tool()
     def add(a: int, b: int) -> str:
         """Add two fixture integers."""
         return str(a + b)
-    app = server.streamable_http_app()
+    # A server of the handshake era: this test pins the session it opens and the DELETE that ends it.
+    app = handshake_era(server.streamable_http_app(host="mcp.invalid", json_response=True))
     seen, http_clients = [], []
     original = httpx.AsyncClient
     class Client(original):
@@ -104,11 +107,11 @@ async def test_real_mcp_initialize_list_call_auth_and_session_cleanup(monkeypatc
 
 @pytest.mark.asyncio
 async def test_authorization_loss_during_tool_call_is_a_safe_error():
-    server = FastMCP("fixture", host="mcp.invalid", json_response=True, stateless_http=True)
+    server = MCPServer("fixture")
     @server.tool()
     def ping() -> str:
         return "pong"
-    app = server.streamable_http_app()
+    app = server.streamable_http_app(host="mcp.invalid", json_response=True, stateless_http=True)
     denied = False
     async def authenticated(scope, receive, send):
         if denied:

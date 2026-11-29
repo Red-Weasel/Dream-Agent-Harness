@@ -153,6 +153,54 @@ def _by_name(name: str) -> loader.FileSkill | None:
     return None
 
 
+def _app_skills():
+    """DREAM-792: the skills this session's connected apps ship, or None outside a session."""
+    try:
+        return getattr(ctx(), 'app_skills', None)
+    except RuntimeError:
+        return None
+
+
+def _app_skill(name: str):
+    """(the session's app skills, the app skill of that name or None). One of Dream's own skills of the same
+    name always wins: a plugin's alias is also written plugin:skill, and no app may take its place."""
+    registry = _app_skills()
+    if registry is None or ':' not in (name or '') or _by_name(name) is not None:
+        return registry, None
+    return registry, registry.get(name)
+
+
+def _app_hits(query: str) -> list:
+    registry = _app_skills()
+    if registry is None:
+        return []
+    terms = [term for term in (query or '').lower().split() if term]
+    return [skill for skill in registry.listing()
+            if all(term in (skill.full_name + ' ' + skill.description).lower() for term in terms)]
+
+
+async def _app_read(registry, skill, path: str | None = None) -> dict[str, Any]:
+    """Hand one of an app's skills (or one of its files) to the model: allowed by the owner, verified as read."""
+    from .. import mcp_skills
+    if not registry.allowed(skill):
+        # A remote app's skill: the owner is asked about THIS skill, here, by the session that wants it. His
+        # yes is never read out of an approval of anything else, and where nobody can be asked there is none.
+        ask = getattr(bound_context() or ctx(), 'ask_app_skill', None)
+        answer = await ask(skill) if callable(ask) and registry.asks else None
+        if answer is None:
+            return err(mcp_skills.NOT_ALLOWED.format(name=skill.full_name, app=skill.app,
+                                                     why="nobody can be asked in this run"))
+        if not answer:
+            return err(mcp_skills.NOT_ALLOWED.format(name=skill.full_name, app=skill.app, why="he said no"))
+        registry.allow(skill)
+    try:
+        text = await (registry.open(skill) if path is None else registry.read(skill, path))
+    except mcp_skills.SkillRefused as refused:
+        what = f"Skill '{skill.full_name}'" if path is None else f"'{path}' of skill '{skill.full_name}'"
+        return err(f"{what} was not opened: {refused}.")
+    return ok(text)
+
+
 _FIND_SCHEMA = {
     "type": "object",
     "properties": {
@@ -189,12 +237,19 @@ async def skill_find(args: dict[str, Any]) -> dict[str, Any]:
                 capability_note = '\nMatching configured MCP capabilities (separate from skills):\n' + '\n'.join(
                     f"- {row['name']}: {row['state']}; {row['available_count']} tools available. {row['reason']}"
                     for row in rows)
+    app_hits = _app_hits(query)
+    app_note = ''
+    if app_hits:
+        app_note = ("\nSkills shipped by connected apps (skill_open the full app:skill name):\n"
+                    + "\n".join(f"• {s.index_line}  [app: {s.app}]" for s in app_hits[:_FIND_LIMIT])
+                    + ("" if len(app_hits) <= _FIND_LIMIT else f"\n…and {len(app_hits) - _FIND_LIMIT} more — narrow the query."))
     if not hits:
-        return ok(f"No enabled skill matches '{query}'." + capability_note)
+        return ok((f"No installed skill matches '{query}'." if app_hits else f"No enabled skill matches '{query}'.")
+                  + app_note + capability_note)
     shown = hits[:_FIND_LIMIT]
     body = "\n".join(f"• {s.index_line}  [{s.source}]" for s in shown)
     more = "" if len(hits) <= _FIND_LIMIT else f"\n…and {len(hits) - _FIND_LIMIT} more — narrow the query."
-    return ok(f"{len(hits)} installed skill(s) — skill_open a name for the full text:\n{body}{more}" + capability_note)
+    return ok(f"{len(hits)} installed skill(s) — skill_open a name for the full text:\n{body}{more}" + app_note + capability_note)
 
 
 _OPEN_SCHEMA = {
@@ -216,6 +271,9 @@ _OPEN_SCHEMA = {
 )
 async def skill_open(args: dict[str, Any]) -> dict[str, Any]:
     name = str(args.get("name") or "")
+    registry, app_skill = _app_skill(name)
+    if app_skill is not None:
+        return await _app_read(registry, app_skill)
     skill = _by_name(name)
     if skill is None:
         near = await in_thread(loader.find, model_skills(), name)
@@ -281,6 +339,9 @@ _FILE_SCHEMA = {
 )
 async def skill_file(args: dict[str, Any]) -> dict[str, Any]:
     name, path = str(args.get("name") or ""), str(args.get("path") or "")
+    registry, app_skill = _app_skill(name)
+    if app_skill is not None:
+        return await _app_read(registry, app_skill, path)
     skill = _by_name(name)
     if skill is None:
         return err(f"No installed skill named '{name}'. Use skill_find to search.")

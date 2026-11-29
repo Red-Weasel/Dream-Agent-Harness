@@ -2,7 +2,7 @@
 wait behind Claude Code's tool search. Read through a real MCP client session, so the `_meta` mark is checked as it
 goes over the wire to the CLI. No model, no CLI."""
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp import Client
 
 from dream.core.backends.anthropic import ALWAYS_LOAD_META, always_load, sdk_options
 from dream.tools import registry
@@ -18,7 +18,7 @@ def _tool(name):
 
 
 async def _marks(server):
-    async with create_connected_server_and_client_session(server["instance"]) as client:
+    async with Client(server["instance"], mode="legacy") as client:  # MCP SDK 2: the handshake wire, in memory
         listed = (await client.list_tools()).tools
     return {tool.name: bool((tool.meta or {}).get(ALWAYS_LOAD_META)) for tool in listed}
 
@@ -37,7 +37,7 @@ async def test_always_load_marks_only_the_named_tools_and_keeps_their_other_meta
     kept = SdkMcpTool(name="read_file", description="r", input_schema={"type": "object", "properties": {}},
                       handler=_handler, annotations=ToolAnnotations(maxResultSizeChars=500))
     server = always_load(create_sdk_mcp_server(name="review", tools=[kept, _tool("other")]), ["read_file"])
-    async with create_connected_server_and_client_session(server["instance"]) as client:
+    async with Client(server["instance"], mode="legacy") as client:  # MCP SDK 2: the handshake wire, in memory
         listed = {tool.name: tool.meta for tool in (await client.list_tools()).tools}
     assert listed["read_file"] == {"anthropic/maxResultSizeChars": 500, ALWAYS_LOAD_META: True}
     assert not (listed["other"] or {}).get(ALWAYS_LOAD_META)

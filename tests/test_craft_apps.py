@@ -327,15 +327,16 @@ async def test_real_stdio_stateful_edits_and_ambiguous_mutation_are_not_replayed
     log = tmp_path / 'edits.txt'
     script = tmp_path / 'native_fixture.py'
     script.write_text('''from pathlib import Path
-from mcp.server.fastmcp import FastMCP
-server = FastMCP('fixture')
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+server = MCPServer('fixture')
 log = Path(%r)
 @server.tool()
 def edit(text: str, fail_after_write: bool = False) -> str:
     with log.open('a') as stream:
         stream.write(text + '\\n')
     if fail_after_write:
-        raise RuntimeError('fixture: mutation happened but reply failed')
+        raise ToolError('fixture: mutation happened but reply failed')    # 2.x keeps only a deliberate error's text
     return log.read_text()
 server.run()
 ''' % str(log))

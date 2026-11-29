@@ -161,7 +161,7 @@ def _client_pool():
 
         async def call_tool(self, *args, **kwargs):
             result = await self.session.call_tool(*args, **kwargs)
-            if getattr(result, 'isError', False):
+            if getattr(result, 'is_error', False):
                 self.diagnostic = _native_diagnostic(result)
             return result
 

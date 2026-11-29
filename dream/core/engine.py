@@ -399,6 +399,16 @@ class Engine:
         self._session_mcp_configs = tuple(deepcopy(c) for c in mcp_cfgs)
         mcp_tools, connect_warnings = await self._mcp.start(mcp_cfgs)
         extra_tools.extend(mcp_tools)
+        # DREAM-792: what the connected apps ship (a connection object that offers none has none).
+        self._tool_context.app_skills = getattr(self._mcp, "skills", None)
+        if self._mcp.servers and hasattr(self._mcp, "helper_tools"):
+            # DREAM-793: one helper beside the apps' own tools, to answer what an app asks the owner and to wait
+            # for or stop what it does in the background; and the way to put a page to the owner himself.
+            extra_tools.extend(self._mcp.helper_tools())
+            self._mcp.ask_page = self._ask_owner_page
+            self._mcp.ask_answer = self._ask_owner_answer
+        if getattr(self, "bot", None) is None:
+            self._tool_context.ask_app_skill = self._ask_owner_app_skill
         from ..tools.sandman_tools import SANDMAN_TOOL_NAMES
         excluded = (bot.excluded_tools() | SANDMAN_TOOL_NAMES) if bot is not None else frozenset()
         if getattr(self, "memory_unavailable", ""):
@@ -614,7 +624,12 @@ class Engine:
         # Stable for the session: the set is fixed at boot.
         from ..mcp_client import prompt_section as mcp_prompt_section
 
+        app_skills = getattr(self._mcp, "skills", None)
+        shipped = app_skills.listing() if app_skills is not None else []
         mcp_section = mcp_prompt_section(self._mcp.servers, discovery.for_provider(self.provider))
+        if shipped:     # DREAM-792: one more line, only when a connected app ships skills
+            mcp_section = mcp_prompt_section(self._mcp.servers, discovery.for_provider(self.provider),
+                                             app_skills=shipped)
         if mcp_section:
             stable.append(mcp_section)
         unavailable_mcp = [row for row in self.mcp_status()['servers'] if row['state'] != 'connected']
@@ -1995,6 +2010,32 @@ class Engine:
                          'available_count': len(usable) if enabled and included else 0,
                          'tools': usable if enabled and included else []})
         return {'session_id': getattr(self, 'session_id', None), 'preset': preset, 'servers': rows}
+
+    async def _ask_owner_app_skill(self, skill):
+        """DREAM-792: ask the owner whether a model may read a skill shipped by a remote connected app. True /
+        False as he says, None when this conversation has nobody to ask. A question of its own, about this one
+        skill as it now is, in every permission mode; a Bot's engine never offers it."""
+        if getattr(self, "bot", None) is not None or self._user_can_use_tool is None:
+            return None
+        from .. import mcp_skills
+        return bool(await self._user_can_use_tool("app_skill_open", mcp_skills.ask_input(skill)))
+
+    async def _ask_owner_page(self, app: str, question: str, address: str):
+        """DREAM-793: a connected app points the owner to a web page (a sign-in, a payment). True / False as he
+        says, None when this conversation has nobody to ask. Asked in every permission mode; the model never
+        sees the address and cannot answer."""
+        if getattr(self, "bot", None) is not None or self._user_can_use_tool is None:
+            return None
+        return bool(await self._user_can_use_tool("app_open_page", {"app": app, "address": address,
+                                                                    "question": question}))
+
+    async def _ask_owner_answer(self, app: str, asked: list, contents: list):
+        """DREAM-793: show the owner the exact values about to be given to a connected app as his answer. True /
+        False as he says, None when nobody can be asked. The model relays his answer; only he sends it."""
+        if getattr(self, "bot", None) is not None or self._user_can_use_tool is None:
+            return None
+        from .. import mcp_questions
+        return bool(await self._user_can_use_tool("app_answer", mcp_questions.answer_input(app, asked, contents)))
 
     def capability_lookup(self, query: str) -> dict:
         """Match server identities without conflating a missing skill with installation."""

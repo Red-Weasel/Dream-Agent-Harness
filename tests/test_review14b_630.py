@@ -89,12 +89,12 @@ async def test_a_tool_that_comes_back_without_its_read_only_mark_is_not_run_on_t
     from test_mcp_restart_512 import Server, _text
 
     clients = McpClients()
-    servers, describe = [], {"readOnlyHint": True}
+    servers, describe = [], {"read_only_hint": True}
 
     def tool(name):
-        hints = {"readOnlyHint": None, "destructiveHint": None, "openWorldHint": None, "idempotentHint": None,
+        hints = {"read_only_hint": None, "destructive_hint": None, "open_world_hint": None, "idempotent_hint": None,
                  "title": None, **describe}
-        return SimpleNamespace(name=name, description="", inputSchema=None, annotations=SimpleNamespace(**hints))
+        return SimpleNamespace(name=name, description="", input_schema=None, annotations=SimpleNamespace(**hints))
 
     async def connect(cfg, stack, wire_failed):
         server = Server(len(servers) + 1)
@@ -109,7 +109,7 @@ async def test_a_tool_that_comes_back_without_its_read_only_mark_is_not_run_on_t
         assert policy.decide("g630__peek", {}, "plan", ".")[0] == "allow"
         servers[0].fail = anyio.ClosedResourceError()
         describe.clear()        # it comes back "safe to repeat", no longer marked read-only: still no approval needed
-        describe.update(destructiveHint=False, openWorldHint=False, idempotentHint=True)
+        describe.update(destructive_hint=False, open_world_hint=False, idempotent_hint=True)
         first = await tools[0].handler({})
         assert first["is_error"] and "no longer marks it read-only" in _text(first)
         assert len(servers) == 2 and servers[1].calls == []

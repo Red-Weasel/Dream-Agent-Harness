@@ -71,20 +71,20 @@ def always_load(server: dict, names) -> dict:
     """Mark `names` of an SDK MCP server for Claude Code to load whole into every request. The bundled CLI (2.1.259)
     reads the mark from each listed tool's `_meta`; the SDK writes none of its own there, so the server's tools/list
     answer is stamped. The server's other tools stay deferred."""
-    from mcp import types
-
     names = frozenset(names)
-    handlers = server["instance"].request_handlers
-    listed = handlers[types.ListToolsRequest]
+    instance = server["instance"]
+    # MCP SDK 2: a low-level Server keeps one (params type, handler) entry per method; the handler takes the
+    # request's context and params and returns the ListToolsResult itself.
+    entry = instance.get_request_handler("tools/list")
+    listed = entry.handler
 
-    async def list_tools(request):
-        result = await listed(request)
-        for tool in result.root.tools:
-            if tool.name in names:
-                tool.meta = {**(tool.meta or {}), ALWAYS_LOAD_META: True}
-        return result
+    async def list_tools(ctx, params):
+        result = await listed(ctx, params)
+        tools = [tool.model_copy(update={"meta": {**(tool.meta or {}), ALWAYS_LOAD_META: True}})
+                 if tool.name in names else tool for tool in result.tools]
+        return result.model_copy(update={"tools": tools})
 
-    handlers[types.ListToolsRequest] = list_tools
+    instance.add_request_handler("tools/list", entry.params_type, list_tools)
     return server
 
 

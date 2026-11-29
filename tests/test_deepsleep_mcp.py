@@ -36,7 +36,7 @@ async def tool(path: Path | None, name: str, arguments: dict | None = None):
             names = [t.name for t in (await session.list_tools()).tools]
             assert names == ['board_read', 'board_post', 'links', 'link_send', 'link_inbox']
             result = await session.call_tool(name, arguments or {})
-            return result.content[0].text, result.isError
+            return result.content[0].text, result.is_error
 
 
 async def test_a_native_pane_posts_reads_lists_its_links_and_sends_directly(tmp_path, monkeypatch):

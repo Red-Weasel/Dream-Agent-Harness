@@ -114,15 +114,16 @@ async def test_app_binding_rejects_workspace_session_worker_and_unsupported_brid
 
 @pytest.mark.asyncio
 async def test_native_mcp_and_description_catalog_share_the_registered_tools(monkeypatch):
-    from mcp.types import ListToolsRequest
     from dream.tools import registry
     from dream.core import discovery
     from dream.tools.agent_tools import AGENT_TOOL_NAMES
     monkeypatch.setattr(registry, '_load_custom_tools', lambda: ([], []))
     built = registry.build()
     server = built['server']['instance']
-    listed = await server.request_handlers[ListToolsRequest](ListToolsRequest(method='tools/list'))
-    names = {tool.name for tool in listed.root.tools}
+    # MCP SDK 2 (DREAM-791): the server's registered tools/list handler returns the listing itself.
+    entry = server.get_request_handler('tools/list')
+    listed = await entry.handler(None, entry.params_type())
+    names = {tool.name for tool in listed.tools}
     assert AGENT_TOOL_NAMES <= names
     for tool in built['tools']:
         if tool.name in AGENT_TOOL_NAMES:
