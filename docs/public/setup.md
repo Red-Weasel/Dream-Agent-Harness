@@ -8,7 +8,7 @@ below are the intended way but have not been tested by the project on those syst
 
 | You have | Do this | You get |
 |---|---|---|
-| Linux with a desktop | [Linux with a desktop](#linux-with-a-desktop) | The desktop app |
+| Linux, and you sit at its desktop | [Linux with a desktop](#linux-with-a-desktop) | The desktop app |
 | Linux without a desktop, or a server | [Linux in a browser](#linux-in-a-browser-a-server-or-no-desktop) | Dream in your browser |
 | Windows | [Windows](#windows) | Dream in your Windows browser |
 | A Mac | [Mac](#mac) | Dream in your Mac's browser |
@@ -22,9 +22,10 @@ below are the intended way but have not been tested by the project on those syst
   Codex, Grok or Gemini command-line tool, or an API key. Dream ships no accounts and no keys.
   [Which providers and how](getting-started.md).
 
-Dream keeps its own data (conversations, memories, settings) in `data/`, `memory/` and `var/` inside the folder
-you cloned. Your project lives in a separate folder you choose, the workspace. Any folder works, an empty one
-too; Dream puts a small instructions file (`DREAM.md`, with `AGENTS.md` and `CLAUDE.md` pointing to it) in it.
+Every `uv run` command below is run from inside the folder you cloned. Dream keeps its own data
+(conversations, memories, settings) in `data/`, `memory/` and `var/` inside that folder. Your project lives in
+a separate folder you choose, the workspace. Any folder works, an empty one too; Dream puts a small
+instructions file in it (`DREAM.md`, with `AGENTS.md` and `CLAUDE.md` pointing to it).
 
 ## Linux with a desktop
 
@@ -49,31 +50,47 @@ DREAM_GUI_PORT=8765 uv run --locked dream --serve --workspace ~/dream-workspace
 ```
 
 Dream prints one address on a line of its own, `http://127.0.0.1:8765/#token=LONG-KEY`, and keeps running.
-Open the whole address in a browser on that machine. From another computer, keep this running in a terminal
-there first, then open the same address:
+Open the whole address in a browser on that machine.
+
+**From another computer.** The machine running Dream has to accept SSH connections (an SSH server; on Ubuntu,
+`sudo apt install openssh-server`). On your own computer, run this and leave it running, then open the same
+address there:
 
 ```bash
 ssh -N -L 8765:127.0.0.1:8765 you@the-machine-running-dream
+```
+
+**Keeping it running, stopping it, starting it again.** From inside the cloned folder:
+
+```bash
+touch dream.log && chmod 600 dream.log     # the log will hold the address and its key: yours only
+nohup env DREAM_GUI_PORT=8765 uv run --locked dream --serve --workspace ~/dream-workspace >> dream.log 2>&1 < /dev/null &
+echo $! > dream.pid
+grep '^http://127.0.0.1' dream.log | tail -1     # the address, a few seconds after the start
+kill "$(cat dream.pid)"                          # stop Dream; the nohup line starts it again
 ```
 
 Good to know:
 
 - The key after `#token=` is what lets a browser in. Keep the address to yourself. Each start of Dream has a
   new key, so after a restart use the newly printed address.
-- If port 8765 is taken Dream says so and stops; choose another number in both commands, or leave
+- If port 8765 is taken, Dream says so and stops. Use another number in both commands, or leave
   `DREAM_GUI_PORT` out and Dream picks a free port.
-- With no `--provider`, Dream starts on Claude (it starts the `claude` program on that machine). Name another
+- With no `--provider`, Dream starts on Claude and runs the `claude` program on that machine. Name another
   with `--provider codex`, `grok`, `gemini`, … or change it in the page.
-- To keep it running after you log out, start it under `tmux`, `nohup` or a service.
-  [More on this way](getting-started.md#in-a-browser-without-the-desktop-app).
+- A new install prints one line like `not loaded · custom tool: … preview_tui … review and explicitly trust`.
+  That is an optional developer tool; Dream imports a custom tool only after you have reviewed its source, and
+  works without it.
+- `--serve` is the way without a terminal. Plain `dream` and `dream --gui` are for a terminal and close when
+  their input ends. [More on this way](getting-started.md#in-a-browser-without-the-desktop-app).
 
 ## Windows
 
 1. Install Ubuntu under WSL: open PowerShell as administrator, run `wsl --install -d Ubuntu`, restart if asked,
    and open "Ubuntu" from the Start menu.
 2. In the Ubuntu window, follow [Linux in a browser](#linux-in-a-browser-a-server-or-no-desktop).
-3. Open the printed address in your Windows browser. WSL normally shares `localhost` with Windows, so no tunnel
-   is needed.
+3. Open the printed address in your Windows browser. WSL normally shares `localhost` with Windows, so no SSH
+   tunnel is needed.
 
 Keep your project folder inside Ubuntu (under `~`), not under `/mnt/c`. Local models through MachX need an
 Intel Arc card and Linux drivers; on Windows, use your cloud providers.
@@ -97,28 +114,39 @@ If you use an AI coding agent (Claude Code, Codex, Gemini CLI or another), start
 run Dream and paste this:
 
 ```text
-Set up Dream for me from https://github.com/Red-Weasel/Dream-Agent-Harness.
+Set up Dream for me from https://github.com/Red-Weasel/Dream-Agent-Harness
 
-1. Clone it into my home folder. Read README.md, docs/public/setup.md and docs/public/getting-started.md in
-   the clone before doing anything else, and follow them. Do not guess at commands they do not give.
-2. Check this machine and tell me what you found: the operating system, whether it is Linux, whether a desktop
-   session is running that I sit at, and whether git, Python 3.12+ and uv are installed. On Windows, work
-   inside WSL Ubuntu. On a Mac, tell me Dream needs a Linux machine or virtual machine and stop unless I have
-   one for you to use.
-3. Install with: uv sync --locked --extra dev . Ask me before anything that needs sudo, and show me the exact
-   command first.
-4. If I sit at this machine's Linux desktop: run "uv run --locked dream desktop --check". If it reports ready,
-   tell me to start "uv run --locked dream desktop" myself, and offer "python3 scripts/install-desktop.py".
-   Otherwise start Dream for a browser: ask me which folder is my project (or make ~/dream-workspace), pick a
-   free port, and run "uv run --locked dream --serve --workspace THAT-FOLDER" with DREAM_GUI_PORT set to that
-   port, in the background, with its output in a log file. Use --serve, not plain "dream" or "dream --gui":
-   those need a terminal. Check that the process is still running 30 seconds after it prints its address.
-5. Tell me which model providers are installed and signed in on this machine (claude, codex, grok, gemini).
-   Do not sign in to anything for me, and never put a key or token of mine in a file, a command or a message.
-6. Do not send any message to a model through Dream yourself.
-7. Finish with exactly what I do next: the whole address to open, including everything after the # (it holds
-   a private key: give it to me only), the ssh tunnel command if I will use another computer, and how to stop
-   and start Dream again.
+1. Clone it into my home folder. Before anything else, read README.md, docs/public/setup.md and
+   docs/public/getting-started.md in the clone, and follow them. Run every "uv run" command from inside the
+   clone.
+2. Tell me what this machine is: the operating system, and whether git, Python 3.12 or newer and uv are
+   installed. On Windows, work inside WSL Ubuntu. On a Mac, tell me Dream needs a Linux machine or a Linux
+   virtual machine, and stop unless I have one for you to use.
+3. Ask me one question: do I sit at this machine's own screen, or will I use Dream from another computer?
+   You cannot tell that from the machine.
+4. Install by running this command inside the clone:
+       uv sync --locked --extra dev
+   Ask me before anything that needs sudo, and show me the exact command first.
+5. If I sit at this machine's Linux desktop: run
+       uv run --locked dream desktop --check
+   If it reports ready, tell me to start "uv run --locked dream desktop" myself, and offer
+   "python3 scripts/install-desktop.py". If it does not, show me the install command the guide gives.
+6. Otherwise start Dream for a browser, exactly as the guide's "Keeping it running" block does: ask me which
+   folder is my project (or make ~/dream-workspace), make dream.log readable by me only, start
+   "uv run --locked dream --serve --workspace THAT-FOLDER" with DREAM_GUI_PORT=8765 in the background with its
+   output in dream.log, and save its process id in dream.pid. Use --serve; plain "dream" and "dream --gui"
+   need a terminal. If Dream answers that the port is in use, try 8766, then 8767. Check that the process is
+   still running 30 seconds after it printed its address.
+7. If I will use another computer, check that this machine accepts SSH connections. If it does not, tell me:
+   installing an SSH server needs sudo.
+8. Tell me which of the programs claude, codex, grok and gemini are installed. Where one has a status command
+   of its own, say whether it reports being signed in; otherwise say you could not tell. Do not sign in to
+   anything for me, do not open credential files, and never copy a key or token of mine anywhere.
+9. Do not send any message to a model through Dream yourself.
+10. Finish with exactly what I do next: the whole address to open, including everything after the # (it holds
+    a private key: give it to me only); the ssh command to run on my computer first, if I use another one; how
+    to stop Dream (the kill line with dream.pid) and how to start it again (the same start command, from
+    inside the clone; each start prints a new address).
 ```
 
 Back to the [README](../../README.md) or [installation and providers](getting-started.md).

@@ -387,7 +387,7 @@ async def test_handoff_control_or_command_waits_for_the_turn_and_hits_the_route(
             browser = await p.chromium.launch(args=["--disable-gpu"])
             page = await browser.new_page(viewport={"width": 1100, "height": 800})
             page.set_default_timeout(4000)
-            await page.goto(url.replace("/#", "/" + layout + "#"))
+            await page.goto(url.replace("/#", "/" + (layout or "?companion=0") + "#"))
             control = page.locator("#fresh-start")
             # Companion Chat deliberately hides the old Handoff button. Its
             # explicit slash command remains available without changing layout.

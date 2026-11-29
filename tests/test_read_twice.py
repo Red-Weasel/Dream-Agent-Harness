@@ -42,7 +42,7 @@ async def test_the_pill_sends_the_flag_and_replay_shows_the_words_once(server, m
             browser = await p.chromium.launch(args=['--disable-gpu'])
             page = await browser.new_page(viewport={'width': 1100, 'height': 800})
             page.set_default_timeout(4000)
-            await page.goto(url)                    # the plain browser page: the one place the pill is still shown
+            await page.goto(url.replace('/#', '/?companion=0#'))   # the plain browser page: the one place the pill is still shown
             pill = page.locator('#read-twice')
             await expect(pill).to_have_attribute('aria-pressed', 'false')
             await pill.click()

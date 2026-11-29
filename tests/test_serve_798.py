@@ -86,9 +86,10 @@ async def test_the_address_is_printed_on_a_line_of_its_own(app_factory, monkeypa
         start=AsyncMock(return_value=url), stop=AsyncMock(), url=url)))
     monkeypatch.setattr(context, "_STUDIO", None)
     await app._start_studio()
+    assert not any(url in str(call) for call in app.renderer.system.call_args_list), "once, not twice"
     assert app._announce_serving() is True
     lines = capsys.readouterr().out.splitlines()
-    assert url in lines, "unwrapped, for whoever started Dream to pass on"
+    assert lines.count(url) == 1, "unwrapped and once, for whoever started Dream to pass on"
     assert any("Stop Dream with Ctrl-C or kill" in line for line in lines)
 
 
@@ -99,20 +100,28 @@ async def test_a_port_that_is_taken_is_said_and_dream_does_not_close_as_if_all_w
     from dream.gui import server
     from dream.tools import context
 
+    import socket
+
     app = app_factory(gui=True)
     app.serve = True
     app.engine = SimpleNamespace(session_id="s", model="scripted", effort=None)
     monkeypatch.setattr(server, "StudioServer", Mock(return_value=SimpleNamespace(
-        start=AsyncMock(side_effect=OSError(98, "address already in use")), stop=AsyncMock())))
+        start=AsyncMock(side_effect=RuntimeError("Studio server exited during startup (3)")), stop=AsyncMock())))
     monkeypatch.setattr(context, "_STUDIO", None)
-    await app._start_studio()
-    app.start, app._shutdown = AsyncMock(), AsyncMock()
-    with pytest.raises(SystemExit) as stopped:
-        await app.run()
+    with socket.socket() as holder:                     # another program has the port Dream was told to use
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        monkeypatch.setattr(config, "GUI_PORT", holder.getsockname()[1])
+        await app._start_studio()
+        app.start, app._shutdown = AsyncMock(), AsyncMock()
+        with pytest.raises(SystemExit) as stopped:
+            await app.run()
     assert stopped.value.code == 1
     said = capsys.readouterr().out
-    assert "Dream is not serving its interface" in said and "address already in use" in said
-    assert "DREAM_GUI_PORT" in said
+    assert f"port {config.GUI_PORT} is already in use on this machine" in said and "DREAM_GUI_PORT" in said
+    monkeypatch.setattr(config, "GUI_PORT", 0)          # some other reason: said as it is, with no guess
+    assert app._announce_serving() is False
+    assert "(RuntimeError: Studio server exited during startup (3)). Dream is closing." in capsys.readouterr().out
 
 
 def test_serve_turns_the_browser_page_on_and_tells_the_app(monkeypatch):

@@ -230,6 +230,8 @@ def test_the_getter_reads_the_fragment_and_clears_the_address_bar_once_the_tab_h
     #token= (nothing loads the older ?token= form any more), then leaves the address bar
     once the tab's sessionStorage holds it for a reload -- except in the desktop pane
     (companion=1), which has no address bar and is recognised by that URL, and when
+    (DREAM-798: the whole interface, the "companion" look, is what every address gets
+    unless it asks for the bare page with companion=0; the address-bar rule is unchanged)
     storage is refused, where the fragment is the only thing a reload can read. A new
     session on the same port differs only in the fragment, which is a move within the
     document, not a load: the page reloads on a new #token= (and on nothing else), so it
@@ -241,7 +243,8 @@ def test_the_getter_reads_the_fragment_and_clears_the_address_bar_once_the_tab_h
              {"search": "?companion=1", "hash": "#token=abc"}, {"search": "", "hash": "#token=abc&companion=1"},
              {"search": "?other=1", "hash": "#token=abc&keep=2"}, {"search": "", "hash": ""},
              {"search": "", "hash": "", "stored": "abc"},   # a reload: the tab kept the token
-             {"search": "", "hash": "#token=abc", "denied": True}]   # storage refused: the fragment stays
+             {"search": "", "hash": "#token=abc", "denied": True},   # storage refused: the fragment stays
+             {"search": "?companion=0", "hash": "#token=abc"}]       # the bare page, asked for by name
     harness = """
       const [script, cases] = [process.argv[1], JSON.parse(process.argv[2])];
       const denied = () => { throw new Error('storage denied'); };
@@ -264,14 +267,15 @@ def test_the_getter_reads_the_fragment_and_clears_the_address_bar_once_the_tab_h
     results = [json.loads(line) for line in out.stdout.splitlines()]
     new_token = {"reloads": ["#token=zzz"]}   # the same token, no token, another fragment: no reload
     assert results == [
-        {"token": "abc", "replaced": ["/"], "companion": False, "stored": "abc", **new_token},
-        {"token": "", "replaced": [], "companion": False, "stored": None, **new_token},
+        {"token": "abc", "replaced": ["/"], "companion": True, "stored": "abc", **new_token},
+        {"token": "", "replaced": [], "companion": True, "stored": None, **new_token},
         {"token": "abc", "replaced": [], "companion": True, "stored": "abc", **new_token},
-        {"token": "abc", "replaced": ["/#companion=1"], "companion": False, "stored": "abc", **new_token},
-        {"token": "abc", "replaced": ["/?other=1#keep=2"], "companion": False, "stored": "abc", **new_token},
-        {"token": "", "replaced": [], "companion": False, "stored": None, **new_token},
-        {"token": "abc", "replaced": [], "companion": False, "stored": "abc", **new_token},
-        {"token": "abc", "replaced": [], "companion": False, "stored": None, **new_token},
+        {"token": "abc", "replaced": ["/#companion=1"], "companion": True, "stored": "abc", **new_token},
+        {"token": "abc", "replaced": ["/?other=1#keep=2"], "companion": True, "stored": "abc", **new_token},
+        {"token": "", "replaced": [], "companion": True, "stored": None, **new_token},
+        {"token": "abc", "replaced": [], "companion": True, "stored": "abc", **new_token},
+        {"token": "abc", "replaced": [], "companion": True, "stored": None, **new_token},
+        {"token": "abc", "replaced": ["/?companion=0"], "companion": False, "stored": "abc", **new_token},
     ]
 
 

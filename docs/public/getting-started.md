@@ -10,6 +10,9 @@ uv sync --locked --extra dev
 uv run --locked dream
 ```
 
+That is the terminal version, and it needs a terminal you type in. With no desktop and no terminal (a server,
+a start by an agent or a service), use [`dream --serve`](#in-a-browser-without-the-desktop-app) instead.
+
 The picker lets you choose an available provider and workspace. Authenticate the
 selected provider with its own supported CLI/login or API-key mechanism. Dream does
 not bundle accounts, credentials, subscriptions, inference servers, or model weights.
@@ -39,9 +42,9 @@ uv run --locked dream --serve --workspace /path/to/your/project
 
 What happens:
 
-1. Dream starts with no terminal needed and prints its address on a line of its own:
+1. Dream starts with no terminal needed and prints its address once, on a line of its own:
    `http://127.0.0.1:PORT/#token=LONG-KEY`. Nothing is read from the shell after that. (The start also prints
-   a banner, and may print warnings from the libraries it uses; the address line is the one to take.)
+   a banner made for a terminal; the address line is the one to take.)
 2. Open the whole address in a browser. You get Dream's whole interface: Chat, Agents, Projects, Settings and
    the rest. The key after `#token=` leaves the address bar once the page has it; the tab keeps it for reloads.
 3. Dream runs until it is stopped with Ctrl-C or `kill`. Closing the browser tab does not stop it.
@@ -61,8 +64,13 @@ Options that matter here:
 - `--mode ask|accept-edits|auto|plan` sets how much Dream asks before it acts. Questions it would ask in a
   terminal are asked in the page; with no page open, nobody can answer and the answer is no.
 
+Run these commands from inside the folder you cloned. At start Dream also runs a few helper programs of its
+own (the provider's program, such as `claude`; a reader of system and GPU figures; a helper for Blender where
+Blender is installed). They stop when Dream stops.
+
 **From another computer.** Dream listens on its own machine only (`127.0.0.1`); that cannot be changed,
-because the session behind the page can run commands. Forward the port over SSH instead:
+because the session behind the page can run commands. Forward the port over SSH instead. The machine running
+Dream has to accept SSH connections for this (an SSH server; on Ubuntu, `sudo apt install openssh-server`):
 
 ```bash
 DREAM_GUI_PORT=8765 uv run --locked dream --serve --workspace /path/to/your/project   # on the machine running Dream
@@ -72,13 +80,21 @@ ssh -N -L 8765:127.0.0.1:8765 you@that-machine                                  
 Then open the printed address on your computer, key and all. The `ssh` command has to stay running for as
 long as you use the page. Each start of Dream has a new key: after a restart, use the newly printed address.
 
-**Keeping it running.** Start it under whatever keeps a program alive on that machine: `tmux`, `nohup`, or a
-service. For example:
+**Keeping it running, stopping it, starting it again.** Start it under whatever keeps a program alive on
+that machine: `tmux`, `nohup`, or a service. For example, from inside the cloned folder:
 
 ```bash
-nohup env DREAM_GUI_PORT=8765 uv run --locked dream --serve --workspace /path/to/your/project > dream.log 2>&1 &
-grep -m1 '^http://127.0.0.1' dream.log      # the address, once Dream has started
+touch dream.log && chmod 600 dream.log     # the log will hold the address and its key: yours only
+nohup env DREAM_GUI_PORT=8765 uv run --locked dream --serve --workspace /path/to/your/project >> dream.log 2>&1 < /dev/null &
+echo $! > dream.pid
+grep '^http://127.0.0.1' dream.log | tail -1     # the address, a few seconds after the start
+kill "$(cat dream.pid)"                          # stop Dream and its helpers; the nohup line starts it again
 ```
+
+**A line about a tool that was not loaded.** A new install prints
+`not loaded · custom tool: … preview_tui … review and explicitly trust the current source SHA-256`. That is an
+optional developer tool. Dream imports a custom tool only after you have reviewed its source, and works
+without it.
 
 **If the page says it was opened without its key,** the address was opened without the part after `#`, or
 Dream has been started again since (each start has a new key). Open the address the running Dream printed.

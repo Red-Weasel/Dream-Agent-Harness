@@ -1332,9 +1332,21 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
         """--serve (DREAM-798): plain lines, never wrapped, the last thing printed at start, for whoever (or
         whatever) started Dream to pass on. False when there is no page to serve."""
         if self.studio is None:
-            print("Dream is not serving its interface (" + (getattr(self, "_studio_error", "") or "it did not start")
-                  + "). If the port is taken, set DREAM_GUI_PORT to a free one, or leave it unset and Dream "
-                  "picks one. Dream is closing.", flush=True)
+            port, taken = int(getattr(config, "GUI_PORT", 0) or 0), False
+            if port:
+                import socket
+                with socket.socket() as probe:
+                    try:
+                        probe.bind(("127.0.0.1", port))
+                    except OSError:
+                        taken = True
+            if taken:
+                print(f"Dream is not serving its interface: port {port} is already in use on this machine. Set "
+                      "DREAM_GUI_PORT to a free port, or leave it unset and Dream picks one. Dream is closing.",
+                      flush=True)
+            else:
+                print("Dream is not serving its interface ("
+                      + (getattr(self, "_studio_error", "") or "it did not start") + "). Dream is closing.", flush=True)
             return False
         print("Dream is serving its interface. Open this address in a browser, key and all:\n"
               f"{self.studio.url}\n"
@@ -2392,7 +2404,8 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             set_studio(self.studio)
             # Printed once, never handed to a browser: the URL carries the session token,
             # which a browser's history and sync would keep (DREAM-187).
-            self.renderer.system(f"Dream Studio → {url}")
+            if not getattr(self, "serve", False):   # --serve prints it once, plain, as its last line at start
+                self.renderer.system(f"Dream Studio → {url}")
         except Exception as e:
             self._studio_error = f"{type(e).__name__}: {e}"
             set_studio(None)

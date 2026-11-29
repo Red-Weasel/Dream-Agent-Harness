@@ -355,7 +355,7 @@ async def test_only_copy_retry_and_the_numbers_are_drawn(chat):
 async def test_the_plain_browser_page_keeps_its_speed_line(chat):
     """The plain browser page keeps its layout (spec default 2): no action rows, the speed as a system line."""
     srv, page, _, _ = chat
-    await page.goto(srv.url)
+    await page.goto(srv.url.replace('/#', '/?companion=0#'))
     await expect(page.locator('#stat')).to_have_text('live')
     await srv._accept_prompt('A question')
     srv.bus.publish(Event('turn_start', {}))

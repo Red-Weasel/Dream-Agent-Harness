@@ -240,6 +240,11 @@ def _main() -> None:
             bot=args.bot,
         )
         app.serve = bool(args.serve)
+        if app.serve:
+            # A start by an agent is read by an agent: the Claude library's 6 KB developer notice about tool
+            # permissions (one line naming every tool) buried the address it has to find.
+            import warnings
+            warnings.filterwarnings("ignore", message=r"can_use_tool will not be invoked")
         # A headless loop has nobody to answer a permission prompt, so accept-edits —
         # which asks for EVERY shell command — silently refuses all of them. Measured:
         # Dream was blocked in 11 of 11 unattended benchmark runs and solved the tasks
