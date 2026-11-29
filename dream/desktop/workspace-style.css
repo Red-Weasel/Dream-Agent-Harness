@@ -19,6 +19,9 @@
 .workspace-title { color: #f2f2f2; }
 .workspace-activity, .workspace-state { font-size: 11px; color: #b8b8b8; }
 .workspace-state.working { color: #78d9b4; }
+/* DREAM-806 (the owner, 2026-11-29): Ready, a conversation waiting for his next message, is Dream's yellow; a
+   stopped one stays grey, so the two are told apart at a glance. */
+.workspace-state.ready { color: #f2c14e; }
 .workspace-state.attention { color: #f29bc0; }
 /* DREAM-507: a conversation that is in a turn breathes; an idle or stopped one is still. */
 @keyframes workspace-in-turn { 0% { opacity: 1; } 50% { opacity: 0.35; } 100% { opacity: 1; } }

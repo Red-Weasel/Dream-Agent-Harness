@@ -3747,7 +3747,9 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             c.print("Gated build. A phase is done only after a verifier passes it.", markup=False, highlight=False)
             for name, row in record["phases"].items():
                 fails = build_pipeline.fails(row)
-                c.print(f"  {name}: {words[row['state']]}" + (f" ({fails} fail(s))" if fails else ""),
+                stale = await asyncio.to_thread(build_pipeline.stale_pass, self.workspace, row)
+                state = f"needs a fresh check ({stale})" if stale else words[row['state']]
+                c.print(f"  {name}: {state}" + (f" ({fails} fail(s))" if fails else ""),
                         markup=False, highlight=False)
             c.print("/build off turns gating off for this plan.", markup=False, highlight=False)
             return

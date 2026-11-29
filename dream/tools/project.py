@@ -448,7 +448,7 @@ async def update_plan(args: dict[str, Any]) -> dict[str, Any]:
                            "run the build in a conversation on a direct provider.")
         try:
             record, gate_notes = await in_thread(
-                lambda: build_pipeline.apply_plan(path, phases, gated, commit=False))
+                lambda: build_pipeline.apply_plan(path, phases, gated, commit=False, workspace=context.workspace))
         except ValueError as e:
             return err(str(e))
         gates = record["phases"] if record["gated"] else None

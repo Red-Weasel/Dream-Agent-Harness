@@ -656,6 +656,18 @@
       if(epoch === settingsEpoch && scope === browserScope()) { busy = false; syncDisabled(); byId('dc-ext-search').focus(); }
     }
   }
+  const extensionToolGroups = {rea:'REA tools', 'understand-anything':'Understand Anything tools'};
+  const openToolGroups = new Set();
+  function extensionToolGroup(row) {
+    if(row.kind !== 'tool') return null;
+    const name = folded(row.name), id = folded(row.id).replace(/^tool:/, '');
+    const provider = value => value.includes('__') ? value.split('__', 1)[0].replaceAll('_', '-') : '';
+    const owners = [provider(name), provider(id), ...[row.owner, row.parent].map(value => folded(value).replace(/^(mcp|plugin):/, ''))];
+    if(owners.includes('rea')) return 'rea';
+    if(name === 'project_outline' || owners.some(owner => owner === 'understand-anything' || owner.startsWith('plugin/understand-anything/')))
+      return 'understand-anything';
+    return null;
+  }
   function renderExtensions() {
     if(!extensions) return;
     const data = extensions, term = byId('dc-ext-search').value.toLowerCase().trim(), kind = byId('dc-ext-kind').value;
@@ -664,9 +676,10 @@
     const warnings = byId('dc-ext-warnings'); warnings.hidden = !data.warnings?.length;
     warnings.innerHTML = data.warnings?.length ? `<details class="dc-notice dc-warning"><summary>${data.warnings.length} catalog warning${data.warnings.length === 1 ? '' : 's'}</summary>${data.warnings.map(w => `<p>${esc(w)}</p>`).join('')}</details>` : '';
     byId('dc-usage-note').textContent = data.usage_note || 'Usage counts cover observed runtime events only. Absent history means not observed.';
-    const rows = data.extensions.filter(row => row.kind !== 'skill' && (kind === 'all' || row.kind === kind) && (!term || [row.name,row.id,row.description,...(row.capabilities || [])].join(' ').toLowerCase().includes(term)));
+    const rows = data.extensions.filter(row => row.kind !== 'skill' && (kind === 'all' || row.kind === kind) && (!term ||
+      [row.name, row.id, row.description, extensionToolGroup(row), extensionToolGroups[extensionToolGroup(row)], ...(row.capabilities || [])].join(' ').toLowerCase().includes(term)));
     const list = byId('dc-ext-list');
-    list.innerHTML = rows.length ? rows.map((row, index) => {
+    const card = (row, index) => {
       const parent = data.extensions.find(item => item.id === row.parent);
       const untrustedModule = row.provenance === 'python-tool-module' && row.trust_state !== 'trusted';
       const blocked = untrustedModule || !!row.blocked_by || (row.kind === 'hook' && !row.enabled) || row.installed === false || (parent && !parent.enabled && !row.enabled);
@@ -685,7 +698,29 @@
         ${row.provenance === 'python-tool-module' ? `<div class="dc-actions"><button data-source-index="${index}" aria-expanded="false" aria-controls="dc-module-${index}">Review Python source</button></div><section id="dc-module-${index}" class="dc-module-review" aria-label="${esc(row.name)} source review" hidden></section>` : ''}
         ${reviewHook ? `<details open class="dc-hook-review"><summary>Review executable hook</summary><dl class="dc-meta"><dt>Argv</dt><dd>${esc(JSON.stringify(row.command))}</dd><dt>Directory</dt><dd>${esc(row.cwd)}</dd><dt>Events</dt><dd>${esc(row.events.join(', '))}</dd><dt>Failure mode</dt><dd>${row.mode === 'gate' ? 'Gate · before-tool failures deny execution' : 'Observe · failures are reported; execution continues'}</dd><dt>Timeout</dt><dd>${esc(row.timeout_s)} seconds</dd></dl><p class="dc-help">Trust is bound to the configured command and script fingerprint. This does not grant tool permissions.</p><label class="dc-trust-label"><input type="checkbox" data-trust-index="${index}">I trust ${esc(row.name)} to run this configured command</label></details>` : ''}
         <details><summary>Source & usage · ${esc(observed)}</summary><dl class="dc-meta"><dt>ID</dt><dd>${esc(row.id)}</dd><dt>Source</dt><dd>${esc(row.path || row.source || 'Not reported')}</dd><dt>Provenance</dt><dd>${esc(row.provenance || 'Not reported')}</dd>${row.sha256 ? `<dt>SHA-256</dt><dd>${esc(row.sha256)}</dd>` : ''}${row.trust_error ? `<dt>Trust error</dt><dd>${esc(row.trust_error)}</dd>` : ''}${row.parent ? `<dt>Parent</dt><dd>${esc(row.parent)}</dd>` : ''}${row.capabilities?.length ? `<dt>Capabilities</dt><dd>${esc(row.capabilities.join(', '))}</dd>` : ''}<dt>Observed</dt><dd>${esc(observed)}</dd>${row.usage?.last_observed_at ? `<dt>Last event</dt><dd>${esc(row.usage.last_observed_at)}</dd>` : ''}</dl></details></article>`;
+    };
+    const groups = new Map(), layout = [];
+    rows.forEach((row, index) => {
+      const key = extensionToolGroup(row);
+      const html = card(row, index);
+      if(!key) { layout.push(html); return; }
+      if(!groups.has(key)) { groups.set(key, {cards:[], on:0}); layout.push({key}); }
+      const bucket = groups.get(key);
+      bucket.cards.push(html);
+      if(row.enabled) bucket.on++;
+    });
+    list.innerHTML = layout.length ? layout.map(item => {
+      if(typeof item === 'string') return item;
+      const {key} = item, {cards, on} = groups.get(key);
+      return `<details class="dc-tool-group" data-tool-group="${key}"${term || openToolGroups.has(key) ? ' open' : ''}><summary><strong>${extensionToolGroups[key]}</strong> <span class="dc-tool-count">${number(on)}/${number(cards.length)} on</span></summary><div class="dc-tool-group-items">${cards.join('')}</div></details>`;
     }).join('') : `<div class="dc-empty"><h4>${data.extensions.some(row => row.kind !== 'skill') ? 'No matching capabilities' : 'No extensions reported'}</h4><p>${data.extensions.some(row => row.kind !== 'skill') ? 'Try a different name or choose All types.' : 'Installed plugins and connected tools will appear here.'}</p></div>`;
+    list.querySelectorAll('[data-tool-group]').forEach(group => {
+      group.ontoggle = () => {
+        if(term || !group.isConnected) return; // Search reveals matches without changing the normal view.
+        if(group.open) openToolGroups.add(group.dataset.toolGroup);
+        else openToolGroups.delete(group.dataset.toolGroup);
+      };
+    });
     list.querySelectorAll('[data-index]').forEach(button => {
       const row = rows[Number(button.dataset.index)];
       const review = list.querySelector(`[data-trust-index="${button.dataset.index}"]`);
@@ -703,7 +738,8 @@
         change(payload, row.enabled ? 'Disabling extension' : 'Enabling extension', async () => {
           await loadExtensions(); feedback(`${row.name}: ${row.enabled ? 'off' : 'on'} saved.${row.enabled ? '' : ' Start a new session if this capability was not loaded.'}`);
           const replacement = [...list.querySelectorAll('[data-extension]')].find(node => node.dataset.extension === row.id);
-          return replacement?.querySelector('button');
+          const group = replacement?.closest('[data-tool-group]');
+          return group && !group.open ? group.querySelector('summary') : replacement?.querySelector('button');
         });
       };
     });

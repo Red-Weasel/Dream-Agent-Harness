@@ -2,7 +2,7 @@
 gate then checks again with nothing counted. Nothing is stopped by Dream itself."""
 import json
 
-from dream.core import build_pipeline as gates
+from dream.core import build_pipeline as gates, gate_evidence
 from dream.tools.agent_tools import _VERIFIER_STOP_S, agent_message, agent_stop
 from dream.tools.context import bind_context
 from test_build_pipeline_781 import gate, lead, plan, said  # noqa: F401  (lead is a fixture)
@@ -102,7 +102,7 @@ def test_record_counts_a_stopped_runs_fail_only(tmp_path):
             ('failed', 'VERDICT: FAIL', 'open'), ('interrupted', 'VERDICT: FAIL', 'open'),
             ('stopped', 'Broken.\nVERDICT: FAIL', 'failed'))):
         run = f'{number}' * 32
-        gates.begin(path, 'Parser', run, 'Verifier')
+        gates.begin(path, 'Parser', run, 'Verifier', gate_evidence.capture(path.parent, []))
         assert gates.record(path, 'Parser', run, report, ended=ended)['state'] == state, (ended, report)
     assert gates.fails(gates.load(path)['phases']['Parser']) == 1
 

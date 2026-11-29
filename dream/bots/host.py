@@ -940,6 +940,14 @@ class BotHost:
             if isinstance(result, BaseException):
                 raise result
 
+    def _bot_verdict(self, mode, name, args):
+        """What this Bot's own rules say of one call: ("deny" | "ask", why), or None when Dream's rules decide."""
+        return mode.refuse(name, args, mode.work())
+
+    def _safety_preferences(self):
+        """The owner's Bots safety preferences that require a fresh confirmation."""
+        return runner_settings.read()["preferences"]
+
     async def _authorize(self, bot_id, name, args):
         from ..core.policy import decide
         bot, proc = self._bot(bot_id), self.procs[bot_id]
@@ -947,7 +955,7 @@ class BotHost:
         if proc.instance is not None and not protected_tool_allowed(proc.instance, name):
             return False
         mode = self._mode(bot)
-        decision = mode.refuse(name, args, mode.work())
+        decision = self._bot_verdict(mode, name, args)
         if decision is None:
             decision = decide(name, args, self._permission(bot), mode.work(),
                 execution_scope=getattr(proc.instance, "execution_scope", None),
@@ -965,7 +973,7 @@ class BotHost:
                 execution_scope=getattr(proc.instance, 'execution_scope', None),
                 execution_capability=getattr(proc.instance, 'execution_capability', None))[0] != 'deny'
         from .policy import preference_requirement
-        restricted = preference_requirement(name, args, runner_settings.read()["preferences"])
+        restricted = preference_requirement(name, args, self._safety_preferences())
         if restricted:
             # Safety preferences require a fresh decision for this attempt; a
             # remembered general approval never overrides a newer restriction.

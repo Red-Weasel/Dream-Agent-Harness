@@ -50,7 +50,9 @@ async def test_save_select_read_never_launch_and_revision_conflicts(runtime):
     result = await agent.control({'action':'save','revision':0,'definition':definition})
     assert result['revision'] == 1 and calls == []
     await agent.status()
-    assert calls == []
+    # A read starts nothing. It does ask the session which helpers it has (DREAM-805: the panel lists every
+    # helper of the conversation, not only the ones started from it), and that look is all it asks.
+    assert [call['action'] for call in calls] == ['session_agent_status']
     with pytest.raises(ValueError, match='changed'):
         await agent.control({'action':'save','revision':0,'definition':definition})
     # DREAM-780: an edited agent keeps its place in the list (the Agents page must not reshuffle on save)

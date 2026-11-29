@@ -380,12 +380,40 @@ class AgentRuntime:
                 row.update(state='stale', error='The session changed. Arm again explicitly in the new session.')
         return dict(version=1, **data, definition_problems=definition_problems,
                     templates=list_templates(), session_id=current, available=self.dispatch is not None and bool(current),
-                    runs=[self.public(r) for r in self.runs.values()],
+                    runs=[self.public(r) for r in self.runs.values()]
+                         + await self._other_helpers(current, look=reconcile),
                     choices=[{**p, 'review_available': True}
                              for p in agent_choices(shared_signin=True)
                              if p['key'] in SUPPORTED_PROVIDERS],
                     limits={'max_roles': 64, 'max_runs': 128, 'generation_timeout_seconds': None},
                     recovery='Only definitions persist. Arms and runs are never replayed after restart or disconnect.')
+
+    async def _other_helpers(self, current, *, look=True):
+        """DREAM-805: the helpers of this conversation that were not started from this panel (the main model
+        started them, Sandman routed them). The panel listed only its own, so the chip of a helper waiting for
+        the owner opened a panel that said "No agents yet" and showed nothing to answer."""
+        if self.dispatch is None or not current:
+            return []
+        kept = getattr(self, '_helpers_seen', None)
+        if not look:
+            # The answer to an action (a Stop, a save) is built without a look: it must not wait on one.
+            mine = {row.get('run_id') for row in self.runs.values()}
+            return [deepcopy(row) for row in (kept[1] if kept and kept[0] == current else [])
+                    if row.get('run_id') not in mine]
+        try:
+            status = await self.call({'action': 'session_agent_status', 'session_id': current})
+            rows = status.get('runs') if isinstance(status, dict) else None
+            if not isinstance(rows, list):
+                raise ValueError('no list of helpers')
+        except Exception:
+            # A look that failed for a moment does not blank the list (it flashed between the helpers and "No
+            # agents yet"): what was last read for this conversation is shown until the next look.
+            return deepcopy(kept[1]) if kept and kept[0] == current else []
+        mine = {row.get('run_id') for row in self.runs.values()}
+        seen = [deepcopy(row) for row in rows if isinstance(row, dict) and row.get('run_id') not in mine
+                and row.get('session_id') == current]
+        self._helpers_seen = (current, seen)
+        return deepcopy(seen)
 
     @staticmethod
     def public(row):

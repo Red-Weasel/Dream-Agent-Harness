@@ -651,21 +651,28 @@ async def _verifier(context, main, mode=None, another=None, named=''):
     return fields, saved['name'] + (f' · {model}' if model else '')
 
 
-async def _start_gate(context, path, name, evidence):
+async def _start_gate(context, path, name, evidence, files):
     """Start the one verifier for phase `name`, unless one is already checking it. -> (run_id, row). Held under a
     lock from the look to the record, so two calls for a phase at once start one verifier, not two."""
     from uuid import uuid4
-    from ..core import build_pipeline
+    from ..core import build_pipeline, gate_evidence
     from . import project
     async with _gate_start():
         _, row = await asyncio.to_thread(build_pipeline.phase, path, name)
         run_id = build_pipeline.pending_run(row)
-        if run_id is not None or row['state'] == 'passed':
+        if run_id is not None:
+            pending_files = (row['attempts'][-1].get('manifest') or {}).get('files', {})
+            if files is not None and files != sorted(pending_files):
+                raise ValueError('A verifier is already checking another file list. Omit files to get its verdict.')
             return run_id, row
-        if not row['started']:
-            # DREAM-784: sending a phase to its gate IS starting it (a live build lost a minute to "has not
-            # started"). Its checks are frozen from here, as they are when a phase is marked in progress.
-            row = await asyncio.to_thread(build_pipeline.start, path, name)
+        stale = await asyncio.to_thread(build_pipeline.stale_pass, context.workspace, row)
+        prior = build_pipeline.pass_manifest(row)
+        if row['state'] == 'passed' and not stale and (files is None or files == sorted(prior['files'])):
+            return None, row
+        if files is None:
+            raise ValueError('To start a fresh verifier, pass files: all workspace-relative files material to '
+                             'the acceptance checks (use [] only if there are none).'
+                             + (f' Earlier PASS is stale: {stale}' if stale else ''))
         try:
             lead = await context.session_agents({'action': 'lead_model', 'session_id': context.session_id})
             main = (lead['provider'], lead['model']) if lead.get('provider') and lead.get('model') else None
@@ -683,12 +690,16 @@ async def _start_gate(context, path, name, evidence):
         except OSError:
             pass
         run_id = uuid4().hex
-        task = build_pipeline.verifier_task(title, name, row['acceptance'], evidence, row)
+        manifest = await asyncio.to_thread(gate_evidence.capture, context.workspace, files)
+        if not row['started']:
+            # Freeze the checks before launching (DREAM-784), but not on an invalid file list.
+            row = await asyncio.to_thread(build_pipeline.start, path, name)
+        task = build_pipeline.verifier_task(title, name, row['acceptance'], evidence, row, files)
         started = await context.session_agents({'action': 'session_agent_start', 'session_id': context.session_id,
                                                 'run_id': run_id, 'prompt': task, **fields})
         if not isinstance(started, dict) or started.get('run_id') != run_id:
             raise ValueError('The verifier could not be started; nothing was recorded against the gate.')
-        row = await asyncio.to_thread(build_pipeline.begin, path, name, run_id, who)
+        row = await asyncio.to_thread(build_pipeline.begin, path, name, run_id, who, manifest)
         return run_id, row
 
 
@@ -696,7 +707,9 @@ async def _start_gate(context, path, name, evidence):
       'Send one finished phase of a gated plan (update_plan with gated: true) to its verifier and get the verdict. '
       'Dream starts a Verifier agent that did none of the work and has no file-editing tools, gives it the phase\'s '
       'acceptance checks as they were written before the work plus your `evidence` (where the work is: files, '
-      'commands, how to run it), waits for it, and records PASS or FAIL against the phase. Only a recorded PASS '
+      'commands, how to run it). To start a fresh check, pass `files`: workspace-relative regular files material '
+      'to the verdict, or [] only for checks with no workspace files. Dream binds PASS to their fingerprints. '
+      'Omit files when polling a running verifier. Only a current recorded PASS '
       'lets update_plan mark the phase done. On FAIL: fix what it found (send the findings to the builder with '
       'agent_message, or start a fix), then call plan_gate for the phase again. After three fails at one gate '
       'the note tells you to step back and rethink before the next try, and another model checks it where the '
@@ -707,12 +720,13 @@ async def _start_gate(context, path, name, evidence):
       {'type': 'object', 'properties': {
           'phase': {'type': 'string', 'minLength': 1, 'maxLength': 300},
           'evidence': {'type': 'string', 'maxLength': 8000},
+          'files': {'type': 'array', 'items': {'type': 'string', 'maxLength': 1024}, 'maxItems': 128},
           'minutes': {'type': ['number', 'string'], 'exclusiveMinimum': 0, 'maximum': _WAIT_MAX_MIN}},
        'required': ['phase'], 'additionalProperties': False})
 async def plan_gate(args):
     try:
-        _validate(args, allowed={'phase', 'evidence', 'minutes'}, required=('phase',))
-        from ..core import build_pipeline
+        _validate(args, allowed={'phase', 'evidence', 'files', 'minutes'}, required=('phase',))
+        from ..core import build_pipeline, gate_evidence
         context = _context()
         asked = _text(args, 'phase', 300).strip()
         evidence = args.get('evidence', '')
@@ -722,7 +736,8 @@ async def plan_gate(args):
         path = await asyncio.to_thread(_plan_file, context)
         # the phase by the name the plan records it under (a caller may have tidied the spaces in it)
         name, _ = await asyncio.to_thread(build_pipeline.phase, path, asked)
-        run_id, row = await _start_gate(context, path, name, evidence)
+        files = gate_evidence.paths(args['files']) if 'files' in args else None
+        run_id, row = await _start_gate(context, path, name, evidence, files)
         if run_id is None:              # already passed: no second verifier
             return ok(json.dumps({'phase': name, 'verdict': 'PASS', 'note': 'This phase has already passed its '
                                   'gate. Mark it done with a summary (update_plan), then start the next phase.'}))
@@ -768,7 +783,8 @@ async def plan_gate(args):
         # FAIL uncounted.
         report = (next((text for text in reversed(whole.pop('replies', [])) if build_pipeline.parse_verdict(text)), None)
                   or whole.get('result') or '')
-        row = await asyncio.to_thread(lambda: build_pipeline.record(path, name, run_id, report, ended=state))
+        row = await asyncio.to_thread(build_pipeline.record, path, name, run_id, report, ended=state,
+                                      workspace=context.workspace)
         await context.session_agents({'action': 'session_agent_seen', 'session_id': context.session_id,
                                       'run_ids': [run_id]})
         await asyncio.to_thread(project.show_gates, context, path) if hasattr(project, 'show_gates') else None
@@ -786,6 +802,9 @@ async def plan_gate(args):
                                      '(agent_message) or start a fix. Then call plan_gate for this phase again. Do '
                                      'not change the acceptance checks and do not mark the phase done. '
                                      + build_pipeline.WRONG_CHECK)
+        elif why := row['attempts'][-1].get('evidence_error'):
+            verdict, note = None, (f'The verifier reported PASS, but this check cannot be used: {why} '
+                                   'Call plan_gate again with files once the work is stable.')
         else:
             verdict, note = None, ('The verifier ended without a verdict (' + str(state) + '), so nothing was counted '
                                    'for or against the gate. Call plan_gate for this phase again to run the check '

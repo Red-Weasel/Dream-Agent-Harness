@@ -6020,9 +6020,10 @@ class OpenAICompatBackend(Backend):
             available_schemas = [s for s in available_schemas if s["function"]["name"] in self.tool_scope]
         allowed_lead = self.tool_scope is None
         if self._descriptions_mode and allowed_lead:
-            # DREAM-258: one fixed array of descriptions, a lookup and an invocation wrapper, whatever the window.
-            # A scoped ask keeps the path below: it offers its few tools whole, and the wrapper is held to its scope.
-            return self._description_tools(available_schemas)
+            # DREAM-802: a small local window gets a smaller catalog, with the same lookup and wrapper.
+            # Scoped asks keep their own full schemas and execution scope.
+            budget = discovery.small_local_tool_budget(window) if self._cache_sensitive() else None
+            return self._description_tools(available_schemas, token_budget=budget)
         stable = self._stable_tool_list()
         # Revealing `snip` partway through a session rewrites the prompt's start --
         # tools render before the messages, so appending one shifts every message
@@ -6421,7 +6422,7 @@ class OpenAICompatBackend(Backend):
         self._discovery_env = requested is None        # only the process's own opt-in can change under a session
         self._discovery_seen = (asked.name, asked.problem)
         self._discovery_notes = notes
-        self._discovery_cache: tuple[str, Any] | None = None
+        self._discovery_cache: tuple[tuple, discovery.Surface] | None = None
 
     def _discovery_events(self) -> list[Event]:
         """What the owner is told at a turn's start: the notes from construction, once, and a changed
@@ -6452,11 +6453,12 @@ class OpenAICompatBackend(Backend):
         active = {tool.name for tool in extensions.filter_tools(self.tools)}
         return [s for s in self.tool_schemas if s["function"]["name"] in active]
 
-    def _description_tools(self, available: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _description_tools(self, available: list[dict[str, Any]], *,
+                           token_budget: int | None = None) -> list[dict[str, Any]]:
         """The description-mode tools array: the lookup (guidance and bounded catalog in its description), the
         invocation wrapper, and the controls the loop cannot work without, whole (`task`, the verifier's fork).
-        `available` is _request_tools' own list, so enablement is honoured as there. Built from names and
-        descriptions only and kept until those change: no window, turn, lookup or call moves it. `snip` is not
+        `available` is _request_tools' own list, so enablement is honoured as there. Cache by the visible tool
+        definitions and window budget; ordinary turns, calls and lookups do not change the array. `snip` is not
         offered in this mode (as on every local engine already)."""
         controls = [s for s in available if s["function"]["name"] in self._DISCOVERY_DIRECT]
         if (self.profile is None and self._subagents and "verifier" in self._subagents
@@ -6464,10 +6466,16 @@ class OpenAICompatBackend(Backend):
             controls.append(self._verifier_schema())
         controls = [self._concise_discovery_control(s) for s in controls]
         catalog = [s for s in available if s["function"]["name"] not in self._DISCOVERY_DIRECT]
-        key = json.dumps([[[s["function"]["name"], s["function"].get("description")] for s in catalog],
-                          controls, sorted(self._pinned)], sort_keys=True)
+        extra_controls = ()
+        if token_budget is not None and self.action_mode is not None:
+            from ..action_mode import ACTION_SCHEMAS
+            extra_controls = ACTION_SCHEMAS
+        # Preserve signature invalidation too: a schema can change its argument names without changing its prose.
+        key = (tuple((s['function']['name'], s['function'].get('description'), discovery.signature(s['function']))
+                     for s in catalog), controls, self._pinned.copy(), token_budget, bool(extra_controls))
         if self._discovery_cache is None or self._discovery_cache[0] != key:
-            self._discovery_cache = (key, discovery.surface(catalog, controls=controls, priority=self._pinned))
+            self._discovery_cache = (key, discovery.surface(catalog, controls=controls, priority=self._pinned,
+                                                           token_budget=token_budget, extra_controls=extra_controls))
         self._deferred_now = frozenset()
         return deepcopy(list(self._discovery_cache[1].tools))
 

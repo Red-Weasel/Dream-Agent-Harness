@@ -4,7 +4,7 @@ Driven like tests/test_schema_deferral.py: a fake client serves scripted SSE rou
 payload, so what is asserted is what would have been sent and what really ran.
 
 Held here: outside the mode nothing changes, byte for byte, and an unknown value is said rather than applied; in
-the mode the tools array is fixed (window, toolset size, lookups and calls do not move it) and a definition
+the mode the tools array is bounded by the usable window and remains stable across lookups and calls, and a definition
 arrives only in a lookup's result; a search, then a definition, then a call through the wrapper reaches the real
 handler through validation and permission under the model's own call ids; and everything that should not run --
 unknown, disabled, out of scope, a control, malformed, declined, stopped -- does not.
@@ -206,17 +206,19 @@ async def test_a_registered_tool_with_a_reserved_name_keeps_the_default_and_says
 # --- the fixed, bounded array ---------------------------------------------------------
 
 
-async def test_the_array_is_the_lookup_and_the_wrapper_whatever_the_window_or_toolset_size():
+@pytest.mark.parametrize(('small_window', 'limit'), [(8192, 2048), (16384, 2457)])
+async def test_first_wire_tools_fit_the_small_window_and_are_still_lazy(small_window, limit):
     calls: list = []
     payloads = {}
-    for label, n, window in (("small", 30, 16_384), ("wide", 30, 1_000_000), ("many", 3000, 16_384)):
+    for label, n, window in (("small", 30, small_window), ("wide", 30, 1_000_000), ("many", 3000, small_window)):
         backend = _backend(_toolset(calls, n), mode="descriptions", n_ctx=window)
         await _run(backend, [_text_round()])
         payloads[label] = backend._client.payloads[0]["tools"]
         assert _names(backend._client.payloads[0]) == [LOOKUP, INVOKE]
-    assert payloads["small"] == payloads["wide"], "the window does not size it"
-    grown = len(json.dumps(payloads["many"])) - len(json.dumps(payloads["small"]))
-    assert abs(grown) < discovery.CATALOG_CHARS + 400, "a hundred times the tools grows it only up to the catalog's bound"
+    assert tbs.measure(payloads['small']) < tbs.measure(payloads['wide'])
+    assert tbs.measure(payloads['many']) <= limit
+    assert 'ext__moon_phase(date)' in payloads['small'][0]['function']['description']
+    assert 'ext__moon_phase(date, p0?, p1?)' in payloads['wide'][0]['function']['description']
     catalog = payloads["many"][0]["function"]["description"]
     listed = _catalog_entries(catalog)
     assert listed and set(listed) <= {f"custom_{i:04d}" for i in range(3000)} | {"ext__moon_phase"}

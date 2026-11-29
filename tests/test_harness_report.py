@@ -34,7 +34,10 @@ spec = importlib.util.spec_from_file_location("harness_report", script)
 report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
 with contextlib.redirect_stdout(io.StringIO()):
-    code = report.main(output)
+    if case == "production":
+        code = report.main(output)
+    else:
+        code = report.main(output, discovery_mode="default")
 rows = {row["window"]: row for row in json.loads(output.read_text())["context"]}
 print(json.dumps({"exit": code, "rows": rows}))
 '''
@@ -49,7 +52,16 @@ def _report(tmp_path, case):
     return outcome["exit"], {int(window): row for window, row in outcome["rows"].items()}
 
 
-def test_the_current_toolset_passes_with_the_8k_floor_exempt(tmp_path):
+def test_production_discovery_fits_the_small_window_targets(tmp_path):
+    code, rows = _report(tmp_path, 'production')
+    assert code == 0, rows
+    for window, limit in ((8192, 2048), (16384, 2457)):
+        row = rows[window]
+        assert row['contract'] == 'descriptions' and not row['floor_exempt'] and row['within_limit']
+        assert 0 < row['catalog_lines'] and 0 < row['deferred'] and row['schema_tokens_estimated'] <= limit
+
+
+def test_the_legacy_toolset_passes_with_the_8k_floor_exempt(tmp_path):
     code, rows = _report(tmp_path, "unchanged")
     assert code == 0, rows
     assert rows[8192]["floor_exempt"] and rows[8192]["within_limit"]

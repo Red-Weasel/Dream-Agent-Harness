@@ -415,6 +415,8 @@ class WorkspaceWindow(DreamWindow):
                         activity.get_style_context().add_class('in-turn')
                 elif state in ('Reconnect', 'Needs attention', 'Still running', 'waiting', 'held'):
                     activity.get_style_context().add_class('attention')
+                elif state == 'ready':
+                    activity.get_style_context().add_class('ready')     # DREAM-806: yellow, not the grey of Stopped
                 metadata.pack_start(detail, True, True, 0)
                 metadata.pack_end(activity, False, False, 0)
                 box.pack_start(title, False, False, 0)

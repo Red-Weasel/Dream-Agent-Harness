@@ -191,7 +191,7 @@ async def test_the_gate_starts_its_verifier_without_the_builders_conversation(tm
                                   emit=lambda event: shown.append(event))):
         await update_plan.handler({'gated': True, 'phases': [
             {'name': 'Totals', 'status': 'in_progress', 'acceptance': ['the last row sums each column']}]})
-        answer = json.loads((await plan_gate.handler({'phase': 'Totals', 'evidence': 'report.py'}))['content'][0]['text'])
+        answer = json.loads((await plan_gate.handler({'phase': 'Totals', 'evidence': 'report.py', 'files': []}))['content'][0]['text'])
     assert answer['verdict'] == 'PASS' and starts[0]['context'] == 'none'
     assert starts[0]['tools_off'] == ['edit'] and 'permission' not in starts[0]
 
@@ -273,7 +273,7 @@ async def test_agent_wait_and_plan_gate_say_which_runs_they_wait_for(tmp_path, m
     with bind_context(ToolContext(None, None, None, 'owner', workspace=workspace, session_agents=agents)):
         await update_plan.handler({'gated': True, 'phases': [
             {'name': 'Parser', 'status': 'in_progress', 'acceptance': ['it parses']}]})
-        gate = await plan_gate.handler({'phase': 'Parser', 'minutes': 0.01})
+        gate = await plan_gate.handler({'phase': 'Parser', 'files': [], 'minutes': 0.01})
         assert not gate.get('is_error'), gate
         run = starts[0]['run_id']
         assert [run] in asked                                    # the gate waits for its verifier, by id

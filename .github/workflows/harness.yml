@@ -136,10 +136,7 @@ jobs:
       - name: Install locked runtime
         run: uv sync --locked --extra dev
       - name: Measure deterministic harness fixtures
-        # The measurement is printed either way. Its size guard for small context windows has failed since
-        # October 2026: it is stricter than the suite's own budget test and runs outside the test setup. Until
-        # that guard is settled it is shown as failed here without failing the run.
-        continue-on-error: true
+        # DREAM-802: measure the default production discovery array, not the legacy floor.
         run: uv run --locked python scripts/harness_report.py
       - name: Build and inspect distribution
         run: |

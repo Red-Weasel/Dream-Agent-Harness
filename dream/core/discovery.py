@@ -68,6 +68,18 @@ DESCRIPTION_CHARS = 140       # one catalog or index description (one or two sen
 # 12,000 characters; the bound moved with them (from 9,600) so the same tools are listed as before.
 CATALOG_CHARS = 14400
 SIGNATURE_CHARS = 110        # one tool's argument list on its line; every required name is always shown
+COMPACT_DESCRIPTION_CHARS = 44  # small local windows: leave optional arguments in the lookup result
+
+
+def small_local_tool_budget(window: int) -> int | None:
+    """Estimated tokens for the complete tool array; do not reshape large-window catalogs."""
+    if window <= 8192:
+        return window // 4
+    if window <= 16384:
+        return max(2048, window * 15 // 100)
+    return None
+
+
 SKILL_INDEX_CHARS = 300      # all installed-skill index lines together
 LEARNED_INDEX_CHARS = 200     # all learned-skill index lines together
 LEARNED_LINE_CHARS = 200      # one learned-skill line (its slug leads, so a cut keeps the slug)
@@ -212,7 +224,7 @@ def entry_line(name: str, description: Any, limit: int = DESCRIPTION_CHARS) -> s
     return f"{name} — {desc}" if desc else str(name)
 
 
-def signature(fn: Any) -> str:
+def signature(fn: Any, *, compact: bool = False) -> str:
     """`(required, optional?)`: the tool's real argument names from its own schema, required ones first, optional ones
     ending in `?` (DREAM-706). A model that reads only the line then calls the tool with the right names. Required
     names are always all shown; optional ones stop at SIGNATURE_CHARS with `…` (the full definition has the rest)."""
@@ -224,7 +236,7 @@ def signature(fn: Any) -> str:
     shown = list(required)
     used = sum(len(name) + 2 for name in shown)
     optional = [name for name in names if name not in listed]
-    for index, name in enumerate(optional):
+    for name in optional if not compact else ():
         if used + len(name) + 3 > SIGNATURE_CHARS:
             shown.append("…")
             break
@@ -240,7 +252,7 @@ def line_name(line: Any) -> str:
     return str(line).split(" — ", 1)[0].split("(", 1)[0].strip()
 
 
-def catalog_line(schema: dict[str, Any]) -> str:
+def catalog_line(schema: dict[str, Any], *, compact: bool = False) -> str:
     """The tool's line in the catalog: its name with its arguments (`signature`), then its written one-liner
     (tool_one_liners), else one derived from its description.
 
@@ -248,7 +260,10 @@ def catalog_line(schema: dict[str, Any]) -> str:
     name at the start of the line, followed immediately by `(` or ` — ` (tests/test_argument_names_706.py). Changing
     that shape makes the engine return every catalog call as text; tell the engine side before it changes."""
     fn = schema["function"]
-    head = f"{fn['name']}{signature(fn)}"
+    head = f"{fn['name']}{signature(fn, compact=compact)}"
+    if compact:
+        return entry_line(head, ONE_LINERS.get(fn['name']) or fn.get('description') or 'See definition',
+                          COMPACT_DESCRIPTION_CHARS)
     if fn["name"] in ONE_LINERS:
         return f"{head} — {ONE_LINERS[fn['name']]}"
     return entry_line(head, fn.get("description"))
@@ -295,7 +310,7 @@ def is_entry(line: str) -> bool:
     return bool(line.strip()) and not line.lstrip().startswith("[")
 
 
-def lookup_schema(lines: Sequence[str], omitted: int) -> dict[str, Any]:
+def lookup_schema(lines: Sequence[str], omitted: int, *, compact: bool = False) -> dict[str, Any]:
     """The lookup tool, carrying the discovery guidance and the bounded catalog in its description, so both
     travel with the tool that acts on them and are part of the tools array any count is taken of. No `enum` of
     names: a name list grows with the toolset, and an unknown name is answered, not executed.
@@ -303,7 +318,8 @@ def lookup_schema(lines: Sequence[str], omitted: int) -> dict[str, Any]:
     Every line after `Available:` is one tool, `name — description` (or the name alone). The count of tools left
     out is NOT such a line: it is bracketed and has no dash, so neither a model nor a parser can take it for a
     tool called "12 more not listed"."""
-    text = _LOOKUP_GUIDANCE
+    text = (_LOOKUP_GUIDANCE.replace('required first, optional ones end in ?',
+                                     'required only; see the definition for options') if compact else _LOOKUP_GUIDANCE)
     if lines:
         text += "\nAvailable:\n" + "\n".join(lines)
     if omitted:
@@ -348,31 +364,44 @@ def _dumps(value: Any) -> str:
 
 
 def surface(schemas: Sequence[dict[str, Any]], *, controls: Sequence[dict[str, Any]] = (),
-            priority: Iterable[str] = (), max_chars: int = CATALOG_CHARS) -> Surface:
+            priority: Iterable[str] = (), max_chars: int = CATALOG_CHARS, token_budget: int | None = None,
+            extra_controls: Sequence[dict[str, Any]] = ()) -> Surface:
     """The description-mode tools array for `schemas` (the enabled, in-scope tools; each gets a catalog line
     while the bound allows) plus `controls` (schemas the loop cannot work without, sent whole and never dropped).
 
     `priority` names are given a line first; the listing itself follows the input order, so the same toolset
     always renders the same text. Every line comes from a schema in `schemas`: nothing is listed that is not
-    there. The result does not depend on a window."""
+    there. With a token budget, short lines are fitted against the complete tool array, including a
+    reservation for extra controls the caller adds later. Lookups and ordinary calls never change the array."""
     first = set(priority)
-    order = ([s for s in schemas if s["function"]["name"] in first]
-             + [s for s in schemas if s["function"]["name"] not in first])
-    chosen: set[str] = set()
+    compact = token_budget is not None
+    order = sorted(schemas, key=lambda s: (s['function']['name'] not in first,
+                                           compact and s['function']['name'] not in ONE_LINERS))
+    chosen: dict[str, str] = {}
     used = 0
-    for schema in order:
-        cost = len(catalog_line(schema)) + 1
-        if used + cost > max_chars:
-            continue
-        chosen.add(schema["function"]["name"])
-        used += cost
-    listed = [s for s in schemas if s["function"]["name"] in chosen]
-    lookup = lookup_schema([catalog_line(s) for s in listed], len(schemas) - len(listed))
     invoke = invoke_schema()
     kept_controls = [json.loads(_dumps(c)) for c in controls]
+    if compact:
+        # context_budget.estimate prices JSON UTF-8 bytes / 3.5, rounded up. Reserve the fixed array,
+        # the largest possible omission notice and the Available header; each line then adds only
+        # its JSON-escaped bytes and (at most) an escaped newline. No repeated array serialization.
+        floor = [lookup_schema([], len(schemas), compact=True), invoke, *kept_controls, *extra_controls]
+        remaining = int(token_budget * 3.5) - len(_dumps(floor).encode('utf-8')) - len(r'\nAvailable:\n')
+    for schema in order:
+        line = catalog_line(schema, compact=compact)
+        cost = len(line) + 1
+        byte_cost = len(_dumps(line).encode('utf-8')) if compact else 0  # quotes price the escaped newline
+        if used + cost > max_chars or (compact and byte_cost > remaining):
+            continue
+        chosen[schema['function']['name']] = line
+        used += cost
+        if compact:
+            remaining -= byte_cost
+    listed = tuple(s['function']['name'] for s in schemas if s['function']['name'] in chosen)
+    lookup = lookup_schema([chosen[name] for name in listed], len(schemas) - len(listed), compact=compact)
     return Surface(
         tools=(lookup, invoke, *kept_controls),
-        listed=tuple(s["function"]["name"] for s in listed),
+        listed=listed,
         omitted=len(schemas) - len(listed),
         components={"lookup_tool": _dumps(lookup), "invocation_tool": _dumps(invoke),
                     "control_tools": _dumps(kept_controls) if kept_controls else ""},

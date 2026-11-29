@@ -233,6 +233,25 @@ class _ProjectBotHost(BotHost):
         row = self.owner._by_bot(self.scope, bot.id)
         return self.owner._permission_for(row)
 
+    # DREAM-805 (the owner, 2026-11-29: four helpers of his own conversation stood at "Needs your OK" for a folder
+    # listing and a tool program, in Auto). A helper is not a Bot left to itself: it does a piece of the owner's
+    # own conversation's work, started by that conversation's model. Two rules made for Bots stopped it where
+    # Dream's own rules ask nothing in any mode:
+    def _bot_verdict(self, mode, name, args):
+        """A helper reads what the conversation that started it reads. A Bot's read outside its own folder asks
+        the owner; a helper's is decided by Dream's rules, as the main model's is. What is off limits stays off
+        limits, and a write outside its folder is still asked about."""
+        from . import policy
+        verdict = mode.refuse(name, args, mode.work())
+        if verdict is not None and verdict[0] == 'ask' and policy.capability(name) == policy.READONLY:
+            return None
+        return verdict
+
+    def _safety_preferences(self):
+        """Confirming an email send or a purchase stays. "Flag unexpected actions" asks afresh for every tool Dream
+        has not classified (a tool program among them): for a helper, Dream's rules at its permission decide."""
+        return {**super()._safety_preferences(), 'flag_unexpected_actions': False}
+
     async def message_bot(self, sender_id, receiver_id, text):
         from ..bots.host import MAIN_CONVERSATION
         if receiver_id != MAIN_CONVERSATION:

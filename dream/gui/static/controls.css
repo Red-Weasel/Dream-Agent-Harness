@@ -82,6 +82,11 @@
 .dc-dialog .dc-toolbar input,.dc-dialog .dc-toolbar select { margin:0; }
 .dc-counts { display:flex; gap:6px 12px; flex-wrap:wrap; margin:7px 0 12px; color:var(--dc-muted); font-size:11px; }
 .dc-counts b { color:var(--fg); font-weight:550; }
+.dc-dialog .dc-tool-group { margin:8px 0; border:1px solid var(--dc-line); border-radius:7px; }
+.dc-dialog .dc-tool-group > summary { padding:10px 12px; min-height:36px; overflow-wrap:anywhere; }
+.dc-tool-group > summary strong { font-weight:600; }
+.dc-tool-count { margin-inline-start:6px; color:var(--dc-muted); font-variant-numeric:tabular-nums; }
+.dc-tool-group-items { padding:0 12px; border-top:1px solid var(--dc-line); }
 .dc-extension { padding:13px 0; border-bottom:1px solid var(--dc-line); }
 .dc-extension:last-child { border:0; }
 .dc-extension h4 { overflow-wrap:anywhere; }

@@ -92,8 +92,8 @@ async def test_the_plan_is_shown_again_at_each_step_of_a_gate(tmp_path, monkeypa
         await update_plan.handler({"gated": True, "title": "CSV tool", "phases": [
             {"name": "Totals", "status": "in_progress", "acceptance": ["the last row sums each column"]},
             {"name": "Docs", "status": "pending", "acceptance": ["README says how"]}]})
-        first = json.loads((await plan_gate.handler({"phase": "Totals", "evidence": "report.py"}))["content"][0]["text"])
-        second = json.loads((await plan_gate.handler({"phase": "Totals", "evidence": "fixed"}))["content"][0]["text"])
+        first = json.loads((await plan_gate.handler({"phase": "Totals", "evidence": "report.py", "files": []}))["content"][0]["text"])
+        second = json.loads((await plan_gate.handler({"phase": "Totals", "evidence": "fixed", "files": []}))["content"][0]["text"])
     assert (first["verdict"], second["verdict"]) == ("FAIL", "PASS")
     plans = [event.data for event in shown if event.kind == "plan"]
     # saved; first check starts; its FAIL; second check starts; its PASS -- and the other phase's gate is untouched
@@ -102,11 +102,11 @@ async def test_the_plan_is_shown_again_at_each_step_of_a_gate(tmp_path, monkeypa
                and plan["phases"][0]["status"] == "in_progress" for plan in plans)
     assert plans[-1]["updated_at"] >= plans[0]["updated_at"]
     # the owner's /build off: the strip stops saying gated, and no phase keeps a gate
-    from dream.core import build_pipeline
+    from dream.core import build_pipeline, gate_evidence
     from dream.tools import project
     from types import SimpleNamespace
     plan_file = workspace / "PLAN.md"
-    build_pipeline.begin(plan_file, "Docs", "d" * 32, "Verifier")
+    build_pipeline.begin(plan_file, "Docs", "d" * 32, "Verifier", gate_evidence.capture(workspace, []))
     project.show_gates(SimpleNamespace(emit=shown.append), plan_file)
     assert shown[-1].data["gated"] is True and shown[-1].data["phases"][1]["gate"] == "checking"
     # a record that cannot be read (not even text) changes nothing on the strip and raises nothing
