@@ -1,7 +1,7 @@
 """Every browser gets Dream's whole interface (DREAM-798).
 
-A user ran Dream on another machine and opened the address it printed through a tunnel. He got the older bare
-page (a prompt box and a feed) and found by accident that adding `?companion=1` gave him Dream: the whole
+A user ran Dream on another machine and opened the address it printed through a tunnel. They got the older bare
+page (a prompt box and a feed) and found by accident that adding `?companion=1` gave them Dream: the whole
 interface was switched on only by a word the desktop window adds to its own address. The owner, 2026-11-28,
 on reading that: it is wrong.
 

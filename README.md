@@ -216,7 +216,7 @@ uv run --locked dream --serve --workspace /path/to/your/project
 
 `--serve` needs no terminal. It prints one address on a line of its own, like
 `http://127.0.0.1:PORT/#token=LONG-KEY`, and runs until you stop it. Open that whole address: the page is the
-same interface the desktop app shows. Dream listens on its own machine only. To use it from another computer,
+same interface the desktop app shows. Keep the address to yourself: the key in it is what lets a browser in. Dream listens on its own machine only. To use it from another computer,
 pin the port and forward it over SSH, then open the printed address on your computer:
 
 ```bash

@@ -45,7 +45,8 @@ What happens:
 1. Dream starts with no terminal needed and prints its address once, on a line of its own:
    `http://127.0.0.1:PORT/#token=LONG-KEY`. Nothing is read from the shell after that. (The start also prints
    a banner made for a terminal; the address line is the one to take.)
-2. Open the whole address in a browser. You get Dream's whole interface: Chat, Agents, Projects, Settings and
+2. Open the whole address in a browser. Keep it to yourself: whoever has the key can use this Dream, and
+   Dream can run commands on that machine. You get Dream's whole interface: Chat, Agents, Projects, Settings and
    the rest. The key after `#token=` leaves the address bar once the page has it; the tab keeps it for reloads.
 3. Dream runs until it is stopped with Ctrl-C or `kill`. Closing the browser tab does not stop it.
 
@@ -81,7 +82,8 @@ Then open the printed address on your computer, key and all. The `ssh` command h
 long as you use the page. Each start of Dream has a new key: after a restart, use the newly printed address.
 
 **Keeping it running, stopping it, starting it again.** Start it under whatever keeps a program alive on
-that machine: `tmux`, `nohup`, or a service. For example, from inside the cloned folder:
+that machine: `tmux`, `nohup`, or a service. Wherever Dream's output goes (a log file, a service's journal)
+holds the address and its key, so keep that readable by you only. For example, from inside the cloned folder:
 
 ```bash
 touch dream.log && chmod 600 dream.log     # the log will hold the address and its key: yours only
@@ -100,7 +102,7 @@ without it.
 Dream has been started again since (each start has a new key). Open the address the running Dream printed.
 
 **For an agent doing this setup.** Use `--serve`: plain `dream` and `dream --gui` expect a terminal and close
-as soon as their input ends, and say so. Check that the process is still running after it prints its address.
+as soon as their input ends (`dream --gui` says so as it closes). Check that the process is still running after it prints its address.
 Give the person the whole address including the key, and nobody else. Do not open the desktop app unless
 the person sits at that machine's Linux desktop: `uv run --locked dream desktop --check` only says whether the
 window's libraries are installed, not whether anybody can see a window there.
