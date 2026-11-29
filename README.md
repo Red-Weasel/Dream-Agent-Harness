@@ -187,6 +187,9 @@ not included.
 
 ## Get started
 
+**Short steps for your system, and a ready request to hand to your own AI agent:
+[set up Dream on Linux, Windows or a Mac](docs/public/setup.md).**
+
 Dream needs **Python 3.12+** and **uv**. The desktop app targets **Linux** with GTK 3, VTE and WebKitGTK 4.1;
 the terminal version does not need that desktop stack.
 
@@ -224,7 +227,8 @@ ssh -N -L 8765:127.0.0.1:8765 you@that-machine                                  
 **If you are an agent setting Dream up for someone:** start it with `--serve` (plain `dream` and `dream --gui`
 expect a terminal and close when their input ends), keep that process running, and give the person the whole
 printed address, including everything after `#`: the key in it is what lets a browser in, so pass it to them
-only. [The guide](docs/public/getting-started.md#in-a-browser-without-the-desktop-app) has the full steps.
+only. [The guide](docs/public/getting-started.md#in-a-browser-without-the-desktop-app) has the full steps,
+and [the setup page](docs/public/setup.md#hand-it-to-your-agent) has a request you can paste to an agent.
 
 ### Local models with the MachX engine
 

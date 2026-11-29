@@ -1259,7 +1259,7 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             # One line, no wrap — the panel stays tidy at typical widths.
             notes.append(f"last time · {last[:84] + '…' if len(last) > 84 else last}")
         if eng.tool_warnings:
-            notes.append(f"⚠ {len(eng.tool_warnings)} custom tool(s) failed to load (see logs)")
+            notes.append(f"⚠ {len(eng.tool_warnings)} tool source(s) not loaded (named below)")
         warning = getattr(eng, "memory_unavailable", "")
         if warning:
             rows = [row for row in rows if row[0] not in ("memory", "recall")]
@@ -1268,6 +1268,10 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
                 self.bus.publish(Event("system", warning))
                 self._memory_notice_session = eng.session_id
         self.renderer.welcome(rows, notes)
+        # DREAM-798: the banner said "see logs" and there was no log. Each one is named, with its own reason
+        # (a tool that ships in Dream's custom folder waits for the owner's review before it is imported).
+        for warning in eng.tool_warnings[:8]:
+            self.renderer.system(f"not loaded · {str(warning)[:240]}")
 
     async def run_autonomous(self, goal: str, max_iterations: int | None = None, *,
                              resume_run_id: str | None = None, resume_note: str | None = None,
@@ -1324,8 +1328,25 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             # pass or an interactive prompt after its result or startup failure.
             await self._shutdown(allow_consolidation=False)
 
+    def _announce_serving(self) -> bool:
+        """--serve (DREAM-798): plain lines, never wrapped, the last thing printed at start, for whoever (or
+        whatever) started Dream to pass on. False when there is no page to serve."""
+        if self.studio is None:
+            print("Dream is not serving its interface (" + (getattr(self, "_studio_error", "") or "it did not start")
+                  + "). If the port is taken, set DREAM_GUI_PORT to a free one, or leave it unset and Dream "
+                  "picks one. Dream is closing.", flush=True)
+            return False
+        print("Dream is serving its interface. Open this address in a browser, key and all:\n"
+              f"{self.studio.url}\n"
+              "This shell is not read (the commands named above are for a terminal). Stop Dream with Ctrl-C or kill.",
+              flush=True)
+        return True
+
     async def run(self) -> None:
         await self.start()
+        if getattr(self, "serve", False) and not self._announce_serving():
+            await self._shutdown(allow_consolidation=False)
+            raise SystemExit(1)
         from ..desktop import close_intent
         try:
             # DREAM-687: the desktop window's close reaches this session without Studio, with the owner's answer.
@@ -2372,12 +2393,8 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             # Printed once, never handed to a browser: the URL carries the session token,
             # which a browser's history and sync would keep (DREAM-187).
             self.renderer.system(f"Dream Studio → {url}")
-            if getattr(self, "serve", False):
-                # DREAM-798: plain lines, never wrapped, for whoever (or whatever) started Dream to pass on.
-                print("Dream is serving its interface. Open this address in a browser, key and all:\n"
-                      f"{url}\n"
-                      "This shell is not read. Stop Dream with Ctrl-C or kill.", flush=True)
         except Exception as e:
+            self._studio_error = f"{type(e).__name__}: {e}"
             set_studio(None)
             studio, self.studio = self.studio, None
             if studio is not None:

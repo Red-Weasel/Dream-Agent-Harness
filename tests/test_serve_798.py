@@ -82,13 +82,37 @@ async def test_the_address_is_printed_on_a_line_of_its_own(app_factory, monkeypa
     app.serve = True
     app.engine = SimpleNamespace(session_id="s", model="scripted", effort=None)
     url = "http://127.0.0.1:1234/#token=secret"
-    monkeypatch.setattr(server, "StudioServer", Mock(return_value=SimpleNamespace(start=AsyncMock(return_value=url),
-                                                                                    stop=AsyncMock())))
+    monkeypatch.setattr(server, "StudioServer", Mock(return_value=SimpleNamespace(
+        start=AsyncMock(return_value=url), stop=AsyncMock(), url=url)))
     monkeypatch.setattr(context, "_STUDIO", None)
     await app._start_studio()
+    assert app._announce_serving() is True
     lines = capsys.readouterr().out.splitlines()
     assert url in lines, "unwrapped, for whoever started Dream to pass on"
     assert any("Stop Dream with Ctrl-C or kill" in line for line in lines)
+
+
+@pytest.mark.asyncio
+async def test_a_port_that_is_taken_is_said_and_dream_does_not_close_as_if_all_were_well(app_factory, monkeypatch, capsys):
+    """Found by an agent's trial setup: with its port in use, `--serve` printed an error among the rest, read
+    end-of-input and closed with exit 0."""
+    from dream.gui import server
+    from dream.tools import context
+
+    app = app_factory(gui=True)
+    app.serve = True
+    app.engine = SimpleNamespace(session_id="s", model="scripted", effort=None)
+    monkeypatch.setattr(server, "StudioServer", Mock(return_value=SimpleNamespace(
+        start=AsyncMock(side_effect=OSError(98, "address already in use")), stop=AsyncMock())))
+    monkeypatch.setattr(context, "_STUDIO", None)
+    await app._start_studio()
+    app.start, app._shutdown = AsyncMock(), AsyncMock()
+    with pytest.raises(SystemExit) as stopped:
+        await app.run()
+    assert stopped.value.code == 1
+    said = capsys.readouterr().out
+    assert "Dream is not serving its interface" in said and "address already in use" in said
+    assert "DREAM_GUI_PORT" in said
 
 
 def test_serve_turns_the_browser_page_on_and_tells_the_app(monkeypatch):

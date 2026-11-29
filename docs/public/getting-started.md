@@ -1,5 +1,8 @@
 # Installation and providers
 
+For short steps by system (Linux, Windows, Mac) and a request to hand to an AI agent, see
+[Set up Dream](setup.md).
+
 Install Python 3.12+ and uv, clone the repository, then run:
 
 ```bash
@@ -37,16 +40,24 @@ uv run --locked dream --serve --workspace /path/to/your/project
 What happens:
 
 1. Dream starts with no terminal needed and prints its address on a line of its own:
-   `http://127.0.0.1:PORT/#token=LONG-KEY`. Nothing is read from the shell after that.
+   `http://127.0.0.1:PORT/#token=LONG-KEY`. Nothing is read from the shell after that. (The start also prints
+   a banner, and may print warnings from the libraries it uses; the address line is the one to take.)
 2. Open the whole address in a browser. You get Dream's whole interface: Chat, Agents, Projects, Settings and
    the rest. The key after `#token=` leaves the address bar once the page has it; the tab keeps it for reloads.
 3. Dream runs until it is stopped with Ctrl-C or `kill`. Closing the browser tab does not stop it.
 
 Options that matter here:
 
+- `--workspace FOLDER` is your project. Any folder works, an empty one too. Dream puts a small instructions
+  file there (`DREAM.md`, with `AGENTS.md` and `CLAUDE.md` pointing to it). Dream's own data (conversations,
+  memories, settings) stays in `data/`, `memory/` and `var/` inside the folder you cloned.
 - `--provider NAME` and `--model NAME` choose the engine at the start (see the table above); the page can
-  change them later. Sign in to a provider with its own tool on the machine that runs Dream.
-- `DREAM_GUI_PORT=8765` pins the port (otherwise a free one is picked each time).
+  change them later. With no `--provider`, Dream starts on Claude and runs the `claude` program on that
+  machine. Sign in to a provider with its own tool on the machine that runs Dream.
+- `DREAM_GUI_PORT=8765` pins the port (otherwise a free one is picked each time). If that port is taken,
+  Dream says so and stops with an error: pick another number.
+- `--no-consolidate` skips the optional memory summary when Dream stops. Without a terminal it is skipped
+  anyway, because nobody can answer the question.
 - `--mode ask|accept-edits|auto|plan` sets how much Dream asks before it acts. Questions it would ask in a
   terminal are asked in the page; with no page open, nobody can answer and the answer is no.
 
@@ -58,7 +69,8 @@ DREAM_GUI_PORT=8765 uv run --locked dream --serve --workspace /path/to/your/proj
 ssh -N -L 8765:127.0.0.1:8765 you@that-machine                                          # on your computer
 ```
 
-Then open the printed address on your computer, key and all.
+Then open the printed address on your computer, key and all. The `ssh` command has to stay running for as
+long as you use the page. Each start of Dream has a new key: after a restart, use the newly printed address.
 
 **Keeping it running.** Start it under whatever keeps a program alive on that machine: `tmux`, `nohup`, or a
 service. For example:
@@ -73,8 +85,9 @@ Dream has been started again since (each start has a new key). Open the address 
 
 **For an agent doing this setup.** Use `--serve`: plain `dream` and `dream --gui` expect a terminal and close
 as soon as their input ends, and say so. Check that the process is still running after it prints its address.
-Give the person the whole address including the key, and nobody else. Do not try to open the desktop app on a
-machine without a Linux desktop session; `uv run --locked dream desktop --check` says whether it can run.
+Give the person the whole address including the key, and nobody else. Do not open the desktop app unless
+the person sits at that machine's Linux desktop: `uv run --locked dream desktop --check` only says whether the
+window's libraries are installed, not whether anybody can see a window there.
 
 ## Linux desktop
 
