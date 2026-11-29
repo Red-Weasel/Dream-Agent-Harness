@@ -121,8 +121,8 @@ def a_panel(session_helpers, own=()):
 @pytest.mark.asyncio
 async def test_the_panel_lists_the_helpers_the_main_model_started():
     started_by_the_model = [
-        {"run_id": "r1", "session_id": "s", "name": "Dream tool inventory audit", "state": "waiting_for_approval"},
-        {"run_id": "r2", "session_id": "s", "name": "Pocock skill evaluation", "state": "running"},
+        {"run_id": "r1", "session_id": "s", "name": "Docs audit", "state": "waiting_for_approval"},
+        {"run_id": "r2", "session_id": "s", "name": "Style review", "state": "running"},
         {"run_id": "r9", "session_id": "another conversation", "name": "not this one", "state": "running"},
         {"run_id": "own", "session_id": "s", "name": "started from the panel", "state": "running"}]
     panel, asked = a_panel(started_by_the_model, own=[{"run_id": "own", "session_id": "s", "state": "running"}])
@@ -144,7 +144,7 @@ async def test_the_panel_still_shows_its_own_list_when_the_helpers_cannot_be_rea
 @pytest.mark.asyncio
 async def test_a_look_that_fails_for_a_moment_does_not_blank_the_list():
     """The owner saw the panel flash between its helpers and "No agents yet"."""
-    helper = {"run_id": "r1", "session_id": "s", "name": "Dream tool inventory audit", "state": "running"}
+    helper = {"run_id": "r1", "session_id": "s", "name": "Docs audit", "state": "running"}
     panel, _ = a_panel([helper])
     assert [row["run_id"] for row in await panel._other_helpers("s")] == ["r1"]
 
@@ -158,7 +158,7 @@ async def test_a_look_that_fails_for_a_moment_does_not_blank_the_list():
 @pytest.mark.asyncio
 async def test_the_answer_to_an_action_never_waits_on_a_look():
     """A Stop pressed in the panel is answered with the list as last read; it does not ask the session again."""
-    helper = {"run_id": "r1", "session_id": "s", "name": "Dream tool inventory audit", "state": "running"}
+    helper = {"run_id": "r1", "session_id": "s", "name": "Docs audit", "state": "running"}
     panel, asked = a_panel([helper])
     assert await panel._other_helpers("s", look=False) == [], "nothing read yet, nothing shown, nothing asked"
     assert asked == []

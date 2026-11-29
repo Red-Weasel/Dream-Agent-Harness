@@ -15,7 +15,7 @@ from dream.gui.server import StudioServer
 
 pytestmark = pytest.mark.asyncio
 SESSION = "helpers-steady"
-HELPER = {"run_id": "r1", "session_id": SESSION, "name": "Dream tool inventory audit", "provider": "anthropic",
+HELPER = {"run_id": "r1", "session_id": SESSION, "name": "Docs audit", "provider": "anthropic",
           "model": "claude-fixture", "state": "waiting_for_approval", "prompt": "List the tools.", "tool_count": 3,
           "permission": "plan", "revision": 1, "result": "", "error": "",
           "events": [{"id": "e1", "t": "approval", "state": "pending", "tool": "List a folder",
@@ -54,7 +54,7 @@ async def test_a_helper_the_main_model_started_is_listed_without_a_break_and_can
     await page.evaluate("window.DreamToolsDock.open('agents', {run: 'r1'})")       # what the helper's chip does
     row = page.locator(".ct-roster-row")
     await expect(row).to_have_count(1)
-    await expect(row.locator("strong")).to_have_text("Dream tool inventory audit")
+    await expect(row.locator("strong")).to_have_text("Docs audit")
     await expect(row.locator(".ct-roster-status")).to_have_text("Needs your OK")
     # Watch the list from now on: any moment it is empty, or says there are no agents, is recorded.
     await page.evaluate("""() => {
