@@ -1454,7 +1454,7 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
                         self.renderer.system("interrupted — Ctrl-D or /quit to exit")
                     except EOFError:  # Ctrl-D — the real exit
                         close_intent.adopt(self)             # DREAM-687: with the window's answer, if it gave one
-                        if (self.studio is not None and not getattr(self, "serve", False)
+                        if (getattr(self, "studio", None) is not None and not getattr(self, "serve", False)
                                 and not getattr(self, "_window_close", False) and not sys.stdin.isatty()):
                             # DREAM-798: started without a terminal (by an agent, a service, nohup), the prompt
                             # reads end-of-input at once. Say why Dream is closing and what stays up instead.

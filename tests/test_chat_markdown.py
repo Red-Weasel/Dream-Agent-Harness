@@ -207,7 +207,7 @@ async def test_the_plain_browser_page_gets_the_same_markdown(chat, desktop):
     """The browser page keeps its own layout (spec default 2) and gains the new markdown."""
     srv, page, _, _ = chat
     if not desktop:
-        await page.goto(srv.url)
+        await page.goto(srv.url.replace('/#', '/?companion=0#'))
         await expect(page.locator('#stat')).to_have_text('live')
     body = await say(srv, page, '1. one\n2. two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n\n~~old~~\n\n```js\nlet x = 1;\n```')
     await expect(body.locator('ol > li')).to_have_count(2)
