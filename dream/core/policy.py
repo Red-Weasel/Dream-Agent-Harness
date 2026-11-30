@@ -544,6 +544,27 @@ def _paths(tool_input: dict[str, Any], workspace: Path) -> list[Path]:
     return out
 
 
+def _copy_written(tool_input: dict[str, Any], workspace: Path) -> dict[str, Any]:
+    """DREAM-813: what a ``copy_files`` call writes. A plain copy only READS its source, and reading is free in every
+    mode (read_file never asks), so a source outside the workspace is not a write outside it: a file copied from
+    /tmp into the project is judged like any other write inside the project. Destinations always count; so does
+    the source of a move (a move deletes it), and a source that cannot be resolved (never treated as inside)."""
+    files = tool_input.get("files")
+    if not isinstance(files, list):
+        return tool_input
+    kept = []
+    for entry in files:
+        if isinstance(entry, dict) and not entry.get("move") and isinstance(entry.get("src"), str):
+            try:
+                (workspace / Path(entry["src"]).expanduser()).resolve()
+            except (OSError, ValueError, RuntimeError):
+                kept.append(entry)
+                continue
+            entry = {k: v for k, v in entry.items() if k != "src"}
+        kept.append(entry)
+    return {**tool_input, "files": kept}
+
+
 def _bundled_skill_copy(tool_input: dict[str, Any], workspace: Path) -> bool:
     """A ``copy_files`` call whose every source is a FILE inside an installed curated skill root (Dream's own
     ``skills/<name>/`` trees, compared by real path so a symlink out of one does not count) and whose every destination
@@ -1353,7 +1374,8 @@ def decide(
             return 'allow', 'agent inherits the current plan-mode permission ceiling'
 
     if cap == WRITE:
-        paths = _paths(tool_input, workspace)
+        paths = _paths(_copy_written(tool_input, workspace) if _short(tool_name) == "copy_files" else tool_input,
+                       workspace)
         outside = [p for p in paths if not p.is_relative_to(workspace)]
         if mode == "plan":
             return "deny", "plan mode — no changes"
@@ -1363,7 +1385,7 @@ def decide(
             return ("allow", "contained script") if mode in ("accept-edits", "auto") else ("ask", "workspace script")
         if scoped and execution_scope.red_team and not execution_scope.allows_deletion(paths):
             return "deny", "outside workspace execution scope: red-team writes require an explicit target"
-        if outside and _short(tool_name) == "copy_files" and _bundled_skill_copy(tool_input, workspace):
+        if _short(tool_name) == "copy_files" and _bundled_skill_copy(tool_input, workspace):
             # DREAM-102: a curated skill's bundled file coming into the project is a workspace write, not an outside one
             return ("allow", "bundled skill file into the workspace") if mode in ("accept-edits", "auto") else ("ask", "write in workspace")
         if outside:

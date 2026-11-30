@@ -90,8 +90,8 @@ class SteeringInbox:
                 return self._notice(previous)
             if not self.open:
                 raise ValueError('Steering is closed for this turn. Your draft was not queued; send it when ready.')
-            if len(self.receipts) >= 32:
-                raise ValueError('This turn already has 32 steering receipts.')
+            # DREAM-813: no count limit. A turn's 32-receipt cap was filled by Dream's own helper reports (30 of 32
+            # in a long helper-heavy turn on 2026-11-29) and then refused the owner's own message.
             receipt = {'id': identifier, 'text': text, 'status': 'pending', 'user_turn_id': None,
                        # Dream's own note says so in every notice, so the chat pane never shows it as the owner's.
                        **({'origin': origin} if origin else {})}

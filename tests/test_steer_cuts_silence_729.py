@@ -198,7 +198,7 @@ async def test_a_provider_that_takes_a_request_and_sends_nothing_is_asked_again_
     await asyncio.wait_for(run(b, events), 10)
     assert b._client.attempts == 2 and b._client.never[0].left          # the dead request was let go, and asked again
     said = [e.data for e in events if e.kind == "system"]
-    assert any("Codex did not answer" in text and "sent nothing for 0.3 s" in text and "trying again" in text for text in said)
+    assert any("Codex did not answer" in text and "sent nothing for 0.3 s" in text and ", retry " in text for text in said)
     assert [e.data for e in events if e.kind == "assistant_done"] == ["here is the answer"]
     assert [e.data.get("is_error") for e in events if e.kind == "result"] == [False]
 

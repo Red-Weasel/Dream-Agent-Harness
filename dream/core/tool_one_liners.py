@@ -114,7 +114,7 @@ ONE_LINERS: dict[str, str] = {
     'save_screenshot': 'screenshot the hidden preview and save to disk or memory',
     'screenshot_user_view': "screenshot the USER's open Studio panel as they see it",
     'search_plugins': 'search installed plugins by name and description',
-    'search_skills': 'search installed skills by name and description',
+    'search_skills': 'legacy lookup; prefer skill_find',
     'view_image': 'inspect 1-6 images/screenshots for layout, appearance, charts and errors',
     'session_inbox': 'read task receipts and handoffs from linked terminals',
     'session_list': 'show who you are on DeepSleep and which terminals you link to',

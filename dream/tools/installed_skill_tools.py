@@ -31,7 +31,7 @@ _NOTES: list[str] = []   # intended aliases (a plugin copy of a built-in's name)
 
 # A search that matches nearly everything is not a search; cap what one call returns
 # so a vague query cannot dump the whole index back into context.
-_FIND_LIMIT = 25
+FIND_LIMIT = 25
 
 
 def installed(refresh: bool = False) -> list[loader.FileSkill]:
@@ -181,24 +181,39 @@ def _app_hits(query: str) -> list:
 
 async def _app_read(registry, skill, path: str | None = None) -> dict[str, Any]:
     """Hand one of an app's skills (or one of its files) to the model: allowed by the owner, verified as read."""
+    from dataclasses import replace
     from .. import mcp_skills
-    if not registry.allowed(skill):
+    protected, grant = registry.remembered(skill)
+    using_cached_yes = grant is None and not protected and skill.remote and registry.allowed(skill)
+    if grant is None and (protected or not registry.allowed(skill)):
         # A remote app's skill: the owner is asked about THIS skill, here, by the session that wants it. His
         # yes is never read out of an approval of anything else, and where nobody can be asked there is none.
         ask = getattr(bound_context() or ctx(), 'ask_app_skill', None)
-        answer = await ask(skill) if callable(ask) and registry.asks else None
+        prompt_skill = skill if protected or skill.persistent_identity is None else replace(skill, persistent_identity=None)
+        answer = await ask(prompt_skill) if callable(ask) and registry.asks else None
         if answer is None:
             return err(mcp_skills.NOT_ALLOWED.format(name=skill.full_name, app=skill.app,
                                                      why="nobody can be asked in this run"))
         if not answer:
             return err(mcp_skills.NOT_ALLOWED.format(name=skill.full_name, app=skill.app, why="he said no"))
-        registry.allow(skill)
+        if not protected:
+            registry.allow(skill)
     try:
         text = await (registry.open(skill) if path is None else registry.read(skill, path))
     except mcp_skills.SkillRefused as refused:
         what = f"Skill '{skill.full_name}'" if path is None else f"'{path}' of skill '{skill.full_name}'"
         return err(f"{what} was not opened: {refused}.")
+    # No positive cache, and do not release fetched bytes if revocation (or replacement) won the race.
+    if ((grant is not None and registry.remembered(skill)[1] != grant)
+            or (using_cached_yes and registry.remembered(skill)[0])):
+        return err(f"Skill '{skill.full_name}' was not opened: its approval changed while reading. "
+                   "Ask the owner before reading it again.")
     return ok(text)
+
+
+async def find_file_skills(query: str) -> list[loader.FileSkill]:
+    """One enabled, session-scoped matcher for both search entry points."""
+    return await in_thread(loader.find, model_skills(), query)
 
 
 _FIND_SCHEMA = {
@@ -224,7 +239,7 @@ _FIND_SCHEMA = {
 )
 async def skill_find(args: dict[str, Any]) -> dict[str, Any]:
     query = str(args.get("query") or "")
-    hits = await in_thread(loader.find, model_skills(), query)
+    hits = await find_file_skills(query)
     capability_note = ''
     context = bound_context()
     lookup = getattr(context, 'capability_lookup', None)
@@ -241,14 +256,14 @@ async def skill_find(args: dict[str, Any]) -> dict[str, Any]:
     app_note = ''
     if app_hits:
         app_note = ("\nSkills shipped by connected apps (skill_open the full app:skill name):\n"
-                    + "\n".join(f"• {s.index_line}  [app: {s.app}]" for s in app_hits[:_FIND_LIMIT])
-                    + ("" if len(app_hits) <= _FIND_LIMIT else f"\n…and {len(app_hits) - _FIND_LIMIT} more — narrow the query."))
+                    + "\n".join(f"• {s.index_line}  [app: {s.app}]" for s in app_hits[:FIND_LIMIT])
+                    + ("" if len(app_hits) <= FIND_LIMIT else f"\n…and {len(app_hits) - FIND_LIMIT} more — narrow the query."))
     if not hits:
         return ok((f"No installed skill matches '{query}'." if app_hits else f"No enabled skill matches '{query}'.")
                   + app_note + capability_note)
-    shown = hits[:_FIND_LIMIT]
+    shown = hits[:FIND_LIMIT]
     body = "\n".join(f"• {s.index_line}  [{s.source}]" for s in shown)
-    more = "" if len(hits) <= _FIND_LIMIT else f"\n…and {len(hits) - _FIND_LIMIT} more — narrow the query."
+    more = "" if len(hits) <= FIND_LIMIT else f"\n…and {len(hits) - FIND_LIMIT} more — narrow the query."
     return ok(f"{len(hits)} installed skill(s) — skill_open a name for the full text:\n{body}{more}" + app_note + capability_note)
 
 

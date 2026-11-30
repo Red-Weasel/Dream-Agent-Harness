@@ -1,0 +1,7 @@
+{
+  "format": "dream-skill/v1",
+  "name": "pickup",
+  "version": "1.0.0",
+  "portable": true,
+  "capabilities": ["list_dir", "read_file"]
+}

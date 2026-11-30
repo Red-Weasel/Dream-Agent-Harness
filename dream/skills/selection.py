@@ -100,6 +100,11 @@ _DRAW_ACTION = (r'(?:continue\s+)?(?:(?:draw(?:ing)?|paint(?:ing)?|repaint(?:ing
                 r'(?:(?:my|our|this|the|an?|existing|saved|current|unfinished)\s+){0,4}'
                 r'(?:' + _ART_OBJECT + r'|(?:highlights|shadows|edges|colors)\b[^.!?\n]{0,50}'
                 + _ART_OBJECT + r'))')
+_REQUEST_START = r'^\s*(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?'
+_HANDOFF_WRITE = r'(?:write|create|save|prepare|leave)\s+(?:a\s+|the\s+)?handoff\b'
+_HANDOFF_SEND = r'\bhand\s+(?:this|it|the)(?:\s+(?:work|session|conversation|task|chat))?\s+(?:off|over)\b'
+_HANDOFF_REQUEST = re.compile(_REQUEST_START + '(?:' + _HANDOFF_WRITE + '|' + _HANDOFF_SEND + ')', re.I)
+
 _RULES = {
     'computer-use': (
         r'\b(?:use|operate|control)\b.{0,25}\b(?:browser|desktop)\b.{0,30}\b(?:to|interface|app)\b',
@@ -184,8 +189,13 @@ _RULES = {
         r"|i'?ve\s+been\s+wondering\s+(?:whether|if))\b",
     ),
     'handoff': (
+        _REQUEST_START + _HANDOFF_WRITE,
         r'\bhand-?\s?off\b.{0,60}\b(?:session|conversation|agent|model|chat|context)\b|\b(?:session|conversation|agent|chat)\b.{0,60}\bhand-?\s?off\b',
-        r'\bhand\s+(?:this|it|the)(?:\s+(?:work|session|conversation|task|chat))?\s+(?:off|over)\b',
+        _HANDOFF_SEND,
+    ),
+    'pickup': (
+        _REQUEST_START + r'(?:continue|resume|pick\s+up)\s+(?:the\s+work\s+)?(?:from\s+)?'
+        r'(?:the\s+|a\s+|this\s+|my\s+|our\s+)?(?:(?:last|latest|saved)\s+)?handoff\b',
     ),
     'verifying': (
         r'\b(?:verify|verification|validate|sanity.check|acceptance check|regression|recover|recovery|stuck|blocked|retry|interrupted|resume task)\b',
@@ -240,7 +250,7 @@ _ACTION_PATTERN_INDEX = {
     'computer-use': (0, 1, 2, 3, 4), 'coding': (2,), 'research': (0, 2),
     'writing': (0,), 'documents': (1,), 'data-analysis': (1,), 'media': (1,),
     'library': (1,), 'verifying': (1,), 'brainstorming': (0,), 'debugging': (0, 1),
-    'gated-build': (0,), 'frontend-design': (0,), 'grill-me': (0, 1, 2), 'blindspot-pass': (0,), 'diff-quiz': (0,), 'thinking-out-loud': (0, 1, 2), 'handoff': (0, 1), 'understand': (0, 1, 2),
+    'gated-build': (0,), 'frontend-design': (0,), 'grill-me': (0, 1, 2), 'blindspot-pass': (0,), 'diff-quiz': (0,), 'thinking-out-loud': (0, 1, 2), 'handoff': (0, 1, 2), 'pickup': (0,), 'understand': (0, 1, 2),
     'understand-dashboard': (0, 1, 2), 'understand-domain': (0, 1),
 }
 # A selected workflow that contradicts another drops it unless the user named it: grill-me asks every open decision
@@ -406,17 +416,18 @@ def select_for_task(prompt: str, skills: Iterable[loader.FileSkill] | None = Non
                     discovery_mode: object = None) -> TaskGuidance:
     """Choose at most two relevant workflows; explicit names outrank task matches.
 
-    Only shipped curated packages match implicitly. Opted-in external packages
-    can be selected by exact $name or 'Use the NAME skill', including the desktop
+    Only shipped curated packages and their private handoff/pickup copies match implicitly.
+    Opted-in external packages can be selected by exact $name or 'Use the NAME skill', including the desktop
     picker syntax. The caller supplies the raw current request, not tool output.
     `used`: the tool names this session has already called (Engine.tools_used), raw or
     as the SDK path's `mcp__dream__<name>`; in Blender work frontend-design needs a
     web-page word (DREAM-120).
 
     DREAM-258: description mode leaves general discovery to skill_find / skill_open.
-    DREAM-339 adds only the short owner-requested go, blindspot-pass, diff-quiz and
-    interview-me workflows here. Ordinary requests still load no workflow body.
-    Every other mode, an unknown value included, selects exactly as before.
+    DREAM-339 adds the short owner-requested go, blindspot-pass, diff-quiz and
+    interview-me workflows here. DREAM-807 also routes clear handoff/pickup requests.
+    Ordinary requests still load no workflow body.
+    Other modes also consider general task matches.
 
     Which mode (correction 1): `discovery_mode` when the caller hands one, else the mode the PROCESS STARTED in
     (discovery.startup), the same frozen value the system prompt and a backend built without a mode follow.
@@ -444,7 +455,14 @@ def select_for_task(prompt: str, skills: Iterable[loader.FileSkill] | None = Non
     }
     if _PATTERNS['grill-me'][0].search(positive):
         requested_small.add('grill-me')
-    if descriptions and not requested_small:
+    picking_up = (_PATTERNS['pickup'][0].search(positive) is not None
+                  or _explicit_position(prompt, 'pickup') not in (None, -1))
+    requested = set(requested_small)
+    if picking_up:
+        requested.add('pickup')
+    if _HANDOFF_REQUEST.search(positive) or _explicit_position(prompt, 'handoff') not in (None, -1):
+        requested.add('handoff')
+    if descriptions and not requested:
         return TaskGuidance()
     if skills is None:
         from ..tools.installed_skill_tools import installed
@@ -455,7 +473,7 @@ def select_for_task(prompt: str, skills: Iterable[loader.FileSkill] | None = Non
                     or bool(_BLENDER_WORDS.search(positive)))
     candidates = []
     for skill in skills:
-        if descriptions and skill.name not in requested_small:
+        if descriptions and skill.name not in requested:
             continue
         # Automatic guidance must not load procedures reserved for an owner's
         # explicit /skill invocation, including inventories supplied by bots.
@@ -471,8 +489,14 @@ def select_for_task(prompt: str, skills: Iterable[loader.FileSkill] | None = Non
         excluded = re.search(rf"\b(?:without|avoid|skip)\s+(?:the\s+)?\$?{re.escape(skill.name)}\s+skill\b", prompt, re.I)
         if explicit == -1 or (explicit is None and excluded):
             continue
+        # The paste line is a read request, not permission to write a second handoff.
+        if explicit is None and skill.name == 'handoff' and picking_up:
+            continue
         text = prompt if skill.name in _WHOLE_PROMPT else positive
-        found = [pattern.search(text) for pattern in _PATTERNS.get(skill.name, ())] if skill.curated else []
+        found = ([pattern.search(text) for pattern in _PATTERNS.get(skill.name, ())]
+                 if skill.curated or skill.continuity_override else [])
+        if skill.name == 'handoff' and (descriptions or skill.continuity_override) and not _HANDOFF_REQUEST.search(text):
+            found = []
         matches = [bool(match) for match in found]
         acted = bool(matches) and any(matches[index] for index in _ACTION_PATTERN_INDEX.get(skill.name, ()))
         score = sum(matches) + 4 * acted if matches else 0

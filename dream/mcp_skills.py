@@ -25,7 +25,9 @@ What Dream does with one, and why:
   and runs as himself; its skills add nothing to what it can already do, and open without a question.
 - **What enters the model's context says where it came from**: the app's name, and that the app wrote it.
 
-Nothing here writes anything to disk: not a skill, not an approval.
+This process writes no grants or skill files. For eligible remote skills, DREAM-808 can read an exact
+approval from an independent Linux administrator. On a provisioned host those skills ask per read if not
+remembered; on an unprovisioned host ordinary conversation approvals remain in use.
 """
 from __future__ import annotations
 
@@ -38,6 +40,8 @@ import re
 import weakref
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
+
+from . import mcp_skill_approvals as approvals
 
 EXTENSION = "io.modelcontextprotocol/skills"
 # Per app. The extension sets no number; Claude Code lists at most 100 skills per server, and a listing is paid
@@ -70,6 +74,15 @@ class AppSkill:
     files: tuple[tuple[str, str, int], ...] | None  # (uri, digest, size) from the manifest; None when "dynamic"
     remote: bool
     identity: str               # what the connection IS (its name and where it points), for approvals
+    persistent_identity: tuple[str, str] | None = None  # endpoint and exact configured identity for DREAM-808
+
+    @property
+    def approval_key(self) -> approvals.ExactSkill | None:
+        version = self.fingerprint
+        if self.remote and self.persistent_identity is not None and version is not None:
+            endpoint, connection = self.persistent_identity
+            return approvals.ExactSkill(self.app, endpoint, connection, self.name, version)
+        return None
 
     @property
     def full_name(self) -> str:
@@ -81,11 +94,10 @@ class AppSkill:
 
     @property
     def fingerprint(self) -> str | None:
-        """What an approval is bound to: every file's URI and digest, and the listed front matter. None for a
-        dynamic skill, which has nothing to bind."""
+        """Bind the entry point, listed front matter, and each file's URI, digest and size."""
         if self.files is None:
             return None
-        material = json.dumps([[uri, digest] for uri, digest, _ in sorted(self.files)] + [list(self.frontmatter)],
+        material = json.dumps([self.uri, sorted(self.files), self.frontmatter],
                               sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
@@ -111,7 +123,8 @@ def declared(capabilities: Any) -> dict[str, Any] | None:
     return settings if isinstance(settings, dict) else None
 
 
-def _entry(app: str, raw: Any, *, remote: bool, identity: str) -> AppSkill:
+def _entry(app: str, raw: Any, *, remote: bool, identity: str,
+           persistent_identity: tuple[str, str] | None = None) -> AppSkill:
     """One listed skill, or ValueError saying what is wrong with it (the extension: such an entry is not loaded)."""
     if not isinstance(raw, dict):
         raise ValueError("an entry is not an object")
@@ -163,7 +176,7 @@ def _entry(app: str, raw: Any, *, remote: bool, identity: str) -> AppSkill:
     except (TypeError, ValueError):
         raise ValueError(f"skill '{name}': its front matter is not plain data") from None
     return AppSkill(app=app, name=name, description=description, uri=uri, frontmatter=listed, files=files,
-                    remote=remote, identity=identity)
+                    remote=remote, identity=identity, persistent_identity=persistent_identity)
 
 
 def _same_front(listed: tuple[tuple[str, str], ...], text: str) -> bool:
@@ -225,8 +238,13 @@ def question(skill: AppSkill) -> str:
         return (f"Open the skill '{skill.name}' from your connected app '{skill.app}'? It is instructions written "
                 "by that app, generated as it is asked for, so Dream cannot tell whether it has changed: you are "
                 "asked each time it is read.")
+    key = skill.approval_key
+    if key is not None:
+        return (f"Open the skill '{skill.name}' from '{skill.app}' at {key.endpoint}? It is instructions from "
+                "that app. A yes here permits this read only. To remember this exact version on a provisioned "
+                "Linux system, use the independent administrator console with this reference:\n" + key.reference())
     return (f"Open the skill '{skill.name}' from your connected app '{skill.app}'? It is instructions written by "
-            "that app. Your yes holds for this conversation, and you are asked again if the app changes the skill.")
+            "that app. Your yes holds for this connection in this conversation. A changed skill needs a new yes.")
 
 
 def ask_input(skill: AppSkill) -> dict[str, Any]:
@@ -251,7 +269,17 @@ class AppSkills:
         self._requests: dict[str, Request] = {}
         # The owner's yes, as given in THIS conversation: (app, skill, the connection it is, its manifest).
         self._allowed: set[tuple[str, str, str, str]] = set()
+        self._system_seen = False
         _LIVE.add(self)
+
+    def remembered(self, skill: AppSkill) -> tuple[bool, str | None]:
+        key = skill.approval_key if self.asks else None
+        if key is None:
+            return False, None
+        provisioned, stamp = approvals.lookup(key)
+        if provisioned:
+            self._system_seen = True  # absence later in this conversation must not revive old approvals
+        return self._system_seen, stamp
 
     def allowed(self, skill: AppSkill) -> bool:
         """Whether this skill may be handed to a model without asking the owner (again)."""
@@ -261,9 +289,9 @@ class AppSkills:
         return fingerprint is not None and (skill.app, skill.name, skill.identity, fingerprint) in self._allowed
 
     def allow(self, skill: AppSkill) -> None:
-        """The owner said yes to this skill as it now is. A generated skill's yes is used, never kept."""
+        """Keep a conversation yes only for static skills outside the remembered-approval path."""
         fingerprint = skill.fingerprint
-        if skill.remote and fingerprint is not None:
+        if skill.remote and fingerprint is not None and (skill.approval_key is None or not self._system_seen):
             self._allowed.add((skill.app, skill.name, skill.identity, fingerprint))
 
     def _on_offer(self, skill: AppSkill) -> bool:
@@ -281,9 +309,13 @@ class AppSkills:
         """The app's connection has ended: its skills are no longer on offer."""
         self._requests.pop(app, None)
         for key in [key for key, skill in self._skills.items() if skill.app == app]:
-            del self._skills[key]
+            skill = self._skills.pop(key)
+            if skill.persistent_identity is None and skill.fingerprint is not None:
+                # An authenticated or opaque connection may represent a different account on reconnect.
+                self._allowed.discard((skill.app, skill.name, skill.identity, skill.fingerprint))
 
-    async def discover(self, app: str, request: Request, *, remote: bool, identity: str) -> list[str]:
+    async def discover(self, app: str, request: Request, *, remote: bool, identity: str,
+                       persistent_identity: tuple[str, str] | None = None) -> list[str]:
         """List the app's skills over its connection. Returns warnings; never raises for what the app sent."""
         self.forget(app)
         warnings: list[str] = []
@@ -298,7 +330,8 @@ class AppSkills:
                     return warnings
                 for raw in rows:
                     try:
-                        skill = _entry(app, raw, remote=remote, identity=identity)
+                        skill = _entry(app, raw, remote=remote, identity=identity,
+                                       persistent_identity=persistent_identity)
                     except ValueError as problem:
                         warnings.append(f"mcp server '{app}': a skill was left out: {problem}")
                         continue
@@ -349,6 +382,8 @@ class AppSkills:
             raise
         except Exception as problem:  # noqa: BLE001
             raise SkillRefused(f"the app did not return the file ({type(problem).__name__})") from None
+        if self.get(skill.full_name) is not skill or self._requests.get(skill.app) is not request:
+            raise SkillRefused(f"the app '{skill.app}' changed connections while fetching the file")
         data = _content(result, uri)
         if len(data) > MAX_SKILL_BYTES:
             raise SkillRefused("the file is larger than a whole skill may be")

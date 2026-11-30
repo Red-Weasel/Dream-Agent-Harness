@@ -691,6 +691,7 @@
         row.blocked_by ? `Unavailable until module ${row.blocked_by} is enabled and its source is reviewed.` :
         row.kind === 'hook' && !row.enabled ? reviewHook ? 'Review and trust this executable hook below to enable it.' : `Hook metadata is unavailable. Inspect its registration, then use: ${cli}` :
         row.installed === false ? 'Saved override only; this extension is not installed.' : parent && !parent.enabled ? `Parent ${parent.name} is off. Enable it first.` :
+        row.operation_unverified ? `Saved override: ${row.override ? 'on' : 'off'}. Dream has not discovered this operation in the current runtime.` :
         typeof row.override === 'boolean' ? `Saved override: ${row.override ? 'on' : 'off'}.` : `Default: ${row.default_enabled ? 'on' : 'off'}.`;
       return `<article class="dc-extension" data-extension="${esc(row.id)}"><div class="dc-row"><div class="dc-grow"><h4>${esc(row.name)}</h4><span class="dc-subtitle">${esc(kinds[row.kind] || row.kind)}${row.portable ? ' · portable' : ''}${row.version ? ' · ' + esc(row.version) : ''}</span></div><button class="dc-switch" role="switch" aria-checked="${!!row.enabled}" aria-label="${esc(row.name)} enabled" aria-describedby="dc-ext-note-${index}" data-index="${index}" data-mutate data-blocked="${!!blocked}"><i aria-hidden="true"></i><span>${row.enabled ? 'On' : 'Off'}</span></button></div>
         ${row.description ? `<p>${esc(row.description)}</p>` : ''}<span class="dc-help" id="dc-ext-note-${index}">${esc(note)}</span>

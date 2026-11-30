@@ -602,18 +602,13 @@ def filter_tools(tools: Iterable[Any]) -> list[Any]:
     return [tool for tool in tools if tool_enabled(tool)]
 
 
-def guard_tool(tool: Any) -> Any:
-    """A fresh SDK tool whose handler rechecks toggles, even if cached by a backend.
+def observe_tool(tool: Any) -> list[str]:
+    """Record a known definition, not evidence of enablement, execution, or usage."""
+    try:
+        identifier = extension_id("tool", tool.name)
+    except ValueError:
+        return []  # The admission filter reports the invalid tool.
 
-    Does not run hooks or make policy decisions. The engine still owns both.
-    """
-    import asyncio
-    from functools import wraps
-    from claude_agent_sdk import SdkMcpTool
-
-    if getattr(tool, "_dream_extension_guard", False):
-        return tool
-    identifier = extension_id("tool", tool.name)
     owner = getattr(tool, "_dream_extension_id", None)
     parent = getattr(tool, "_dream_plugin_id", None)
     server = getattr(tool, "_dream_mcp_server", None)
@@ -625,10 +620,24 @@ def guard_tool(tool: Any) -> Any:
             parent = provenance.get("parent")
             if parent:
                 tool._dream_plugin_id = parent
-    observed = list(dict.fromkeys(x for x in (identifier, owner, parent, extension_id("mcp", server) if server else None) if x))
-    register_runtime(identifier, name=tool.name, kind="tool", parent=parent,
+    server_id = extension_id("mcp", server) if server else None
+    register_runtime(identifier, name=tool.name, kind="tool", parent=parent, server_id=server_id,
                      source=getattr(tool, "_dream_source_path", "dream-runtime"), owner=owner,
                      provenance="mcp-tool" if server else "plugin-tool" if parent else "dream-tool")
+    return list(dict.fromkeys(x for x in (identifier, owner, parent, server_id) if x))
+
+
+def guard_tool(tool: Any) -> Any:
+    """A fresh SDK tool whose handler rechecks toggles, even if cached by a backend.
+
+    Does not run hooks or make policy decisions. The engine still owns both.
+    """
+    from functools import wraps
+    from claude_agent_sdk import SdkMcpTool
+
+    if getattr(tool, "_dream_extension_guard", False):
+        return tool
+    observed = observe_tool(tool)
 
     @wraps(tool.handler)
     async def handler(args):
@@ -688,7 +697,7 @@ def _row(identifier: str, name: str, *, default: bool = True, parent: str | None
 
 
 def catalog(*, refresh: bool = False) -> dict[str, Any]:
-    """JSON-ready catalog for CLI/GUI. Reads metadata; never imports tool code."""
+    """JSON-ready catalog for CLI/GUI. Never imports custom code or connects to an app."""
     from . import plugins
     from .tools import installed_skill_tools
     from .mcp_client import load_config
@@ -754,12 +763,28 @@ def catalog(*, refresh: bool = False) -> dict[str, Any]:
                                         command=spec["command"], cwd=spec["cwd"], timeout_s=spec["timeout_s"])
             except ValueError as e:
                 warnings.append(f"{identifier}: {e}")
+        from .tools.registry import builtin_tools
+        builtins = {extension_id("tool", t.name): t.name for t in builtin_tools()}
+        from .mcp_limits import MAX_NAME_CHARS
+
         for identifier, enabled in data["overrides"].items():
             if re.match(r"tool:plugin/[^/]+/sleepwalk\.", identifier):
                 continue                # a connector id from an unreleased test build, never an extension
             if identifier not in rows and _RUNTIME.get(identifier, {}).get("settings_path") != str(settings_path()):
-                rows[identifier] = _row(identifier, identifier.split(":", 1)[1], installed=False,
-                                        provenance="saved-override", source=str(settings_path()))
+                name = identifier.split(":", 1)[1]
+                server, sep, operation = name.partition("__")
+                server_id = "mcp:" + server
+                if identifier in builtins:
+                    rows[identifier] = _row(identifier, builtins[identifier], provenance="dream-tool", source="Dream")
+                elif (identifier.startswith("tool:") and sep and rows.get(server_id, {}).get("provenance") == "mcp-config"
+                      and len(operation) <= MAX_NAME_CHARS and re.fullmatch(r"[a-z0-9_.-]+", operation)):
+                    # A saved preference for a configured server, not evidence that
+                    # the server still offers this operation. No connection is made.
+                    rows[identifier] = _row(identifier, name, server_id=server_id, operation_unverified=True,
+                                            provenance="mcp-tool", source=str(settings_path()))
+                else:
+                    rows[identifier] = _row(identifier, name, installed=False,
+                                            provenance="saved-override", source=str(settings_path()))
             if identifier in rows:
                 rows[identifier]["override"] = enabled
     except SettingsError as e:
@@ -772,6 +797,13 @@ def catalog(*, refresh: bool = False) -> dict[str, Any]:
         if identifier in overrides:
             rows[identifier]["override"] = overrides[identifier]
     for row in rows.values():
+        server_id = row.pop("server_id", None)
+        server = rows.get(server_id)
+        if server is not None:
+            # Settings displays the immediate MCP parent; its row already
+            # incorporates its own plugin parent and the server's saved switch.
+            row["parent"] = server_id
+            row["enabled"] = row["enabled"] and server["enabled"]
         owner = rows.get(row.get("owner"))
         if owner and not owner["enabled"]:
             row["configured_enabled"] = row["enabled"]

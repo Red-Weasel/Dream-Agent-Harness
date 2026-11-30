@@ -380,6 +380,10 @@ class Engine:
 
         _, plugin_warnings = plugins.load()
         self._mcp = McpClients()
+        # Set only by the managed conversation host's App, never by an agent, Bot, or transcript.
+        task_conversation = getattr(self, '_mcp_task_conversation', None)
+        if bot is None and task_conversation is not None:
+            self._mcp.bind_task_conversation(*task_conversation)
         mcp_cfgs, mcp_warnings = load_config(config.MCP_CONFIG_PATH)
         mcp_cfgs, merge_warnings = merge_mcp_configs(mcp_cfgs, plugins.mcp_servers())
         # DREAM-109: sandboxed live Blender, bound to THIS session's workspace; the toggles below still apply.
@@ -401,7 +405,7 @@ class Engine:
         extra_tools.extend(mcp_tools)
         # DREAM-792: what the connected apps ship (a connection object that offers none has none).
         self._tool_context.app_skills = getattr(self._mcp, "skills", None)
-        if self._mcp.servers and hasattr(self._mcp, "helper_tools"):
+        if (self._mcp.servers or getattr(self._mcp, 'has_saved_tasks', False)) and hasattr(self._mcp, "helper_tools"):
             # DREAM-793: one helper beside the apps' own tools, to answer what an app asks the owner and to wait
             # for or stop what it does in the background; and the way to put a page to the owner himself.
             extra_tools.extend(self._mcp.helper_tools())

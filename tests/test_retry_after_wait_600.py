@@ -74,7 +74,7 @@ def _waits(events) -> list[str]:
 
 
 def _re_asks(events) -> list[str]:
-    return [e.data for e in events if e.kind == "system" and "trying again" in e.data]
+    return [e.data for e in events if e.kind == "system" and ", retry " in e.data]
 
 
 def _errors(events) -> list[str]:
@@ -116,7 +116,7 @@ async def test_the_two_fixed_re_asks_are_still_whole_after_such_waits(clock, mon
     dropped = [httpx.ReadError("connection reset")]              # a passing failure that states no wait
     events = await _turn(b, _REFUSED * 3 + [dropped, dropped, _text_round("ok")])
     assert len(_waits(events)) == 3 and events[-1].data["subtype"] == "success"
-    assert [said.rsplit("(", 1)[1] for said in _re_asks(events)] == ["retry 1 of 2).", "retry 2 of 2)."]
+    assert [said.split(", retry ", 1)[1] for said in _re_asks(events)] == ["1/2 in 0 seconds.", "2/2 in 0 seconds."]
     assert b._client.attempts == 3 + 3          # DREAM-613: one request per stated wait, it was three
 
 

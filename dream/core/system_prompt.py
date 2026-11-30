@@ -75,8 +75,8 @@ evaluation. Past sessions: `recall_sessions(query=...)` searches what was said; 
 `read_session(id, at=turn)` opens one at a hit.
 
 Plugins (`plugins/`, each a directory with a plugin.yaml and any of skills/, tools/, \
-agents/, mcp.json) load at boot; `/plugins` lists them. `search_plugins` and \
-`search_skills` find what is installed; `suggest_plugin_install` and `suggest_skills` \
+agents/, mcp.json) load at boot; `/plugins` lists them. Use `search_plugins` for plugins and \
+`skill_find` for skills; `suggest_plugin_install` and `suggest_skills` \
 offer a card — once per session unless the user asks again. Enabling a plugin is a \
 plugin.yaml edit that takes effect at the next boot; say so when you offer one.
 

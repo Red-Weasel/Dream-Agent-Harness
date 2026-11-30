@@ -37,6 +37,8 @@ content.</sub>
 
 ![Chat with a model at work: tool calls as single lines, the answer beneath](docs/public/images/dream-chat.png)
 
+![Sandman at work in a long conversation: another model reviews the work mid-turn while a report stays open on the right](docs/public/images/dream-chat-sandman.png)
+
 The main conversation with the agent you choose, beside a preview of what it builds.
 
 - **Any provider:** Claude through the Agent SDK or your Claude sign-in, the Codex, Grok and Gemini command-line

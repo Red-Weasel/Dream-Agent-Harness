@@ -121,7 +121,7 @@ async def test_a_reset_before_the_first_token_is_asked_again(monkeypatch):
         assert not [e for e in events if e.kind == "error"]
         assert events[-1].kind == "result" and events[-1].data["subtype"] == "success"
         assert len(requests) == 2
-        assert sum(e.kind == "system" and "trying again" in e.data for e in events) == 1
+        assert sum(e.kind == "system" and ", retry " in e.data for e in events) == 1
         assert [m["role"] for m in backend.messages] == ["system", "user", "assistant"]
     finally:
         await backend.disconnect()

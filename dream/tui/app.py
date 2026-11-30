@@ -1153,6 +1153,7 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             emit=self._render_event,  # Studio tools open artifacts in the user's panel this way
             bot=getattr(self, "bot", None),  # DREAM-300: a bot session's own prompt tier and tool set
         )
+        engine._mcp_task_conversation = self._managed_app_task_conversation()
         engine.context_self_edit_override = context_self_edit
         if context_management is not None:
             engine.context_management_override = dict(context_management)
@@ -1952,8 +1953,8 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             receipt = await source.submit(prompt, identifier, origin=prompt.origin if isinstance(prompt, InvokedPrompt)
                                           else None) if hasattr(source, 'receipts') else source
             return {**receipt, 'duplicate': True}
-        if len(receipts) >= 256:
-            raise ValueError('This session has 256 steering receipts. Use Queue/Send or start a new session.')
+        # DREAM-813: no per-session count limit either; Dream's own notes count here too, and a long session ran
+        # out of them for the owner's messages.
         engine = self.engine
         if engine is None:
             raise ValueError('No agent is connected.')
@@ -2339,6 +2340,35 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
                                   if inbox is not None else []),
         }
 
+    def _managed_app_task_conversation(self):
+        """One actual workspace-host row, not a provider session, resume source or workspace file."""
+        if (getattr(self, 'bot', None) is not None or os.environ.get('DREAM_WORKSPACE_HOST') != '1'
+                or os.environ.get('DREAM_DEEPSLEEP_NODE_ID')):
+            return None
+        identifier = os.environ.get('DREAM_WORKSPACE_SESSION_ID', '')
+        root_env = os.environ.get('DREAM_WORKSPACE_STATE_ROOT', '')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', identifier) or not root_env:
+            return None
+        from ..workspaces.registry import Registry, private_dir, project_identity, validate_project
+        import hashlib
+        try:
+            root = Path(root_env)
+            resolved = root.resolve(strict=True)
+            workspace, device, inode, _ = project_identity(self.workspace)
+            if (root != resolved or not resolved.is_dir() or resolved.is_relative_to(workspace)
+                    or not (resolved / 'sessions' / identifier).is_dir()):
+                return None
+            # The host creates these before launch. Do not create a new authority from arbitrary startup input.
+            row = Registry(resolved).row(identifier)
+            validate_project(row)
+            if row['workspace'] != workspace:
+                return None
+            private_dir(resolved / 'sessions' / identifier)
+            key = hashlib.sha256(f'{resolved}\0{identifier}\0{workspace}\0{device}\0{inode}'.encode()).hexdigest()
+            return resolved / 'app-task-tickets', key
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return None
+
     def _bind_workspace_state(self):
         """Managed desktop identity survives backend and view restarts."""
         identifier = os.environ.get('DREAM_WORKSPACE_SESSION_ID')
@@ -2365,6 +2395,9 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             except (ValueError, OSError) as exc:
                 self.bus.publish(Event('system', 'Saved context could not be restored. '
                     'Use Resume a conversation to select its source. No work was replayed. ' + str(exc)))
+        if getattr(getattr(self.engine, '_mcp', None), 'has_saved_tasks', False):
+            self.bus.publish(Event('system', 'This conversation has saved app job tickets. '
+                'Ask Dream to list its background app jobs to find them. No jobs have been resubmitted.'))
 
     async def _start_studio(self) -> None:
         """Bring up Dream Studio if it was asked for. Best-effort by design: a

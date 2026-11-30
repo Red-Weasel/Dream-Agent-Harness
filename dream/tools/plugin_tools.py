@@ -10,7 +10,6 @@ from claude_agent_sdk import tool
 
 from .. import plugins
 from ..core.backends.base import Event
-from ..skills import loader
 from . import installed_skill_tools
 from .context import ctx, err, ok, studio
 
@@ -79,15 +78,15 @@ async def search_plugins(args: dict[str, Any]) -> dict[str, Any]:
 
 @tool(
     "search_skills",
-    "Search the skills installed on this machine — Dream's own, plugin skills, and the "
-    "curated roots — by name and description. skill_open a name for the full text.",
+    "Compatibility lookup for existing callers: search enabled file skills in the legacy output format. "
+    "For new searches use skill_find; it also finds connected app skills.",
     {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
 )
 async def search_skills(args: dict[str, Any]) -> dict[str, Any]:
     q = str(args.get("query") or "").strip()
     if not q:
         return err("search_skills: give a word or two.")
-    hits = loader.find(installed_skill_tools.model_skills(), q)[:25]
+    hits = (await installed_skill_tools.find_file_skills(q))[:installed_skill_tools.FIND_LIMIT]
     if not hits:
         return ok(f"No installed skill matches '{q}'.")
     return ok(f"{len(hits)} skill(s) for '{q}':\n" + "\n".join(f"• {s.index_line}" for s in hits))
@@ -126,7 +125,7 @@ async def suggest_plugin_install(args: dict[str, Any]) -> dict[str, Any]:
 
 @tool(
     "suggest_skills",
-    "Offer installed skills to try, as a card: names from search_skills. One card per "
+    "Offer installed file skills to try, as a card: use file-skill names from skill_find. One card per "
     "session unless again=true.",
     {"type": "object", "properties": {
         "ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 6},
@@ -145,7 +144,7 @@ async def suggest_skills(args: dict[str, Any]) -> dict[str, Any]:
             continue
         items.append({"id": s.name, "what": (s.description or "").strip()[:160] or "no description"})
     if not items:
-        return err(f"suggest_skills: no installed skill named {', '.join(missing)}. search_skills shows them.")
+        return err(f"suggest_skills: no installed skill named {', '.join(missing)}. Use skill_find for enabled file-skill names.")
     res = _card("skills", items, _again(args.get("again")))
     extra = list(missing) + ([f"{len(ids) - 6} id(s) past the first six"] if len(ids) > 6 else [])
     if extra and not res.get("is_error"):

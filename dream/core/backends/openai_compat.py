@@ -484,10 +484,25 @@ _RETRY_MAX_WAIT_S = 30.0
 # DREAM-519: on a hosted provider, a request that failed in passing BEFORE anything of its reply arrived is asked
 # again within the turn, after these waits. The open retries above give up after 2.5 s, and a failure after HTTP 200
 # was never retried at all, so a few seconds of a busy or reset connection ended the whole turn (reproduced).
-_ROUND_RETRY_WAITS_S = (3.0, 10.0)
+# DREAM-814 (the owner, 2026-11-30): a busy server is waited out, not given up on after 13 s -- retry 1 of 5 after
+# 30 s, then every 60 s; five failures in a row end the turn. A worker's request gets the same five.
+_ROUND_RETRY_WAITS_S = (30.0, 60.0, 60.0, 60.0, 60.0)
 _PASSING_CODES = frozenset({"transport_error", "server_error", "internal_error", "internal_server_error",
                             "overloaded", "overloaded_error", "service_unavailable", "unavailable",
-                            "rate_limit_exceeded", "timeout"})
+                            "rate_limit_exceeded", "rate_limit_error", "timeout"})
+
+
+def _overloaded(error: Any) -> bool:
+    """The provider said its servers are busy: Codex's `server_is_overloaded`, Anthropic's `overloaded_error` or
+    HTTP 529, a 503."""
+    code = str(getattr(error, "code", "") or "").lower()
+    return "overload" in code or getattr(error, "status", None) in (503, 529)
+
+
+def _retry_notice(label: str, error: Any, attempt: int, pause: float) -> str:
+    """DREAM-814: the owner's wording for a wait ([feedback])."""
+    why = "server overloaded" if _overloaded(error) else f"did not answer ({_failure_brief(error)})"
+    return f"{label} {why}, retry {attempt}/{len(_ROUND_RETRY_WAITS_S)} in {pause:g} seconds."
 
 
 def _passing_failure(error: Any) -> bool:
@@ -502,7 +517,7 @@ def _passing_failure(error: Any) -> bool:
     status = getattr(error, "status", None)
     if isinstance(status, int):
         return status in (408, 425, 429) or 500 <= status < 600
-    return code in _PASSING_CODES
+    return code in _PASSING_CODES or "overload" in code     # DREAM-814: Codex says `server_is_overloaded`
 
 
 def _failure_brief(error: Any) -> str:
@@ -899,6 +914,7 @@ _UNSAVED_RESULT = {
     'disk_limit': "the project's store of saved results is full",
     'unsafe_path': 'the project folder can be written by other users',
     'unsafe_ancestor': 'a folder above the project can be written by other users',
+    'unsafe_acl': 'Dream could not verify the filesystem access rules for the result store',
     'unsupported_platform': 'this system cannot hold the store',
     'result_limit': 'the result is larger than the store takes',
     'storage_io': 'the store could not be written',
@@ -6542,6 +6558,17 @@ class OpenAICompatBackend(Backend):
                 total = max(total, len(lines))
             else:
                 lines = lines[:discovery.SEARCH_LIMIT]
+            # A list of literal tool identifiers is a request for those tools, not a
+            # single similarity query. Pin exact hits from this lookup's scoped catalog.
+            by_name = {s['function']['name']: s for s in catalog}
+            tokens = list(dict.fromkeys(re.findall(r'\b\w+\b', search)))
+            exact = [word for word in tokens if word in by_name]
+            if sum('_' in word for word in exact) >= 2:
+                pinned = [discovery.catalog_line(by_name[word]) for word in exact
+                          if '_' in word or len(exact) == len(tokens)]
+                merged = list(dict.fromkeys(pinned + lines))
+                total = max(total, len(merged))
+                lines = merged[:discovery.SEARCH_LIMIT]
             if not lines:
                 return (f"No enabled tool matches {search!r}" + (" among this check's tools" if within is not None
                                                                  else "") + ". Try fewer or different words."), False
@@ -7739,6 +7766,8 @@ class OpenAICompatBackend(Backend):
                     exc.args = (f'{exc}{notice}',)
                 if isinstance(exc, _ServerGenerationError):
                     await self._observe_engine_fault(exc)
+                # DREAM-814: the worker loop asks again only when nothing of this reply had arrived.
+                exc.nothing_received = not (reply.text_parts or reply.reasoning_parts or reply.tool_calls)
                 raise
         finally:
             self._inspect_forget(streamed)
@@ -9443,27 +9472,52 @@ class OpenAICompatBackend(Backend):
                 worker.checkpoint()
                 journal.request_started(now_ns=time.time_ns())
             started = time.monotonic()
-            try:
-                # DREAM-190: streamed for a view (its deltas shown on the way), else one plain reply; both come back
-                # in the plain body's shape, so the round's handling below is one path.
-                if self.worker_streaming:
-                    json_recovery_state["window"] = window
-                    data, streamed = await self._subagent_stream(
-                        payload, round_index, _json_recovery_state=json_recovery_state)
-                else:
-                    data, streamed = _response_json(await self._post_with_retry(payload)), False
-                if (latest_visual_message is not None
-                        and any(message is latest_visual_message for message in payload['messages'])):
-                    image_submitted = True
-            except _RequestFailed as e:
-                typed("budget" if e.code == "run_budget" else "admission"
-                      if e.code == "context_overflow" else "request_failed")
-                partial = '\n'.join(m.get('content') or '' for m in json_recovery_state.get('history', [])
-                                    if m.get('role') == 'assistant') if e.code == 'stream_protocol_error' else ''
-                return f"(subagent '{subagent_type}' {e})" + (f"\n{partial}" if partial else ''), True
-            finally:
-                messages.extend(json_recovery_state.pop("history", []))
-                self._inspect_forget(payload)
+            worker_retries = 0
+            while True:
+                retry_notice = None
+                try:
+                    # DREAM-190: streamed for a view (its deltas shown on the way), else one plain reply; both come
+                    # back in the plain body's shape, so the round's handling below is one path.
+                    if self.worker_streaming:
+                        json_recovery_state["window"] = window
+                        data, streamed = await self._subagent_stream(
+                            payload, round_index, _json_recovery_state=json_recovery_state)
+                    else:
+                        data, streamed = _response_json(await self._post_with_retry(payload)), False
+                    if (latest_visual_message is not None
+                            and any(message is latest_visual_message for message in payload['messages'])):
+                        image_submitted = True
+                except _RequestFailed as e:
+                    # DREAM-814: a busy server or a dropped connection, before anything of the reply arrived, is
+                    # asked again on the lead's schedule (30 s, then every 60 s, five times) instead of ending the
+                    # worker. A hosted provider only, as for the lead: a local engine has its own lease rules.
+                    # A refusal that STATES a wait (a Retry-After, a usage limit) is reported as before (DREAM-613).
+                    if (worker_retries < len(_ROUND_RETRY_WAITS_S) and _passing_failure(e)
+                            and not getattr(e, "limit", False) and getattr(e, "retry_after", None) is None
+                            and getattr(e, "nothing_received", not self.worker_streaming)
+                            and not self._cache_sensitive()):
+                        pause = _ROUND_RETRY_WAITS_S[worker_retries]
+                        worker_retries += 1
+                        retry_notice = _retry_notice(self.provider.label, e, worker_retries, pause)
+                        if self.runtime_meter is not None:
+                            self.runtime_meter.record("request_retry", attempt=worker_retries, phase=subagent_type,
+                                                      status=getattr(e, "status", None),
+                                                      code=getattr(e, "code", None) or type(e).__name__)
+                    else:
+                        typed("budget" if e.code == "run_budget" else "admission"
+                              if e.code == "context_overflow" else "request_failed")
+                        partial = '\n'.join(m.get('content') or '' for m in json_recovery_state.get('history', [])
+                                            if m.get('role') == 'assistant') if e.code == 'stream_protocol_error' else ''
+                        return f"(subagent '{subagent_type}' {e})" + (f"\n{partial}" if partial else ''), True
+                finally:
+                    messages.extend(json_recovery_state.pop("history", []))
+                    self._inspect_forget(payload)
+                if retry_notice is None:
+                    break
+                self._agent_activity('status', status='running', text=retry_notice)
+                await asyncio.sleep(pause)
+                self._inspect_note(payload, "worker", "check_inside_lead_conversation" if continuation else "subagent",
+                                   window=seen_window, window_basis=seen_basis)
             if worker is not None:
                 worker.doing = None
             duration_ms = int((time.monotonic() - started) * 1000)
@@ -10476,8 +10530,7 @@ class OpenAICompatBackend(Backend):
                         self.runtime_meter.record("request_retry", attempt=round_retries,
                                                   status=getattr(e, "status", None),
                                                   code=getattr(e, "code", None) or type(e).__name__)
-                    yield Event("system", f"{self.provider.label} did not answer ({_failure_brief(e)}); trying "
-                                          f"again in {pause:g} s (retry {round_retries} of {len(_ROUND_RETRY_WAITS_S)}).")
+                    yield Event("system", _retry_notice(self.provider.label, e, round_retries, pause))
                     await self._interruptible_io(lambda: asyncio.sleep(pause), generation=stream_generation)
                     spent -= 1          # the failed request is not one of the turn's rounds
                     continue
@@ -10598,8 +10651,7 @@ class OpenAICompatBackend(Backend):
                         self.runtime_meter.record("request_retry", attempt=round_retries,
                                                   status=getattr(e, "status", None),
                                                   code=getattr(e, "code", None) or type(e).__name__)
-                    yield Event("system", f"{self.provider.label} did not answer ({_failure_brief(e)}); trying "
-                                          f"again in {pause:g} s (retry {round_retries} of {len(_ROUND_RETRY_WAITS_S)}).")
+                    yield Event("system", _retry_notice(self.provider.label, e, round_retries, pause))
                     await self._interruptible_io(lambda: asyncio.sleep(pause), generation=stream_generation)
                     spent -= 1          # the failed request is not one of the turn's rounds
                     continue
@@ -10654,8 +10706,7 @@ class OpenAICompatBackend(Backend):
                         self.runtime_meter.record("request_retry", attempt=round_retries,
                                                   status=getattr(e, "status", None),
                                                   code=getattr(e, "code", None) or type(e).__name__)
-                    yield Event("system", f"{self.provider.label} did not answer ({_failure_brief(e)}); trying "
-                                          f"again in {pause:g} s (retry {round_retries} of {len(_ROUND_RETRY_WAITS_S)}).")
+                    yield Event("system", _retry_notice(self.provider.label, e, round_retries, pause))
                     await self._interruptible_io(lambda: asyncio.sleep(pause), generation=stream_generation)
                     spent -= 1          # the failed request is not one of the turn's rounds
                     continue

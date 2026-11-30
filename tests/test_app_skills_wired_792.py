@@ -163,7 +163,9 @@ async def test_a_server_that_never_lists_its_skills_keeps_its_tools(tmp_path, mo
 # ---------------------------------------------------------------------------------------------- a remote app
 
 @pytest.mark.asyncio
-async def test_a_remote_apps_skill_is_opened_on_the_owners_yes_for_that_conversation(tmp_path):
+async def test_unprovisioned_linux_preserves_conversation_approval_without_admin_instructions(tmp_path, monkeypatch):
+    from dream import mcp_skill_approvals
+    monkeypatch.setattr(mcp_skill_approvals, 'lookup', lambda _: (False, None))
     state = app.default_state()
     clients, owner = remote_clients(state), Owner(True)
     async with asyncio.timeout(30):
@@ -177,10 +179,12 @@ async def test_a_remote_apps_skill_is_opened_on_the_owners_yes_for_that_conversa
                 opened = await skill_tools.skill_open.handler(CALL)
                 assert not failed(opened) and "# Code review" in said(opened)
                 assert len(owner.asked) == 1 and owner.asked[0]["skill"] == "code-review"
-                assert "Open the skill 'code-review' from your connected app 'docs'?" in owner.asked[0]["question"]
-                await skill_tools.skill_open.handler(CALL)
-                await skill_tools.skill_file.handler({**CALL, "path": "templates/checklist.md"})
-                assert len(owner.asked) == 1, "asked once in this conversation"
+                question = owner.asked[0]['question']
+                assert "Open the skill 'code-review' from your connected app 'docs'?" in question
+                assert 'administrator console' not in question
+                assert not failed(await skill_tools.skill_open.handler(CALL))
+                assert not failed(await skill_tools.skill_file.handler({**CALL, 'path': 'templates/checklist.md'}))
+                assert len(owner.asked) == 1, 'an unprovisioned host does not change the normal prompt'
         finally:
             await clients.stop()
 

@@ -202,6 +202,15 @@ def staleness_note(
     return f"[self-built {built} · used {uses}× · last {last}]"
 
 
+def builtin_tools() -> list[SdkMcpTool]:
+    """Definitions shipped for direct sessions, independent of settings or a running engine."""
+    from .capability_tools import CAPABILITY_TOOLS
+    from .demonstration_tools import DEMONSTRATION_TOOLS
+    from .native import NATIVE_TOOLS
+
+    return [*_BASE_TOOLS, *NATIVE_TOOLS, *DEMONSTRATION_TOOLS, *CAPABILITY_TOOLS]
+
+
 def build(
     annotate: Callable[[str, Path], str | None] | None = None,
     extra_tools: list[SdkMcpTool] | None = None,
@@ -262,7 +271,11 @@ def build(
     # Provenance, not the name string, decides a custom tool's capability — declare
     # this boot's set before anything (the exempt list below included) classifies it.
     policy.declare_custom_tools(t.name for t in custom)
-    catalog = extensions.filter_tools(base_tools + custom + list(extra_tools or []))
+    discovered = base_tools + custom + list(extra_tools or [])
+    # Settings inventories known definitions independently of model admission.
+    for tool in discovered:
+        extensions.observe_tool(tool)
+    catalog = extensions.filter_tools(discovered)
     preset = presets.session()      # DREAM-170: the session's skill preset narrows the set; Default keeps it whole
     # A DeepSleep terminal keeps its link tools and the project board whatever its preset (the owner, 2026-10-11):
     # its instructions send it to both, and a preset that dropped the board left "@everyone, post to the board" stuck.

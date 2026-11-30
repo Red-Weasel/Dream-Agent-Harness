@@ -19,6 +19,8 @@ from pathlib import Path
 import httpx2
 import pytest
 
+from test_app_oauth_store_integration import grant_fixture, published
+
 import mcp_asking_app as app
 from dream import mcp_client, mcp_tasks
 from dream.core import policy
@@ -390,7 +392,8 @@ async def test_a_background_task_can_be_stopped():
         try:
             await tools["docs__slow"].handler({})
             stopped = await tools["app_continue"].handler({"id": "t1", "stop": True})
-            assert "was told to stop" in said(stopped) and state["cancelled"] == ["slow-1"]
+            assert ("stop not confirmed" in said(stopped) or "was cancelled" in said(stopped))
+            assert state["cancelled"] == ["slow-1"]
             assert "was cancelled" in said(await tools["app_continue"].handler({"id": "t1"}))
         finally:
             await clients.stop()
@@ -462,3 +465,109 @@ def test_dreams_own_questions_are_always_asked_and_no_tool(tmp_path):
         for mode in ("ask", "accept-edits", "auto", "plan"):
             assert policy.decide(name, {"question": "Q?"}, mode, tmp_path) == ("ask", "Q?")
         assert policy.decide("docs__" + name, {"question": "Q?"}, "ask", tmp_path)[1] != "Q?"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["same", "account", "endpoint", "conversation", "no-auth", "missing"])
+async def test_restart_recovers_only_original_ticket_and_only_with_get(tmp_path, change):
+    state = app.default_state(slow_looks=10_000)
+    config = dict(REMOTE, headers={} if change == "no-auth" else {"Authorization": "Bearer fixture-owner"})
+    first = remote(state)
+    first.bind_task_conversation(tmp_path, "one")
+    try:
+        tools = await started(first, config)
+        ticket = said(await tools["docs__slow"].handler({})).split()[2]
+        assert ticket.startswith("t") and first.has_saved_tasks
+        assert b"fixture-owner" not in next(tmp_path.rglob(ticket)).read_bytes()
+    finally:
+        await first.stop()
+    seen = []
+    second = remote(state, seen=seen)
+    second.bind_task_conversation(tmp_path, "two" if change == "conversation" else "one")
+    try:
+        if change == "account":
+            config = dict(config, headers={"Authorization": "Bearer fixture-other"})
+        elif change == "endpoint":
+            config = dict(config, url="https://another.invalid/mcp")
+        if change != "missing":
+            await started(second, config)
+        helper, = second.helper_tools()
+        seen.clear()
+        state["slow_looks"] = 0
+        result = await helper.handler({"id": ticket})
+        if change == "same":
+            assert said(result) == "rendered" and [method for method, _ in seen] == ["tasks/get"]
+            for args in ({"stop": True}, {"answers": {"password": "no"}}, {"decline": True}):
+                assert "read-only" in said(await helper.handler({"id": ticket, **args}))
+            assert [m for m, _ in seen] == ["tasks/get"]
+        else:
+            assert ("unavailable" in said(result) or (change == "conversation" and "nothing is waiting" in said(result)))
+            assert seen == [], "do not disclose even the task ID to a different app/account"
+        assert state["calls"] == 1
+    finally:
+        await second.stop()
+
+
+@pytest.mark.asyncio
+async def test_dead_connection_task_reconnects_read_only_without_replaying_call():
+    state, seen = app.default_state(slow_looks=10_000), []
+    clients = remote(state, seen=seen)
+    try:
+        tools = await started(clients, dict(REMOTE, headers={'Authorization': 'Bearer fixture'}))
+        assert 'task t1' in said(await tools['docs__slow'].handler({}))
+        # A wire observed EOF while the session worker was still alive.
+        clients._links['docs'].wire.ended = True
+        seen.clear()
+        state['slow_looks'] = 0
+        assert 'has not confirmed a stop' in said(await tools['app_continue'].handler({'id': 't1', 'stop': True}))
+        assert said(await tools['app_continue'].handler({'id': 't1'})) == 'rendered'
+        assert [m for m, _ in seen if m.startswith(('tasks/', 'tools/call'))] == ['tasks/get']
+    finally:
+        await clients.stop()
+
+
+@pytest.mark.asyncio
+async def test_task_recovers_on_exact_published_grant(grant_fixture, tmp_path):
+    from dataclasses import replace
+    store, _, lease = await published(grant_fixture)
+    config, = mcp_client.load_config(grant_fixture[0])[0]
+    state = app.default_state(slow_looks=10_000)
+    root = tmp_path / 'tickets'
+    for index in range(2):
+        seen = []
+        clients = remote(state, seen=seen)
+        clients._oauth_store = store
+        clients.bind_task_conversation(root, 'one')
+        try:
+            tools = await started(clients, config)
+            if index == 0:
+                ticket = said(await tools[f"{config['name']}__slow"].handler({})).split()[2]
+                assert lease.access_token not in next(root.rglob(ticket)).read_text()
+                continue
+            state['slow_looks'] = 0
+            seen.clear()
+            assert said(await tools['app_continue'].handler({'id': ticket})) == 'rendered'
+            assert [m for m, _ in seen] == ['tasks/get']
+            assert seen[0][1]['authorization'] == 'Bearer ' + lease.access_token
+        finally:
+            await clients.stop()
+    auth = mcp_client._task_oauth(config, store, None)
+    assert auth._binding_matches(lease)
+    assert auth._binding_matches(replace(lease, access_token='refreshed-token'))
+    assert not auth._binding_matches(replace(lease, _binding='changed-grant'))
+
+
+def test_task_managed_header_needs_both_reference_and_resolved_secret(tmp_path):
+    source = tmp_path / 'mcp.json'
+    spec = dict(REMOTE, connection_id='1'*32, revision='2'*32, credential_ref='3'*32)
+    source.write_text(json.dumps({'servers': [spec]}))
+    bound, = mcp_client.load_config(source)[0]
+    identity = mcp_client._task_identity
+    assert not identity(bound, bound), 'a reference is not an account credential'
+    a = identity(bound, dict(bound, headers={'X-Key': 'test-a'}))
+    b = identity(bound, dict(bound, headers={'X-Key': 'test-b'}))
+    assert a and b and a != b
+    spec['credential_ref'] = '4'*32
+    source.write_text(json.dumps({'servers': [spec]}))
+    changed, = mcp_client.load_config(source)[0]
+    assert a != identity(changed, dict(changed, headers={'X-Key': 'test-a'}))

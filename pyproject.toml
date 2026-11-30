@@ -72,7 +72,7 @@ only-include = [
     "skills/verifying", "skills/computer-use", "skills/blender-animation",
     "skills/brainstorming", "skills/debugging", "skills/gated-build", "skills/frontend-design",
     "skills/go", "skills/blindspot-pass", "skills/diff-quiz",
-    "skills/grill-me", "skills/handoff", "skills/read-twice", "skills/thinking-out-loud", "skills/understand",
+    "skills/grill-me", "skills/handoff", "skills/pickup", "skills/read-twice", "skills/thinking-out-loud", "skills/understand",
     "skills/understand-dashboard", "skills/understand-domain",
     "skills/illuminati-handshake", "skills/domains",
 ]
@@ -112,6 +112,7 @@ only-include = [
     "skills/diff-quiz",
     "skills/grill-me",
     "skills/handoff",
+    "skills/pickup",
     "skills/read-twice",
     "skills/thinking-out-loud",
     "skills/understand",

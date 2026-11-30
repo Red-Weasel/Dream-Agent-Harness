@@ -56,6 +56,7 @@ async def test_large_worker_result_saved_exact_before_next_request_and_readable(
 
 @pytest.mark.parametrize('reason, said', [('disk_limit', "the project's store of saved results is full"),
                                           ('unsafe_path', 'the project folder can be written by other users'),
+                                          ('unsafe_acl', 'Dream could not verify the filesystem access rules for the result store'),
                                           ('storage_io', 'the store could not be written')])
 async def test_a_result_that_cannot_be_saved_never_ends_the_sub_agent(fixture_context,monkeypatch,reason,said):
     """DREAM-728 (the owner, 2026-11-21): a full store ended every sub-agent of a project for two days. A result
@@ -82,11 +83,12 @@ async def test_a_result_that_cannot_be_saved_never_ends_the_sub_agent(fixture_co
 
 
 async def test_a_store_that_was_tampered_with_still_ends_the_sub_agent(fixture_context,monkeypatch):
+    reason = 'integrity'
     calls,posted=[],[]
     async def effect(args):
         calls.append('effect completed')
         return {'content':[{'type':'text','text':'x'*20000}]}
-    def fail(*args,**kwargs):raise ArtifactError('integrity')
+    def fail(*args,**kwargs):raise ArtifactError(reason)
     monkeypatch.setattr(ArtifactStore,'save',fail)
     b=_backend([_tool('web_search',effect),artifact_read],_researcher())
     class Transport:
@@ -96,7 +98,7 @@ async def test_a_store_that_was_tampered_with_still_ends_the_sub_agent(fixture_c
     b._client=Transport()
     with context.bind_context(fixture_context):answer,failed=await b._run_subagent('researcher','fixture')
     assert failed and len(calls)==len(posted)==1
-    assert 'reason=integrity' in answer and 'must not be replayed' in answer
+    assert f'reason={reason}' in answer and 'must not be replayed' in answer
     assert 'No persisted original is claimed' in answer
 
 

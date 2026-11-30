@@ -138,17 +138,53 @@ async def test_a_result_that_fails_its_schema_is_a_failed_task_not_a_result():
 
 
 @pytest.mark.asyncio
-async def test_stopping_a_task_asks_the_app_and_stops_looking():
-    app, tasks = App([{"status": "working"}]), AppTasks()
+@pytest.mark.parametrize("reply", [None, "hung", {"resultType": "complete"}, {"status": "cancelled", "taskId": "other"}])
+async def test_unconfirmed_stop_keeps_polling_through_completion(reply, monkeypatch):
+    monkeypatch.setattr(mcp_tasks, "CANCEL_TIMEOUT_S", 0.02)
+    class Refusing(App):
+        async def send(self, method, params):
+            result = await super().send(method, params)
+            if method == "tasks/cancel":
+                if reply == "hung":
+                    await asyncio.Event().wait()  # the actual cancel deadline must not settle the task
+                if reply is None:
+                    raise RuntimeError("disconnected")
+                return reply
+            return result
+
+    app, tasks = Refusing([{"status": "working"}]), AppTasks()
     await tasks.adopt("docs", "docs__x", "x", created(), app.send)
     task = tasks.get("t1")
-    stopped = await tasks.cancel(task, app.send)
-    assert "was told to stop" in said(stopped) and "what it had already done may stand" in said(stopped)
-    assert ("tasks/cancel", {"taskId": "task-1"}) in app.sent
-    assert all(method.startswith("tasks/") for method, _ in app.sent), "never notifications/cancelled for a task"
-    looks = app.looks
-    await asyncio.sleep(0.1)
-    assert app.looks == looks and task.status == "cancelled"
+    assert "stop not confirmed" in said(await tasks.cancel(task, app.send))
+    assert "stop not confirmed" in said(await tasks.cancel(task, app.send))
+    assert not task.over and app.sent.count(("tasks/cancel", {"taskId": "task-1"})) == 1
+    app.states = [done()]
+    assert said(await tasks.wait(task, 1)) == "42"
+    assert all(method.startswith("tasks/") for method, _ in app.sent)
+    await tasks.close()
+
+
+@pytest.mark.asyncio
+async def test_late_cancel_reply_does_not_overwrite_completion():
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    class Racing(App):
+        async def send(self, method, params):
+            if method == "tasks/cancel":
+                waiting.set()
+                await release.wait()
+                return {"status": "cancelled", "taskId": params["taskId"]}
+            return await super().send(method, params)
+
+    app, tasks = Racing([{"status": "working"}]), AppTasks()
+    await tasks.adopt("docs", "docs__x", "x", created(), app.send)
+    task = tasks.get("t1")
+    stopping = asyncio.create_task(tasks.cancel(task, app.send))
+    await waiting.wait()
+    app.states = [done()]
+    assert said(await tasks.wait(task, 1)) == "42"
+    release.set()
+    assert said(await stopping) == "42" and task.status == "completed"
     await tasks.close()
 
 
@@ -319,3 +355,42 @@ def test_the_extension_is_declared_and_claims_the_task_result():
     assert [claim.result_type for claim in extension.claims()] == ["task"]
     request = mcp_tasks._TaskRequest(method="tasks/get", params={"taskId": "abc"})
     assert type(request).name_param == "taskId", "the task's id rides in the routing header on HTTP"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('last, expected', [
+    (done('secret-invalid-result'), 'failed validation'),
+    (__import__('mcp').MCPError(types.INVALID_PARAMS, 'Unknown task'), 'it expired'),
+    ({'status': 'input_required', 'inputRequests': {'login': {'method': 'elicitation/create',
+     'params': {'mode': 'url', 'url': 'https://example.invalid/login'}}}}, 'input_required'),
+])
+async def test_recovered_get_uses_result_checks_and_never_answers(tmp_path, last, expected):
+    first, app = AppTasks(), App([{'status': 'working'}])
+    first.bind(tmp_path, 'one')
+    await first.adopt('docs', 'docs__x', 'x', created(), app.send, identity='a' * 64)
+    task, = first.listing()
+    await first.cancel(task, app.send)
+    await first.close()
+    second = AppTasks()
+    second.bind(tmp_path, 'one')
+    recovered = second.get(task.handle)
+    assert recovered.stop_pending and recovered.recovered
+
+    async def reject(remote, result):
+        assert remote == 'x'
+        raise ValueError('secret-invalid-result')
+
+    second.validators['docs'] = reject
+    second.renderers['docs', 'x'] = lambda result: pytest.fail('invalid result passed to renderer')
+    second.page = lambda *args: pytest.fail('recovery must not open a page')
+    app.sent.clear()
+    app.states = [last]
+    second.reconnect(recovered, 'a' * 64, app.send)
+    for method in ('tasks/update', 'tasks/cancel', 'tools/call'):
+        with pytest.raises(ValueError, match='only read'):
+            await recovered.send(method, {'taskId': recovered.task_id})
+    text = said(await second.wait(recovered, 1))
+    assert expected in text and 'secret-invalid-result' not in text
+    assert 'read-only' in said(await second.answer(recovered, app.send, {}, True))
+    assert [m for m, _ in app.sent] == ['tasks/get']
+    await second.close()

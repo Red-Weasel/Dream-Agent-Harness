@@ -84,7 +84,7 @@ MCP_CONFIG_PATH = configured_path("DREAM_MCP_CONFIG", ROOT / "mcp.json")
 CURATED_SKILLS = ('coding', 'research', 'writing', 'documents', 'data-analysis',
                   'media', 'library', 'verifying', 'computer-use', 'blender-animation',
                   'brainstorming', 'debugging', 'gated-build', 'frontend-design',
-                  'grill-me', 'handoff', 'understand', 'understand-dashboard', 'understand-domain',
+                  'grill-me', 'handoff', 'pickup', 'understand', 'understand-dashboard', 'understand-domain',
                   'thinking-out-loud', 'go', 'blindspot-pass', 'diff-quiz')
 
 

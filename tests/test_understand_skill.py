@@ -1001,14 +1001,18 @@ def test_copying_a_bundled_skill_file_into_the_workspace_needs_no_prompt(tmp_pat
     assert policy.decide("copy_files", call, "auto", ws)[0] == "allow"
     assert policy.decide("copy_files", call, "ask", ws)[0] == "ask"      # ask mode still asks, as for any write
     assert policy.decide("copy_files", call, "plan", ws)[0] == "deny"
-    # refusals: a source that is not a bundled skill file, a destination outside, a move, a symlink out of a skill root
-    for bad in ({"files": [{"src": "/etc/passwd", "dest": ".ua/tmp/x"}]},
-                {"files": [{"src": str(GLUE), "dest": str(tmp_path / "elsewhere.py")}]},
-                {"files": [{"src": str(GLUE), "dest": ".ua/tmp/ua_glue.py", "move": True}]},
-                {"files": [{"src": str(GLUE), "dest": ".ua/tmp/ua_glue.py"}, {"src": "/etc/hostname", "dest": "h"}]},
-                {"files": [{"src": str(SKILL), "dest": ".ua/tmp/whole-skill"}]}):
+    # refusals of the exemption: a destination outside, a move (it deletes the bundled file)
+    for bad in ({"files": [{"src": str(GLUE), "dest": str(tmp_path / "elsewhere.py")}]},
+                {"files": [{"src": str(GLUE), "dest": ".ua/tmp/ua_glue.py", "move": True}]}):
         decision, reason = policy.decide("copy_files", bad, "auto", ws)
         assert decision == "ask" and reason.startswith("outside workspace"), (bad, decision, reason)
+    # DREAM-813 (owner, 2026-11-29): a plain copy only reads its source, so any file copied INTO the workspace is an
+    # ordinary workspace write; these get the mode's answer, not the exemption's.
+    for plain in ({"files": [{"src": "/etc/passwd", "dest": ".ua/tmp/x"}]},
+                  {"files": [{"src": str(GLUE), "dest": ".ua/tmp/ua_glue.py"}, {"src": "/etc/hostname", "dest": "h"}]},
+                  {"files": [{"src": str(SKILL), "dest": ".ua/tmp/whole-skill"}]}):
+        assert policy.decide("copy_files", plain, "auto", ws) == ("allow", ""), plain
+        assert policy.decide("copy_files", plain, "ask", ws) == ("ask", "write in workspace"), plain
 
 
 def test_a_symlink_inside_a_skill_root_does_not_open_the_allowance(tmp_path, monkeypatch):
@@ -1020,8 +1024,11 @@ def test_a_symlink_inside_a_skill_root_does_not_open_the_allowance(tmp_path, mon
     monkeypatch.setattr(config_module, "bundled_skill_dirs", lambda: [root])
     ws = tmp_path / "ws"
     ws.mkdir()
-    decision, reason = policy.decide("copy_files", {"files": [{"src": str(root / "escape.py"), "dest": "e.py"}]}, "auto", ws)
-    assert decision == "ask" and reason.startswith("outside workspace")
+    call = {"files": [{"src": str(root / "escape.py"), "dest": "e.py"}]}
+    assert not policy._bundled_skill_copy(call, ws)
+    # DREAM-813: the copy itself is now an ordinary workspace write (its source is only read), not the exemption.
+    assert policy.decide("copy_files", call, "auto", ws) == ("allow", "")
+    assert policy.decide("copy_files", call, "ask", ws) == ("ask", "write in workspace")
 
 
 def test_the_plugin_scripts_follow_their_inputs_outside_the_workspace_without_a_sandbox(tmp_path):

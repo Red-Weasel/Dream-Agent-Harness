@@ -422,7 +422,7 @@ async def test_a_hosted_connection_reset_before_any_reply_is_asked_again(monkeyp
     events = [ev async for ev in b.ask("hi")]
     assert not [e for e in events if e.kind == "error"]
     assert events[-1].data["subtype"] == "success" and b._client.attempts == 2
-    assert sum(e.kind == "system" and "trying again" in e.data for e in events) == 1
+    assert sum(e.kind == "system" and ", retry " in e.data for e in events) == 1
     assert [m["role"] for m in b.messages] == ["system", "user", "assistant"]
 
 

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import os
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable, Iterator
 
@@ -75,6 +75,7 @@ class FileSkill:
     parent_extension: str | None = None
     disable_model_invocation: bool = False
     curated: bool = False  # True only for a shipped Dream workflow path.
+    continuity_override: bool = False  # Private handoff/pickup copy; inherits phrase routing only.
 
     @property
     def index_line(self) -> str:
@@ -341,6 +342,11 @@ def discover(dirs: Iterable[Path | str], aliases: list[str] | None = None) -> tu
                     if (found[key].root.resolve().parent == private
                             and manifest.parent.resolve().parent != private
                             and (plugin is None or found[key].parent_extension == extension_id('plugin', plugin.name))):
+                        if (plugin is None and found[key].parent_extension is None
+                                and key in {'handoff', 'pickup'}
+                                and any(path.name == key and path.resolve() == skill_root
+                                        for path in config.bundled_skill_dirs())):
+                            found[key] = replace(found[key], continuity_override=True)
                         if aliases is not None:
                             aliases.append(f'Using your edited {name} skill')
                         continue

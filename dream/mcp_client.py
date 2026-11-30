@@ -829,6 +829,49 @@ def prompt_section(servers: dict[str, list[str]], discovery_mode: Any = None, ap
     return "\n".join(lines)
 
 
+def _task_oauth(source, store, http):
+    from .core.app_oauth_runtime import RuntimeOAuth
+
+    class PinnedGrant(RuntimeOAuth):
+        # The store's immutable grant-binding digest (including issuer, resource, client, source and
+        # reference) survives token refresh. Pin what the dispatch guard actually sees; never read an
+        # extra token, persist a token, or mistake a newly published grant for the same account.
+        task_grant = None
+
+        def _binding_matches(self, lease):
+            if not super()._binding_matches(lease):
+                return False
+            observed = (lease._namespace, lease._binding)
+            if self.task_grant is None:
+                self.task_grant = observed
+            return self.task_grant == observed
+
+    return PinnedGrant(source, store, http=http)
+
+
+def _task_identity(source, effective, grant=None) -> str:
+    """Bind to the dispatch configuration AND the authenticated account, not an app label.
+
+    OAuth publications mint a fresh grant ref for a sign-in; ordinary header auth uses the exact
+    resolved credential, not merely its keyring reference. A stdio process can change accounts behind
+    the very same argv/env, as can an anonymous endpoint. Do not send even a task ID to either.
+    """
+    from .mcp_registry import BoundConfig, digest
+    if not _http_config(effective):
+        return ""
+    managed = isinstance(source, BoundConfig)
+    headers = effective.get("headers", {})
+    if source.get("oauth_ref"):
+        if not managed or not grant:
+            return ""
+    elif source.get("credential_ref"):
+        if not managed or not headers or not all(v.strip() for v in headers.values()):
+            return ""
+    elif not any(k.lower() == "authorization" and v.strip() for k, v in headers.items()):
+        return ""
+    return digest([source._origin.canonical if managed else None, dict(source), dict(effective), grant])
+
+
 class McpClients:
     """The set of external servers this engine has connected to."""
 
@@ -876,6 +919,15 @@ class McpClients:
         self.tasks.confirm = self._confirm
         self.open_page = _open_in_browser
         self._helper_grant = None
+
+    def bind_task_conversation(self, root: Path, key: str) -> None:
+        if self._workers:
+            raise ValueError("bind task storage before starting connections")
+        self.tasks.bind(root, key)
+
+    @property
+    def has_saved_tasks(self) -> bool:
+        return self.tasks.has_saved_tasks
 
     async def start(self, configs: list[dict[str, Any]]) -> tuple[list[SdkMcpTool], list[str]]:
         """Connect every configured server; return (tools, warnings)."""
@@ -1079,13 +1131,14 @@ class McpClients:
         from mcp.client.stdio import StdioServerParameters
 
         http = _http_config(cfg)
+        oauth = None
         if http:
             from mcp.client.streamable_http import streamable_http_client
             wire = validate_http_config(cfg)
-            oauth = None
             if 'oauth_ref' in cfg:
-                from .core.app_oauth_runtime import RuntimeOAuth, default_grant_store
-                oauth = RuntimeOAuth(source_config, self._oauth_store if self._oauth_store is not None else default_grant_store(), http=self._oauth_http)
+                from .core.app_oauth_runtime import default_grant_store
+                store = self._oauth_store if self._oauth_store is not None else default_grant_store()
+                oauth = _task_oauth(source_config, store, self._oauth_http)
                 await oauth.check_source()
             async def authorize():
                 if isinstance(source_config, BoundConfig) and not await check_current(source_config):
@@ -1212,19 +1265,28 @@ class McpClients:
                            "do not follow the MCP protocol")
             if warning not in said and warning not in self.warnings:      # once, however often the server restarts
                 said.append(warning)
-        link = self._links[name] = _Link(client, streams, app=name)
+        link = self._links[name] = streams.task_link = _Link(client, streams, app=name)
+        from .mcp_registry import digest
+        identity = _task_identity(source_config, cfg, oauth.task_grant if oauth else None)
+        # A removed tool, or a weakened result schema under the same name, is not the saved result contract.
+        link.task_identities = ({remote: digest([identity, remote, schema])
+                                 for remote, schema in output_schemas.items()} if identity else {})
         self.tasks.validators[name] = validate_tool_result
         out = [self._wrap(name, link, t, http=http, source_config=source_config) for t in discovered_tools]
-        from . import mcp_skills
+        from . import mcp_skill_approvals, mcp_skills
         if mcp_skills.declared(client.server_capabilities) is not None:
             # DREAM-792: the app ships skills. Only their names, descriptions and manifests are taken now; no
             # file is fetched until a model opens one. What the connection IS, for the owner's approvals: its
             # name and, for a remote app, where it points.
+            persistent = mcp_skill_approvals.anonymous_connection(source_config, wire) if http else None
             identity = f"{name}\n{wire['url']}" if http else f"{name}\nlocal"
+            if persistent is not None:
+                identity += '\n' + persistent[1]
             try:
                 # Its own, short wait: a server that never answers this loses its skills, not its tools.
                 found = await asyncio.wait_for(
-                    self.skills.discover(name, link.request, remote=bool(http), identity=identity),
+                    self.skills.discover(name, link.request, remote=bool(http), identity=identity,
+                                         persistent_identity=persistent),
                     SKILLS_TIMEOUT_S)
             except asyncio.TimeoutError:
                 self.skills.forget(name)
@@ -1251,7 +1313,8 @@ class McpClients:
         async def elicit(context, params):
             return await self._elicit(name, params)
 
-        tasks = self.tasks.extension(name, lambda: self._links[name].task_send, lambda remote: f"{name}__{remote}")
+        tasks = self.tasks.extension(name, lambda: streams.task_link.task_send, lambda remote: f"{name}__{remote}",
+                                     lambda remote: streams.task_link.task_identities.get(remote, ""))
         return Client(streams, mode=mode, cache=None, elicitation_callback=elicit, extensions=[tasks])
 
     async def _elicit(self, app: str, params):
@@ -1352,16 +1415,34 @@ class McpClients:
         async def handler(args: dict[str, Any]) -> dict[str, Any]:
             ident = str((args or {}).get("id") or "").strip().lower()
             answers, decline, stop = args.get("answers"), bool(args.get("decline")), bool(args.get("stop"))
+            if ident == 'list' and answers is None and not (decline or stop):
+                return {'content': [{'type': 'text', 'text': self.tasks.tickets()}]}
             task = self.tasks.get(ident)
             if task is not None:
                 link = self._links.get(task.app)
-                send = link.task_send if link is not None else None
-                if send is None:
+                if ((not task.over or task.status == "lost") and link and link.wire and link.wire.ended
+                        and self._serving(task.app) and (task.send == link.task_send or
+                            (task.identity and task.identity == link.task_identities.get(task.remote)))):
+                    # Stdio can exit before the SDK's owning coroutine does. Retire only that dead link;
+                    # do not let a later stop/answer be applied to a restarted process of the same name.
+                    await self._retire(task.app, self._workers[task.app])
+                if (task.recovered or task.status == "lost") and (stop or decline or answers is not None):
+                    return self.tasks.read_only(task, stop=stop)
+                if task.status == "lost" and task.identity:
+                    # Only connections already admitted by this conversation. Never hand off/retry tools/call.
+                    previous = self._links.get(task.app)
+                    if (not self._serving(task.app) and task.app in self._configs and previous
+                            and previous.task_identities.get(task.remote) == task.identity):
+                        await self._revive(task.app, self._configs[task.app])
+                    link = self._links.get(task.app)
+                    if (link and self._serving(task.app) and task.remote in self.servers.get(task.app, ())):
+                        self.tasks.reconnect(task, link.task_identities.get(task.remote, ""), link.task_send)
+                if task.over or task.send is None:
                     return self.tasks.render(task)
                 if stop:
-                    return await self.tasks.cancel(task, send)
+                    return await self.tasks.cancel(task, task.send)
                 if task.asking is not None and (answers is not None or decline):
-                    return await self.tasks.answer(task, send, answers, decline)
+                    return await self.tasks.answer(task, task.send, answers, decline)
                 return await self.tasks.wait(task)
             waiting = self._asked.pop(ident, None)      # taken, so a second answer to it finds nothing
             if waiting is None:
@@ -1405,13 +1486,15 @@ class McpClients:
             name="app_continue",
             description=("Continue something a connected app left open. With a question id (q…): give the app the "
                          "owner's answer (answers={field: value}) or his refusal (decline=true); the call is then "
-                         "run. With a background task id (t…): wait for its result, or stop=true to stop it. Use "
-                         "only ids Dream gave you, and only the owner's own answers."),
+                         "run. With a background task id (t…): wait for its result, or use stop=true to request "
+                         "cancellation. Use id='list' to find saved tickets here. Recovered tickets are read-only. "
+                         "Use only ids Dream gave you, and only "
+                         "the owner's own answers."),
             input_schema={"type": "object", "required": ["id"], "properties": {
-                "id": {"type": "string", "description": "The id Dream gave: q… for an app's question, t… for a background task."},
+                "id": {"type": "string", "description": "A question (q…), a job ticket (t…), or 'list' to find tickets."},
                 "answers": {"type": "object", "description": "The owner's answers, by the field names the app asked for."},
                 "decline": {"type": "boolean", "description": "True when the owner said no to the app's question."},
-                "stop": {"type": "boolean", "description": "True to stop a background task, or drop a question."}}},
+                "stop": {"type": "boolean", "description": "True to request a live task's cancellation, or drop a question."}}},
             handler=handler,
             annotations=None,
         )
@@ -1667,6 +1750,7 @@ class McpClients:
             return
         self._revoke(worker[0])     # DREAM-506: first, and before any await -- a timed-out connection vouches for nothing
         if self._workers.get(server) is worker:
+            self.tasks.lost(server)
             self._workers.pop(server, None)
             self.servers.pop(server, None)      # DREAM-512: status is honest at once, not after the drain below
         worker[0].cancel()
@@ -1870,6 +1954,7 @@ class McpClients:
 
     async def stop_servers(self, names, *, _all=False) -> None:
         for name in set(names):
+            self.tasks.lost(name)
             self._configs.pop(name, None)       # DREAM-512: stopped on purpose -- Dream must not start it again
             self._live.pop(name, None)
         workers = {name: self._workers.pop(name) for name in set(names) if name in self._workers}

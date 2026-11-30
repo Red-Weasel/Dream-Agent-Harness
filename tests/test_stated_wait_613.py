@@ -120,7 +120,7 @@ async def test_a_refusal_that_says_an_hour_is_not_asked_again_before_the_hour(cl
     assert events[-1].data["subtype"] == "success" and not _errors(events)
     assert client.at == [0.0, 3600.0]                            # it was 0, ~30 s, ~60 s, and only then the wait
     assert _said(events, "asked Dream to wait") == [_ASKED % "08:15 (about 1 hour)"]
-    assert clocks.inner == [] and not _said(events, "trying again")
+    assert clocks.inner == [] and not _said(events, ", retry ")
 
 
 async def test_the_stated_wait_is_not_lost_to_a_connection_that_drops_next(clocks, monkeypatch):
@@ -266,7 +266,7 @@ async def test_an_advisors_or_scoped_asks_turn_sits_out_45_seconds_inside_its_re
     client = _Timed([(429, {"retry-after": "45"}), _text_round("advice")], clocks)
     events = await _ask(b, client)
     assert events[-1].data["subtype"] == "success" and client.at == [0.0, 45.0]
-    assert not _said(events, "asked Dream to wait") and not _said(events, "trying again")      # its events show no one
+    assert not _said(events, "asked Dream to wait") and not _said(events, ", retry ")      # its events show no one
 
 
 async def test_the_leads_own_turn_still_shows_the_same_wait_to_the_owner(clocks, monkeypatch):
@@ -440,7 +440,7 @@ async def test_a_usage_limit_inside_the_stream_is_waited_for_and_the_turn_carrie
     assert wire.at == [0.0, 3600.0 + openai_compat._LIMIT_RESET_MARGIN_S]        # never at once; after the reset
     assert json.loads(wire.requests[1].content)["input"] == json.loads(wire.requests[0].content)["input"]
     assert [m["role"] for m in b.messages] == ["system", "user", "assistant"]
-    assert not _said(events, "trying again")
+    assert not _said(events, ", retry ")
 
 
 async def test_the_same_limit_inside_the_stream_twice_is_waited_for_twice(clocks, monkeypatch):
@@ -458,7 +458,7 @@ async def test_a_limit_inside_the_stream_that_states_no_reset_ends_exactly_as_be
     events = await _turn(b)
     assert len(wire.requests) == 1 and _errors(events) == [_TODAY_IN_STREAM % ""]
     assert events[-1].data["subtype"] == "server_error" and events[-1].data["failure"]["code"] == "usage_limit_reached"
-    assert clocks.slept == [] and not _said(events, "usage limit is reached") and not _said(events, "trying again")
+    assert clocks.slept == [] and not _said(events, "usage limit is reached") and not _said(events, ", retry ")
     assert [m["role"] for m in b.messages] == ["system", "user"]
 
 
