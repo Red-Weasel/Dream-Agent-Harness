@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from starlette.applications import Starlette
 
-from dream import config, presets
+from dream import config
 from dream.gui.skill_routes import routes
 from dream.skills import loader
 from dream.skills.activation import SkillSelection
@@ -24,13 +24,15 @@ def catalog(tmp_path, monkeypatch):
     return ist.inventory(refresh=True)
 
 
-def test_empty_fresh_session_preserves_tools_and_explicit_legacy_choice(catalog):
-    assert SkillSelection.from_saved(catalog).snapshot(catalog)['names'] == []
-    assert presets.session() is None  # activation never narrows startup tool policy
-    presets.set_active('Default')
-    assert SkillSelection.from_saved(catalog).snapshot(catalog)['names'] == ['review', 'writing']
-    presets.set_active('Legal')
-    assert SkillSelection.from_saved(catalog).snapshot(catalog)['names'] == ['writing']
+def test_a_new_session_starts_with_every_enabled_skill_active(catalog, monkeypatch):
+    assert SkillSelection.for_new_session(catalog).snapshot(catalog)['names'] == ['review', 'writing']
+    # DREAM-818: a presets file left on disk by an earlier Dream narrows nothing.
+    saved = config.DATA_DIR / 'config' / 'presets.json'
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.write_text('{"active": "Legal", "presets": {"Legal": {"skills": ["writing"]}}}')
+    assert SkillSelection.for_new_session(catalog).snapshot(catalog)['names'] == ['review', 'writing']
+    monkeypatch.setattr(loader, 'enabled', lambda s: s.name != 'review')   # a skill switched off is not active
+    assert SkillSelection.for_new_session(catalog).snapshot(catalog)['names'] == ['writing']
 
 
 def test_apply_is_session_owned_atomic_and_revision_guarded(catalog, monkeypatch):
@@ -64,23 +66,6 @@ def test_installed_and_skill_lookup_follow_bound_session_not_other_engine(catalo
         assert [s.name for s in ist.installed()] == ['writing']
     with bind_context(bot):
         assert ist.installed() == [catalog[0]]
-
-
-def test_saving_profile_never_applies_or_changes_tool_fields(catalog):
-    presets.set_active('Legal')
-    previous = presets.presets()['Legal']
-    revision = presets.listing()['sha256']
-    presets.save_skill_profile('Legal', ['review'], revision)
-    saved = presets.presets()['Legal']
-    assert saved['skills'] == ['review']
-    for key in ('tools', 'plugins', 'mcp'):
-        assert saved.get(key) == previous.get(key)
-    assert presets.active() == 'Legal'
-    with pytest.raises(presets.Conflict):
-        presets.save_skill_profile('Legal', [], revision)
-    presets.save_skill_profile('My review', ['review'], presets.listing()['sha256'])
-    assert presets.active() == 'Legal'
-    assert presets.presets()['My review']['skills'] == ['review']
 
 
 def test_private_override_is_information_and_unrelated_collision_still_warns(tmp_path):

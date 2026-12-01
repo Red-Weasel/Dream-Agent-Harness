@@ -60,7 +60,7 @@ INVOKE_TOOL_NAME = "tool_call"
 # Compatibility for an observed model-written envelope, never a fuzzy tool alias.
 INVOKE_COMPAT_NAME = "call"
 
-# Structural bounds, in CHARACTERS, fixed whatever the window or the size of the toolset/preset.
+# Structural bounds, in CHARACTERS, fixed whatever the window or the size of the toolset.
 DESCRIPTION_CHARS = 140       # one catalog or index description (one or two sentences)
 # All tool catalog lines together. Every tool's one-liner fits: 138 lines, 9,117 characters on 2026-11-19 (DREAM-625;
 # it was 9,000 when they were about 6,900, and the last lines no longer fitted). tests/test_tool_one_liners.py checks.

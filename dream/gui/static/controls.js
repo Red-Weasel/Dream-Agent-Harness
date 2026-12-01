@@ -150,7 +150,7 @@
   byId('dc-feedback').after(byId('dc-active'));
 
   let tab = 'settings', returnFocus = opener, busy = false, runtime = null, extensions = null;
-  let extensionRuntime = null, extensionPresets = null, extensionRead = 0;
+  let extensionRuntime = null, extensionRead = 0;
   let learning = null, learningKnown = false, profileEdited = false, profileSaved = false, settingsView = null;
   // Where the Settings tab saves (DREAM-146): the global file, or this workspace's .dream/settings.json.
   let settingsScope = 'global';
@@ -209,7 +209,7 @@
     settingsView = runtime = contextStatus = contextDefault = null;
     contextDefaultKnown = profileDefaultKnown = false; busy = false;
     delete loading.settings; delete loading.runtime; delete loading.extensions; extensionRead++;
-    extensions = extensionRuntime = extensionPresets = null;
+    extensions = extensionRuntime = null;
     byId('dc-ext-list').replaceChildren(); byId('dc-ext-counts').replaceChildren();
     state('dc-ext-state', 'Loading availability for this session…');
     byId('dc-pending').hidden = true; byId('dc-settings-content').replaceChildren();
@@ -592,7 +592,7 @@
     const current = () => read === extensionRead && epoch === settingsEpoch && scope === browserScope() && readRevision === revision;
     loading.extensions = (async () => {
       try {
-        const [catalog, live, presets] = await Promise.allSettled([api('/api/extensions'), api('/api/runtime'), api('/api/presets')]);
+        const [catalog, live] = await Promise.allSettled([api('/api/extensions'), api('/api/runtime')]);
         if(!current()) return;
         if(catalog.status !== 'fulfilled') throw catalog.reason;
         if(!Array.isArray(catalog.value.extensions)) throw new Error('Studio returned an unreadable extension catalog.');
@@ -600,61 +600,29 @@
         const mcp = live.status === 'fulfilled' ? live.value.mcp : null;
         extensionRuntime = mcp && typeof mcp.session_id === 'string' && mcp.session_id &&
           mcp.session_id === window.DREAM_SESSION?.session_id && Array.isArray(mcp.servers) ? mcp : null;
-        extensionPresets = presets.status === 'fulfilled' && Array.isArray(presets.value.presets) ? presets.value : null;
         state('dc-ext-state', ''); renderExtensions();
       } catch(error) { if(current()) state('dc-ext-state', error.message, loadExtensions); }
       finally { if(read === extensionRead) delete loading.extensions; }
     })(); return loading.extensions;
   }
   const folded = value => String(value || '').toLowerCase();
-  function savedMcpIncluded(row) {
-    if(!extensionPresets) return null;
-    if(extensionPresets.active === 'Default') return true;
-    const preset = extensionPresets.presets.find(item => item.name === extensionPresets.active);
-    if(!Array.isArray(preset?.items?.mcp) || !Array.isArray(preset?.items?.plugins)) return null;
-    return preset.items.mcp.some(name => folded(name) === folded(row.name)) ||
-      !!row.parent && preset.items.plugins.some(name => folded(name) === folded(row.parent.replace(/^plugin:/, '')));
-  }
-  function mcpAvailability(row, index) {
+  function mcpAvailability(row) {
     if(row.kind !== 'mcp') return '';
     const live = extensionRuntime?.servers.find(server => folded(server.name) === folded(row.name));
     const labels = {connected:'Connected this session',failed:'Connection failed',disabled:'Disabled for this session',
-      excluded:'Excluded by this session’s preset',not_loaded:'Not loaded in this session',disconnected:'Disconnected',
+      not_loaded:'Not loaded in this session',disconnected:'Disconnected',
       unavailable:'Connected; no tools available in this session'};
     const status = labels[live?.state] || 'Session availability not verified';
     const count = value => Number.isInteger(value) && value >= 0 ? number(value) : 'Not reported';
-    const included = savedMcpIncluded(row), preset = extensionPresets?.active;
-    const canInclude = included === false && preset && preset !== 'Default' && typeof extensionPresets.sha256 === 'string';
     const reason = typeof live?.reason === 'string' ? live.reason.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0,240) : '';
     return `<section class="dc-mcp-status" aria-label="${esc(row.name)} availability">
       <dl class="dc-meta"><dt>Preference</dt><dd>${row.enabled ? 'Enabled' : 'Disabled'} · saved configuration</dd>
-      <dt>This session</dt><dd>${esc(status)}${extensionRuntime?.preset ? ' · preset: ' + esc(extensionRuntime.preset) : ''}</dd>
-      <dt>Tools</dt><dd>${live ? `${count(live.available_count)} available · ${count(live.discovered_count)} discovered` : 'Availability not reported'}</dd>
-      <dt>New sessions</dt><dd>${preset ? `Preset: ${esc(preset)} · ${included === true ? 'included' : included === false ? 'excluded' : 'selection unverified'}` : 'Saved preset unavailable; refresh to check'}</dd></dl>
+      <dt>This session</dt><dd>${esc(status)}</dd>
+      <dt>Tools</dt><dd>${live ? `${count(live.available_count)} available · ${count(live.discovered_count)} discovered` : 'Availability not reported'}</dd></dl>
       ${reason ? `<p>${esc(reason)}</p>` : ''}
       ${!extensionRuntime ? '<p>Connection status is unavailable. On is a saved preference, not proof that this session can use the server.</p>' : ''}
-      ${included === true && live?.state === 'excluded' ? '<p>Saved inclusion applies to a new session. This session still excludes the server.</p>' : ''}
-      ${canInclude ? `<div class="dc-actions"><button type="button" data-mcp-include="${index}" data-mutate>Include in ${esc(preset)}</button></div><p>Includes this server for new sessions using that preset. The current session is unchanged.${row.enabled ? '' : ' Enable its saved preference too before starting a new session.'}</p>` : ''}
       ${live?.state === 'connected' && Array.isArray(live.tools) && live.tools.length ? `<details><summary>Available tool names</summary><p>${esc(live.tools.filter(name => typeof name === 'string').slice(0,200).join(', '))}</p></details>` : ''}
     </section>`;
-  }
-  async function includeMcp(row) {
-    if(busy || savedMcpIncluded(row) !== false || !extensionPresets || extensionPresets.active === 'Default') return;
-    const epoch = settingsEpoch, scope = browserScope(), preset = extensionPresets.active, sha256 = extensionPresets.sha256;
-    busy = true; revision++; syncDisabled();
-    try {
-      const result = await api('/api/presets', {op:'assign',preset,kind:'mcp',item:row.name,on:true,sha256}, true);
-      if(epoch !== settingsEpoch || scope !== browserScope()) return;
-      if(!Array.isArray(result?.presets) || !result.presets.find(item => item.name === preset)?.items?.mcp?.some(name => folded(name) === folded(row.name)))
-        throw new Error('Studio did not confirm preset inclusion. Refresh before trying again.');
-      extensionPresets = result; renderExtensions();
-      feedback(`${row.name} included in ${preset} for new sessions. This session is unchanged.${row.enabled ? '' : ' Enable the server preference before starting a new session.'}`);
-      window.dispatchEvent(new CustomEvent('dream:presets', {detail:'extensions'}));
-    } catch(error) {
-      if(epoch === settingsEpoch && scope === browserScope()) feedback(error.message + ' Refresh the catalog before retrying.', true);
-    } finally {
-      if(epoch === settingsEpoch && scope === browserScope()) { busy = false; syncDisabled(); byId('dc-ext-search').focus(); }
-    }
   }
   const extensionToolGroups = {rea:'REA tools', 'understand-anything':'Understand Anything tools'};
   const openToolGroups = new Set();
@@ -695,7 +663,7 @@
         typeof row.override === 'boolean' ? `Saved override: ${row.override ? 'on' : 'off'}.` : `Default: ${row.default_enabled ? 'on' : 'off'}.`;
       return `<article class="dc-extension" data-extension="${esc(row.id)}"><div class="dc-row"><div class="dc-grow"><h4>${esc(row.name)}</h4><span class="dc-subtitle">${esc(kinds[row.kind] || row.kind)}${row.portable ? ' · portable' : ''}${row.version ? ' · ' + esc(row.version) : ''}</span></div><button class="dc-switch" role="switch" aria-checked="${!!row.enabled}" aria-label="${esc(row.name)} enabled" aria-describedby="dc-ext-note-${index}" data-index="${index}" data-mutate data-blocked="${!!blocked}"><i aria-hidden="true"></i><span>${row.enabled ? 'On' : 'Off'}</span></button></div>
         ${row.description ? `<p>${esc(row.description)}</p>` : ''}<span class="dc-help" id="dc-ext-note-${index}">${esc(note)}</span>
-        ${mcpAvailability(row, index)}
+        ${mcpAvailability(row)}
         ${row.provenance === 'python-tool-module' ? `<div class="dc-actions"><button data-source-index="${index}" aria-expanded="false" aria-controls="dc-module-${index}">Review Python source</button></div><section id="dc-module-${index}" class="dc-module-review" aria-label="${esc(row.name)} source review" hidden></section>` : ''}
         ${reviewHook ? `<details open class="dc-hook-review"><summary>Review executable hook</summary><dl class="dc-meta"><dt>Argv</dt><dd>${esc(JSON.stringify(row.command))}</dd><dt>Directory</dt><dd>${esc(row.cwd)}</dd><dt>Events</dt><dd>${esc(row.events.join(', '))}</dd><dt>Failure mode</dt><dd>${row.mode === 'gate' ? 'Gate · before-tool failures deny execution' : 'Observe · failures are reported; execution continues'}</dd><dt>Timeout</dt><dd>${esc(row.timeout_s)} seconds</dd></dl><p class="dc-help">Trust is bound to the configured command and script fingerprint. This does not grant tool permissions.</p><label class="dc-trust-label"><input type="checkbox" data-trust-index="${index}">I trust ${esc(row.name)} to run this configured command</label></details>` : ''}
         <details><summary>Source & usage · ${esc(observed)}</summary><dl class="dc-meta"><dt>ID</dt><dd>${esc(row.id)}</dd><dt>Source</dt><dd>${esc(row.path || row.source || 'Not reported')}</dd><dt>Provenance</dt><dd>${esc(row.provenance || 'Not reported')}</dd>${row.sha256 ? `<dt>SHA-256</dt><dd>${esc(row.sha256)}</dd>` : ''}${row.trust_error ? `<dt>Trust error</dt><dd>${esc(row.trust_error)}</dd>` : ''}${row.parent ? `<dt>Parent</dt><dd>${esc(row.parent)}</dd>` : ''}${row.capabilities?.length ? `<dt>Capabilities</dt><dd>${esc(row.capabilities.join(', '))}</dd>` : ''}<dt>Observed</dt><dd>${esc(observed)}</dd>${row.usage?.last_observed_at ? `<dt>Last event</dt><dd>${esc(row.usage.last_observed_at)}</dd>` : ''}</dl></details></article>`;
@@ -744,15 +712,11 @@
         });
       };
     });
-    list.querySelectorAll('[data-mcp-include]').forEach(button => {
-      button.onclick = () => includeMcp(rows[Number(button.dataset.mcpInclude)]);
-    });
     list.querySelectorAll('[data-source-index]').forEach(button => {
       button.onclick = () => reviewModule(rows[Number(button.dataset.sourceIndex)], byId('dc-module-' + button.dataset.sourceIndex), button);
     });
     syncDisabled();
   }
-  window.addEventListener('dream:presets', event => { if(event.detail !== 'extensions' && dialog.open && tab === 'extensions' && !busy) loadExtensions(); });
   byId('dc-ext-search').oninput = renderExtensions;
   byId('dc-ext-kind').onchange = renderExtensions;
 

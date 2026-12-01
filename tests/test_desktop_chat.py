@@ -188,7 +188,7 @@ async def test_skills_page_adds_to_draft_without_sending(chat):
     await page.route('**/api/skills', lambda r: r.fulfill(json={'skills':[skill]}))
     await page.route('**/api/skills/verifying', lambda r: r.fulfill(json=skill))
     await page.get_by_role('button', name='Go to Skills', exact=True).click()
-    await page.locator('#dream-skills-page .library-list [data-key=verifying]').click()   # DREAM-171: a row also has its preset toggle
+    await page.locator('#dream-skills-page .library-list [data-key=verifying]').click()   # a row also has its activation toggle
     await expect(page.get_by_label('Skill Markdown', exact=True)).to_have_value('Full verification instructions.')
     await page.get_by_role('button', name='Draft a task', exact=True).click()
     await expect(page.locator('#input')).to_have_value('Use the verifying skill.')

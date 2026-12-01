@@ -461,7 +461,7 @@ async def test_the_tool_answers_from_the_sessions_helpers():
 async def test_the_engine_offers_delegate_local_to_a_claude_session_with_the_local_engine(monkeypatch, tmp_path):
     """A Claude-led session on a computer with the local engine (MachX installed) is offered delegate_local, its
     description naming the model the engine serves; no other session is. Once it is among the session's built tools
-    (a skill preset may leave it out), the session gets LocalHelpers -- its workers get the other tools, never
+    (only then), the session gets LocalHelpers -- its workers get the other tools, never
     delegate_local itself, the permission callback and the emitter -- the Claude backend gets them for the owner's
     controls, and the system prompt gets one line about it. A lead switched away from Claude is refused."""
     from dream.core import engine as engines
@@ -491,7 +491,7 @@ async def test_the_engine_offers_delegate_local_to_a_claude_session_with_the_loc
         tool = await claude._local_helper_tool()
         assert tool.name == "delegate_local" and "the local engine's qwen-local" in tool.description
         read = SimpleNamespace(name="read_file")
-        claude._attach_local_helpers({"tools": [read]})                   # a preset left it out: no helpers
+        claude._attach_local_helpers({"tools": [read]})                   # not among the built tools: no helpers
         assert claude._tool_context.local_helpers is None
         claude._attach_local_helpers({"tools": [tool, read]})
         helpers = claude._tool_context.local_helpers

@@ -1,7 +1,7 @@
 """DREAM-258 phase 2: the experimental description-first discovery mode, away from the HTTP loop.
 
 What is held here: the mode is an explicit opt-in and an unknown value never enables it; the catalog and the two
-skill indexes are bounded whatever the toolset, preset or window; a description is only ever of something real;
+skill indexes are bounded whatever the toolset, session or window; a description is only ever of something real;
 words past a line's preview stay searchable; the wrapper's unwrapping refuses instead of guessing; skill selection
 injects nothing and opens no SKILL.md in the mode, and is untouched outside it; and the accounting never turns a
 missing count into a number or a claim.
@@ -470,9 +470,9 @@ def _skills(n, curated=True):
             for i in range(n)]
 
 
-@pytest.mark.parametrize("preset", [None, object()])
-def test_the_installed_index_is_bounded_whatever_the_preset_holds(monkeypatch, preset):
-    monkeypatch.setattr("dream.presets.session", lambda: preset)
+@pytest.mark.parametrize("selected", [False, True])
+def test_the_installed_index_is_bounded_however_many_skills_the_session_has(monkeypatch, selected):
+    monkeypatch.setattr(installed_skill_tools, "_has_session_selection", lambda: selected)
     sizes = {}
     for n in (300, 5000):
         skills = _skills(n)
@@ -482,11 +482,11 @@ def test_the_installed_index_is_bounded_whatever_the_preset_holds(monkeypatch, p
         assert {line.split(" — ")[0] for line in lines} <= {s.name for s in skills}
         assert all("More detail here. More detail here." not in line for line in lines), "two sentences at most"
         sizes[n] = sum(len(line) for line in lines)
-    assert sizes[300] == sizes[5000], "a larger preset costs nothing more"
+    assert sizes[300] == sizes[5000], "more skills cost nothing more"
 
 
-def test_without_a_preset_only_curated_skills_are_described(monkeypatch):
-    monkeypatch.setattr("dream.presets.session", lambda: None)
+def test_without_a_session_selection_only_curated_skills_are_described(monkeypatch):
+    monkeypatch.setattr(installed_skill_tools, "_has_session_selection", lambda: False)
     skills = _skills(3, curated=False) + [loader.FileSkill(
         name="writing", description="Draft and revise prose.", manifest=SimpleNamespace(), root=SimpleNamespace(),
         source="test", curated=True)]
@@ -508,7 +508,7 @@ def wake(monkeypatch, tmp_path):
     state = {"learned": ["tidy-repo — when a repo needs tidying"], "skills": _skills(4)}
     monkeypatch.setattr(system_prompt.skills, "index_lines", lambda store, scope=None: list(state["learned"]))
     monkeypatch.setattr(installed_skill_tools, "installed", lambda refresh=False: state["skills"])
-    monkeypatch.setattr("dream.presets.session", lambda: None)
+    monkeypatch.setattr(installed_skill_tools, "_has_session_selection", lambda: False)
     return store, state
 
 

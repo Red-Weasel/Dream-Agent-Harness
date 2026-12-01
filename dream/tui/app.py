@@ -198,7 +198,6 @@ Commands:
   /help                 show this
   /status               effective profile, context, execution and extension state
   /profile [preset]     auto · lean · balanced · frontier; applies with /new
-  /preset [name]        skill preset (Default · Legal · Finance …): which skills and tools; applies with /new
   /extensions [verb]    list · enable <kind:name> · disable <kind:name>
   /learn [verb]         record/import a demonstration, analyze and draft a skill
   /red-team <dir> [min] scoped local exercise; /red-team off restores the workspace
@@ -2791,7 +2790,7 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             if engine is not self.engine:
                 raise ValueError('The session changed. Refresh Skills.')
             if selection is None:
-                selection = engine.skill_selection = SkillSelection.from_saved(available)
+                selection = engine.skill_selection = SkillSelection.for_new_session(available)
                 engine._tool_context.skill_selection = selection
             if action == 'skill_selection_status':
                 return selection.snapshot(available, engine.session_id)
@@ -3932,21 +3931,6 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
                 c.print(f"Invalid {cmd} command: {exc}")
             if cmd == "profile" and arg:
                 self.renderer.system("Profile saved. /new applies it to a fresh session.")
-        elif cmd == "preset":
-            from .. import presets
-            listed = presets.listing()
-            try:
-                if arg:
-                    name = next((n for n in listed["names"] if n.casefold() == arg.casefold()), arg)
-                    await asyncio.to_thread(presets.set_active, name)
-                    self.renderer.system(f"Skill preset '{name}' saved. /new applies it to a fresh session.")
-                else:
-                    c.print(Text(f"Skill preset: {self.engine.preset} this session, {listed['active']} next. "
-                                 f"Available: {' · '.join(listed['names'])}. /preset <name> chooses."))
-                    if listed["error"]:
-                        self.renderer.error(listed["error"])
-            except ValueError as exc:
-                self.renderer.error(str(exc))
         elif cmd == "resume":
             try:
                 await self._resume(arg)

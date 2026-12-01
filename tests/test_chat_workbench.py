@@ -65,7 +65,7 @@ async def test_composer_keeps_auto_context_and_measured_counts(chat):
     await expect(page.locator('#cw-bench')).to_be_visible()
     await expect(page.locator('#chat-mode')).to_be_visible()
     await expect(page.locator('#cw-context')).to_be_visible()
-    await expect(page.locator('#preset-pick')).to_be_hidden()
+    await expect(page.locator('#preset-pick, #preset-select')).to_have_count(0)   # gone with skill presets (DREAM-818)
     srv.bus.publish(Event('activity_counts', {'created': 2, 'edited': 4, 'deleted': 1, 'tools': 12}))
     srv.bus.publish(Event('stats', {'prompt_tokens': 2000, 'window': 10000, 'pp_ms': 100, 'gen_ms': 1000, 'gen_n': 20}))
     await expect(page.locator('#cw-counts')).to_have_text('created 2 · edited 4 · deleted 1 · tools 12')

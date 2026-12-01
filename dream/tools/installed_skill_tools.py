@@ -35,7 +35,7 @@ FIND_LIMIT = 25
 
 
 def installed(refresh: bool = False) -> list[loader.FileSkill]:
-    """The installed skills, discovering them on first use, narrowed by the session's skill preset (DREAM-170)."""
+    """The installed skills, discovering them on first use: the session's active ones, else every enabled one."""
     try:
         context = ctx()
     except RuntimeError:
@@ -51,9 +51,7 @@ def installed(refresh: bool = False) -> list[loader.FileSkill]:
     selection = getattr(context, 'skill_selection', None)
     if selection is not None:
         return selection.eligible(inventory(refresh))
-    from .. import presets
-    preset = presets.session()
-    return [s for s in inventory(refresh) if loader.enabled(s) and presets.keeps_skill(s, preset)]
+    return [s for s in inventory(refresh) if loader.enabled(s)]
 
 
 def model_skills(refresh: bool = False) -> list[loader.FileSkill]:
@@ -111,11 +109,10 @@ def _has_session_selection() -> bool:
 
 
 def index_lines() -> list[str]:
-    """Only the small curated index is carried at wake-up; search sees all enabled roots. A skill preset's session
-    lists that preset's skills, curated or not (DREAM-170)."""
-    from .. import presets
+    """Only the small curated index is carried at wake-up; search sees all enabled roots. A session with its own
+    active skills lists those, curated or not."""
     try:
-        explicit = _has_session_selection() or presets.session() is not None
+        explicit = _has_session_selection()
         skills = [skill for skill in model_skills() if skill.curated or explicit]
         cap = None if explicit else 1600   # an explicit selection bounds its own list
         lines, used = [], 0
@@ -131,14 +128,13 @@ def index_lines() -> list[str]:
 
 def description_index(max_chars: int | None = None) -> tuple[list[str], int]:
     """DREAM-258, description mode only: (index lines, how many skills were left out). The same skills
-    index_lines() lists -- enabled, in the session's preset, curated unless a preset is on -- each as its name and
+    index_lines() lists -- enabled, curated unless the session has its own active skills -- each as its name and
     a one-or-two-sentence description from the metadata discovery already read (never the SKILL.md body), bounded
-    in characters whatever the preset's size. What is left out stays reachable with skill_find."""
-    from .. import presets
+    in characters however many there are. What is left out stays reachable with skill_find."""
     from ..core import discovery
     try:
-        preset = presets.session()
-        skills = [skill for skill in model_skills() if skill.curated or preset is not None or _has_session_selection()]
+        explicit = _has_session_selection()
+        skills = [skill for skill in model_skills() if skill.curated or explicit]
     except (OSError, ValueError):
         return [], 0
     lines = [discovery.entry_line(skill.name, skill.description) for skill in skills]

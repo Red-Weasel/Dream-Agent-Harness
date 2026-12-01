@@ -139,7 +139,6 @@ html.dream-design.companion:not([data-dream-view=nested]) :is(#chat-mode,#read-t
 html.dream-design.companion:not([data-dream-view=nested]) :is(#chat-mode,#read-twice,#fresh-start,.cn-chip):hover:not(:disabled){border-color:var(--nd-line-strong);background:var(--nd-hover);color:var(--nd-fg1)}
 html.dream-design.companion:not([data-dream-view=nested]) #read-twice:not(.on){color:var(--nd-fg2)}
 html.dream-design.companion:not([data-dream-view=nested]) #read-twice.on{border-color:var(--nd-line-strong);background:var(--nd-select);color:var(--nd-fg1)}
-html.dream-design.companion:not([data-dream-view=nested]) #preset-pick select{border-color:var(--nd-line-strong);border-radius:4px;background-color:transparent;color:var(--nd-fg1)}
 /* A recording in progress and a waiting approval: said in the row while the bars that said them are not shown. In
    Chat the approval's card is in the conversation itself, so its chip waits for the other views. Where a view has no
    composer (Projects, Skills, Sleepwalk) the pair floats at the work area's lower right (#cn-float). */

@@ -1,9 +1,10 @@
-"""DREAM-324: paired skill selection, explicit profiles, keyboard and failure recovery."""
+"""DREAM-324: paired skill selection, keyboard and failure recovery. The profile picker, Apply profile and Save as
+profile went with skill presets (DREAM-818)."""
 import pytest
 from playwright.async_api import expect
 from test_desktop_chat import chat  # noqa: F401
 from test_workspace_library_ui import library  # noqa: F401
-from dream import presets
+from dream import config
 
 
 @pytest.fixture
@@ -34,28 +35,34 @@ async def test_keyboard_activation_is_current_session_and_preserves_startup(sele
     toggle=page.get_by_role('button',name='Deactivate writing',exact=True)
     await expect(toggle).to_have_attribute('aria-pressed','true')
     await expect(toggle).to_be_focused()
-    assert state['names']==['writing'] and not presets.user_path().exists()
+    assert state['names']==['writing'] and not (config.DATA_DIR/'config'/'presets.json').exists()
     await page.keyboard.press('Enter')
     await expect(page.get_by_role('button',name='Activate writing',exact=True)).to_have_attribute('aria-pressed','false')
     assert state['names']==[] and len(writes)==2 and prompts==[]
 
 
-async def test_profile_save_and_apply_are_separate_explicit_actions(selection):
+async def test_the_page_has_no_profile_or_preset_controls_and_asks_for_none(selection):
     page,state,writes,prompts=selection
+    asked=[]
+    async def presets_route(route):
+        asked.append(route.request.method)
+        await route.fulfill(status=404,json={'error':'Not found'})
+    await page.route('**/api/presets',presets_route)
     await page.locator('#dream-nav-skills').click()
     await page.get_by_role('button',name='Activate writing',exact=True).click()
-    await page.get_by_role('button',name='Save as profile').click()
-    await page.get_by_label('Profile name',exact=True).fill('Writing session')
-    await page.get_by_role('button',name='Save profile',exact=True).click()
-    await expect(page.get_by_label('Skill profile',exact=True)).to_have_value('Writing session')
-    assert presets.presets()['Writing session']['skills']==['writing']
-    assert presets.active()=='Default' and len(writes)==1
-    await page.get_by_role('button',name='Deactivate writing',exact=True).click()
-    await page.get_by_label('Skill profile',exact=True).select_option('Legal')
-    assert state['names']==[]
-    await page.get_by_role('button',name='Apply profile',exact=True).click()
     await expect(page.get_by_role('button',name='Deactivate writing',exact=True)).to_be_visible()
-    assert len(writes)==3 and prompts==[]
+    skills=page.locator('#dream-skills-page')
+    await expect(skills.locator('.skills-profile-toolbar, .skills-profile-form, .skills-profile-state')).to_have_count(0)
+    await expect(skills.get_by_label('Skill profile',exact=True)).to_have_count(0)
+    for gone in ('Apply profile','Save as profile','Save profile','Use for next session'):
+        await expect(skills.get_by_role('button',name=gone,exact=True)).to_have_count(0)
+    await expect(skills.locator('.skills-selection')).not_to_contain_text('rofile')     # Profile, profile
+    await expect(skills.locator('.skills-selection')).not_to_contain_text('reset')      # Preset, preset
+    await expect(skills.locator('.skills-selection')).to_contain_text('New sessions start with every enabled skill active.')
+    # The first thing in the column is the search, with no empty row or separator above it.
+    first=skills.locator('.skills-selection > *').first
+    await expect(first).to_have_class('skills-search-toolbar')
+    assert asked==[] and len(writes)==1 and prompts==[]
 
 
 async def test_failed_apply_keeps_truthful_state_and_refresh_failure_disables(selection):

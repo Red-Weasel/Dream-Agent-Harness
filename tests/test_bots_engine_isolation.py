@@ -72,7 +72,7 @@ def test_bot_memory_open_never_imports_global_state(tmp_path, monkeypatch):
 
 
 async def test_real_engines_concurrent_identity_tools_history_and_shutdown(tmp_path, monkeypatch):
-    from dream import plugins, presets
+    from dream import plugins
     from dream.memory import longterm
     from dream.tools import registry
     from dream.tools.bot_tools import bot_memory_save
@@ -82,7 +82,6 @@ async def test_real_engines_concurrent_identity_tools_history_and_shutdown(tmp_p
         raise AssertionError("A bot entered an ordinary Dream global loader")
 
     monkeypatch.setattr(plugins, "load", forbidden)
-    monkeypatch.setattr(presets, "start_session", forbidden)
     monkeypatch.setattr(longterm, "import_markdown", forbidden)
     monkeypatch.setattr(registry, "build", forbidden)
     config.IDENTITY_FILE.write_text("GLOBAL IDENTITY SENTINEL")

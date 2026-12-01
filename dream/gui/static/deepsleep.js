@@ -41,7 +41,7 @@
   const refreshButton = button('Sync workspace', 'Sync workspace', async() => { if(await refresh())message('Workspace synced. Running sessions are unchanged.');menuStatus.textContent=feedback.textContent; });
   const groupButton = button('Group task', 'Plan a group task', () => { updateGroup();groupPanel.showModal();groupPrompt.focus(); });
   const connectionsButton = button('Message board', 'Message Board: show connections and delivery activity', () => setChannelOpen(activity.hidden));
-  const workspaceButton=button('Workspace settings','Workspace settings',()=>{menuDialog.close();workspaceName.value=displayName;loadPresets();workspaceDialog.showModal();});
+  const workspaceButton=button('Workspace settings','Workspace settings',()=>{menuDialog.close();workspaceName.value=displayName;workspaceDialog.showModal();});
   const menuButton=button('Workspace ▾','Workspace menu',()=>menuDialog.showModal());
   const terminalDialog=makeDialog('New terminal','ds-terminal-dialog',()=>add);
   const repoFields=el('section',null,'ds-repo-picker ds-terminal-group');repoFields.setAttribute('aria-label','Folder');
@@ -73,9 +73,7 @@
   menuDialog.append(workspaceButton,refreshButton,el('p','Sync reads the latest board state. It does not restart terminals or reload sessions.'),menuStatus,button('Close','Close workspace menu',()=>menuDialog.close()));
   const workspaceDialog=makeDialog('Workspace settings','ds-workspace-dialog',()=>menuButton);
   const workspaceName=el('input');workspaceName.maxLength=60;workspaceName.setAttribute('aria-label','Your message label');workspaceName.onchange=()=>setDisplayName(workspaceName.value,true);
-  const workspacePreset={presetSelect:select('Skill preset for new sessions'),presetCost:el('p','','ds-preset-cost'),note:el('p','','ds-dialog-status')};
-  workspacePreset.note.setAttribute('role','status');workspacePreset.presetSelect.onchange=()=>usePreset(workspacePreset);
-  workspaceDialog.append(labeled('Your message label',workspaceName),labeled('Skill preset for new sessions',workspacePreset.presetSelect),el('p','The preset also applies to new sessions opened from Chat. Existing sessions keep their current tools and skills.'),workspacePreset.presetCost,workspacePreset.note,button('Done','Close workspace settings',()=>{setDisplayName(workspaceName.value,true);workspaceDialog.close();}));
+  workspaceDialog.append(labeled('Your message label',workspaceName),button('Done','Close workspace settings',()=>{setDisplayName(workspaceName.value,true);workspaceDialog.close();}));
   const creationControls=el('div',null,'ds-toolbar-create'),organizeControls=el('div',null,'ds-toolbar-organize');creationControls.append(add);organizeControls.append(tileButton,groupButton,connectionsButton,menuButton);
   controls.append(creationControls,organizeControls);toolbar.append(brand,controls);
   const feedback = el('p', 'Add terminals to work, or instruction nodes to prepare and connect steps.', 'ds-feedback'); feedback.setAttribute('role', 'status');
@@ -1237,39 +1235,6 @@
     catch (error) { node.note.textContent = error.message; }
     finally { node.handoffButton.disabled = false; }
   }
-  // Presets: the Chat tab's own route (/api/presets); each tells the other through the dream:presets event.
-  let presetState = null, presetLoad = null;
-  async function presetCall(body) {
-    const response = await fetch('/api/presets', body ? {method:'POST', headers:{'Content-Type':'application/json','X-Dream-Token':TOKEN}, body:JSON.stringify(body)}
-                                                : {headers:{'X-Dream-Token':TOKEN}, cache:'no-store'});
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw Error(data.error || 'Presets are unavailable.');
-    return data;
-  }
-  function loadPresets() {
-    presetLoad ||= presetCall().then(data => { presetState = data; }, error => { presetState = {error: error.message, presets: []}; })
-      .finally(() => { presetLoad = null; drawPreset(workspacePreset); });
-    return presetLoad;
-  }
-  function drawPreset(node) {
-    if (!node.presetSelect) return;
-    if (!presetState) { loadPresets(); return; }
-    const list = Array.isArray(presetState.presets) ? presetState.presets : [];
-    replaceOptions(node.presetSelect, list.map(p => [p.name, p.name]), presetState.active);
-    const cost = list.find(p => p.name === node.presetSelect.value)?.cost;
-    node.presetCost.textContent = presetState.error || (cost ? `${cost.skills} skills · ${cost.tools} tools · ~${(cost.tokens / 1000).toFixed(1)}K tokens` : '');
-    node.presetCost.title = node.presetSelect.title = node.presetCost.textContent;
-    node.presetSelect.disabled = !list.length;
-  }
-  async function usePreset(node) {
-    try {
-      await presetCall({op:'use', preset:node.presetSelect.value, sha256:presetState?.sha256});
-      node.note.textContent = `Skill preset ${node.presetSelect.value} applies to new sessions.`;
-      window.dispatchEvent(new CustomEvent('dream:presets', {detail:'deepsleep'}));
-    } catch (error) { node.note.textContent = error.message; }
-    presetState = null; loadPresets();
-  }
-  window.addEventListener('dream:presets', event => { if (event.detail !== 'deepsleep') { presetState = null; loadPresets(); } });
   function footer(node) {
     const tools = el('div', null, 'ds-footer-tools');
     const drawer = node.drawer = el('div', null, 'ds-tools-drawer');
@@ -1417,8 +1382,7 @@
     node.commandEmpty=el('p','No verified command shortcuts for this provider. Use its terminal commands.');commandSection.append(actions,node.commandEmpty);fileSection.append(fileActions);sessionSection.append(launch,repoPath,el('p','This repository stays fixed for this session, including restarts. Terminal directory changes do not retarget other sessions.'),newRepo);drawer.append(commandSection,fileSection,sessionSection);
     tools.append(repoBar);
     // The Chat tab's own controls, under the bar beside the repo (the owner, 2026-10-10): this terminal's permission
-    // mode and Handoff, through DeepSleep's relay to it, and the skill preset new sessions start with (Dream-wide,
-    // as the Chat tab's Preset), with what it costs. A native CLI keeps its own, in its terminal.
+    // mode and Handoff, through DeepSleep's relay to it. A native CLI keeps its own, in its terminal.
     if (!native(node.data)) {
       const title = node.data.title || node.data.provider, row = node.chatRow = el('div', null, 'ds-chat-row');
       node.modeChip = button('Mode…', 'Cycle permission mode in ' + title, () => cycleMode(node)); node.modeChip.className = 'ds-chip ds-mode-chip';

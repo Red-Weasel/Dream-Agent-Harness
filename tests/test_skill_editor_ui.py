@@ -2,7 +2,7 @@
 from playwright.async_api import expect
 
 from test_desktop_chat import chat  # noqa: F401
-from dream import config, presets
+from dream import config
 from dream.skills import editor
 from test_skill_editor import body
 
@@ -39,7 +39,7 @@ async def test_paste_save_reopen_edit_and_keyboard_with_real_backend(chat, tmp_p
         assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         await page.screenshot(path=f'/tmp/dream325-skill-saved-{width}.png')
     assert await page.evaluate('window.skillExecuted === undefined')
-    assert not presets.user_path().exists()
+    assert not (config.DATA_DIR / 'config' / 'presets.json').exists()
     assert prompts == []
 
 
@@ -83,5 +83,5 @@ async def test_real_override_preserves_installed_original_and_support_file(chat,
     assert (package / 'SKILL.md').read_text() == original
     assert (config.DATA_DIR / 'skills/example/notes.md').read_text() == 'Preserved reference'
     assert editor.read('example')['content'] == changed
-    assert not presets.user_path().exists()
+    assert not (config.DATA_DIR / 'config' / 'presets.json').exists()
     assert prompts == []

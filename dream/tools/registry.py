@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from claude_agent_sdk import SdkMcpTool
 
-from .. import __version__, config, extensions, presets
+from .. import __version__, config, extensions
 from ..core import policy
 from ..core.sdk_mcp_server import create_sdk_mcp_server
 from ..core.tool_validation import copy_external_marker
@@ -276,25 +276,7 @@ def build(
     for tool in discovered:
         extensions.observe_tool(tool)
     catalog = extensions.filter_tools(discovered)
-    preset = presets.session()      # DREAM-170: the session's skill preset narrows the set; Default keeps it whole
-    # A DeepSleep terminal keeps its link tools and the project board whatever its preset (the owner, 2026-10-11):
-    # its instructions send it to both, and a preset that dropped the board left "@everyone, post to the board" stuck.
-    linked_names = ({t.name for t in SESSION_TOOLS} | {t.name for t in ram_tools.RAM_TOOLS}
-                    if linked_session_enabled() else set())
-    # DREAM-803: what the owner's own Sandman switch sends the model to is kept whatever the preset, as the link
-    # tools above are. Dream tells the model "Sandman is on, call sandman_advise"; a preset made before Sandman
-    # existed dropped the tool, and the call was answered "no tool named" (the owner's Codex, 2026-11-29). While
-    # Sandman is on when the session starts, so are the agent tools its routing hands work off with (DREAM-794).
-    switched = set(sandman_tools.SANDMAN_TOOL_NAMES)
-    try:
-        from ..core import sandman as sandman_switch
-        if sandman_switch.on():
-            switched |= {t.name for t in agent_tools.AGENT_TOOLS}
-    except Exception:  # noqa: BLE001 — an unreadable switch is "off": the preset decides the agent tools
-        pass
-    tools = [extensions.guard_tool(t) for t in catalog
-             if (t.name in linked_names or t.name in switched or presets.keeps_tool(t, preset))
-             and t.name not in exclude]
+    tools = [extensions.guard_tool(t) for t in catalog if t.name not in exclude]
     # The intent boundary is inside Engine permission and hook middleware:
     # rejected attempts must never be reported as actual handler execution.
     from ..core.task_checkpoints import wrap_tool as checkpoint_tool
@@ -335,5 +317,4 @@ def build(
         "custom_names": [t.name for t in custom],
         "custom_count": len(custom),
         "warnings": warnings,
-        "catalog": catalog,  # before the preset: what the Studio's preset cost line counts from
     }

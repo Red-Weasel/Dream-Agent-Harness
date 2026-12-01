@@ -1,7 +1,7 @@
 """@everyone, post to the message board (the owner, 2026-10-11), on real Dream terminals.
 
-Three real Dream terminal processes, the "Software Development" skill preset active (as on the owner's machine) and
-a controlled model server, no GPU. The owner sends one @everyone message from the Message Board asking each terminal
+Three real Dream terminal processes, a presets file naming "Software Development" left on disk (as on the owner's
+machine; skill presets are gone, DREAM-818, and the file narrows nothing) and a controlled model server, no GPU. The owner sends one @everyone message from the Message Board asking each terminal
 to post "checking in" on the board. Expected: each terminal receives it once, posts once with ram_post, finishes without
 an error, and nothing else is sent anywhere."""
 import json
@@ -41,7 +41,7 @@ class BoardModel(LinkModel):
         self._send(''.join('data: ' + json.dumps(c) + '\n\n' for c in chunks).encode() + b'data: [DONE]\n\n', 'text/event-stream')
 
 
-async def test_everyone_posts_once_to_the_board_under_a_narrow_preset(tmp_path, monkeypatch):
+async def test_everyone_posts_once_to_the_board_with_a_leftover_presets_file(tmp_path, monkeypatch):
     root, workspace = tmp_path / 'runtime', tmp_path / 'workspace'
     (root / 'data' / 'config').mkdir(parents=True)
     workspace.mkdir()
@@ -59,8 +59,6 @@ async def test_everyone_posts_once_to_the_board_under_a_narrow_preset(tmp_path, 
             node = await board.create({'provider': 'machx', 'title': title})
             await eventually(lambda: node.state == 'ready' and node.address, 40)
             await eventually(lambda: 'you' in node.output, 30)
-            board.input(node, '/preset\r')
-            await eventually(lambda: 'Skill preset: Software Development this session' in node.output)
             ids.append(node.id)
         async with factory_page(url, 1700, 1050) as (page, errors):
             await expect(page.locator('.ds-node[data-state="ready"]')).to_have_count(3)

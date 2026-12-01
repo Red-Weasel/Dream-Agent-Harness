@@ -1,6 +1,7 @@
 """The Tools pop-up reworked (the owner, 2026-10-10): two ways to prompt a terminal, its own prompt and the
 Message Board. The draft box, Copy to terminal and the forwarding around them are gone; what used to fill the draft
-types into the terminal's own prompt, never submitted; the Chat tab's mode, Handoff and Preset sit under the bar."""
+types into the terminal's own prompt, never submitted; the Chat tab's mode and Handoff sit under the bar. The skill
+preset select of Workspace settings is gone with skill presets (DREAM-818)."""
 import json
 
 from playwright.async_api import expect
@@ -8,9 +9,6 @@ from playwright.async_api import expect
 from test_deepsleep_ui import sync, add, board_page  # noqa: F401  (board_page is the fixture)
 
 MODES = {'mode': 'auto', 'modes': ['ask', 'accept', 'auto'], 'labels': {'ask': 'asking each change', 'accept': 'accept edits on', 'auto': 'auto mode on'}}
-PRESETS = {'presets': [{'name': 'Software Development', 'cost': {'skills': 22, 'tools': 54, 'tokens': 11900}},
-                       {'name': 'Writing', 'cost': {'skills': 6, 'tools': 20, 'tokens': 4100}}],
-           'active': 'Software Development', 'sha256': 'fixture'}
 
 
 async def last_call(calls, expected):
@@ -36,10 +34,9 @@ async def routes(page):
             result = dict(MODES, read_twice=False, context='ctx 57.7k/200k (29%)')
         await route.fulfill(json={'ok': True, 'result': result})
 
-    async def presets(route):
-        if route.request.method == 'POST':
-            calls.append(route.request.post_data_json)
-        await route.fulfill(json=PRESETS)
+    async def presets(route):                     # nothing on the board asks for presets any more
+        calls.append({'presets': route.request.method})
+        await route.fulfill(status=404, json={'error': 'Not found'})
     await page.route('**/api/deepsleep/control', control)
     await page.route('**/api/presets', presets)
     return calls
@@ -88,7 +85,7 @@ async def test_a_native_shortcut_and_a_file_go_into_the_terminals_own_prompt_wit
     assert not errors
 
 
-async def test_the_chat_tabs_mode_handoff_and_preset_sit_under_the_bar_for_a_dream_terminal(board_page):
+async def test_the_chat_tabs_mode_and_handoff_sit_under_the_bar_for_a_dream_terminal(board_page):
     page, api, errors = board_page
     calls = await routes(page)
     await add(page)
@@ -111,12 +108,12 @@ async def test_the_chat_tabs_mode_handoff_and_preset_sit_under_the_bar_for_a_dre
     await page.get_by_role('button', name='Workspace menu', exact=True).click()
     await page.get_by_role('button', name='Workspace settings', exact=True).click()
     settings = page.get_by_role('dialog', name='Workspace settings', exact=True)
-    preset = settings.get_by_label('Skill preset for new sessions')
-    await expect(preset).to_have_value('Software Development')
-    await expect(settings).to_contain_text('22 skills · 54 tools · ~11.9K tokens')
-    await preset.select_option('Writing')
-    await last_call(calls, {'op': 'use', 'preset': 'Writing', 'sha256': 'fixture'})
+    await expect(settings.get_by_label('Your message label')).to_be_visible()
+    await expect(settings.get_by_label('Skill preset for new sessions')).to_have_count(0)
+    await expect(settings.locator('select')).to_have_count(0)
+    await expect(settings).not_to_contain_text('reset')                       # Preset, preset
     await settings.get_by_label('Close workspace settings', exact=True).click()
+    assert not any('presets' in call for call in calls)
     assert {'node': 'node-1', 'action': 'permission_mode'} in calls
     bar, chips, repo = (await tile.locator('.ds-repo-bar').bounding_box(), await row.bounding_box(),
                         await tile.locator('.ds-repo-badge').bounding_box())

@@ -76,7 +76,7 @@ class ProgramTransport(Transport):
 
 @pytest.fixture
 def isolated_startup(monkeypatch, tmp_path):
-    from dream import config, hooks, mcp_client, plugins, presets
+    from dream import config, hooks, mcp_client, plugins
     from dream.core import engine as engine_module, policy, subagents
     from dream.media import blender_live
     from dream.memory.embeddings import Embedder, Reranker
@@ -123,9 +123,6 @@ def isolated_startup(monkeypatch, tmp_path):
     monkeypatch.setattr(plugins, 'mcp_servers', lambda: [])
     monkeypatch.setattr(plugins, 'tool_dirs', lambda: [])
     monkeypatch.setattr(plugins, 'loaded', lambda: [])
-    monkeypatch.setattr(presets, 'start_session', lambda: ('Default', None))
-    monkeypatch.setattr(presets, 'session', lambda: None)
-    monkeypatch.setattr(presets, '_CATALOG', list(presets._CATALOG))
     monkeypatch.setattr(policy, '_CUSTOM_NAMES', set(policy._CUSTOM_NAMES))
     monkeypatch.setattr(registry, '_SOURCE', dict(registry._SOURCE))
     monkeypatch.setattr(context, '_CTX', None)

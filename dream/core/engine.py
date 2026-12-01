@@ -208,7 +208,6 @@ class Engine:
         self._pending_council = ()
         self._handoff_unavailable = ""
         self._backend_available = False
-        self.preset = "Default"   # DREAM-170: set when the session starts
         if moe is not None:
             provider = moe.orchestrator
         self.provider: Provider = provider if isinstance(provider, Provider) else get_provider(provider)
@@ -320,9 +319,6 @@ class Engine:
             await start_bot_engine(self)
             return
         config.ensure_dirs()
-        from .. import presets
-        # DREAM-170: the skill preset is fixed here for the whole session (a change applies to the next one).
-        self.preset, preset_warning = presets.start_session()
         embedder = None
         reranker = None
         if config.SEMANTIC_MEMORY:
@@ -348,7 +344,7 @@ class Engine:
         if getattr(self, 'bot', None) is None:
             from ..skills.activation import SkillSelection
             from ..tools.installed_skill_tools import inventory
-            self.skill_selection = SkillSelection.from_saved(inventory())
+            self.skill_selection = SkillSelection.for_new_session(inventory())
             self._tool_context.skill_selection = self.skill_selection
         from .execution import probe_sandbox
         self.execution_capability = await probe_sandbox(self.execution_scope)
@@ -393,10 +389,9 @@ class Engine:
         enabled_mcp = extensions.filter_mcp_configs(configured_mcp)
         enabled_names = {c['name'] for c in enabled_mcp}
         self._mcp_inventory = [{'name': c['name'], 'enabled': c['name'] in enabled_names,
-                               'included': presets.keeps_mcp(c, presets.session()),
                                'parent': ('plugin:' + c['_dream_plugin']) if c.get('_dream_plugin') else None}
                               for c in configured_mcp]
-        mcp_cfgs = [c for c in enabled_mcp if presets.keeps_mcp(c, presets.session())]
+        mcp_cfgs = enabled_mcp
         # Child agents inherit this session's admitted definitions, not a fresh
         # unfiltered global catalog or another session's configuration.
         from copy import deepcopy
@@ -424,7 +419,6 @@ class Engine:
                                ask_readers=bot.asked_readers() if bot is not None else frozenset())
         self._built_tools = built
         self._attach_local_helpers(built)
-        presets.set_catalog(built.get("catalog", []))   # the Skills workspace's preset costs count from it
         # DREAM-137: a Claude consultation runs with the main path's tool server and
         # this session's executor, under Dream's policy in the consult's mode.
         self._tool_context.claude_tools = {
@@ -435,7 +429,7 @@ class Engine:
         self._tool_context.program_executor = self._execute_tool_program
         self._tool_context.capability_lookup = self.capability_lookup
         self.tool_warnings = (plugin_warnings + built["warnings"] + mcp_warnings
-                              + merge_warnings + live_warnings + connect_warnings + ([preset_warning] if preset_warning else []))
+                              + merge_warnings + live_warnings + connect_warnings)
         # What the other loaders said about plugin parts belongs on /plugins,
         # where a person goes looking for it (Gate 12).
         # Provenance, not a text guess: the registry prefixes a plugin's tool
@@ -643,7 +637,7 @@ class Engine:
                                       for row in unavailable_mcp)
                           + '\nThese are availability facts, not proof a package is absent from the machine. '
                             'skill_find also reports matching configured MCP servers. Do not suggest installing '
-                            'an already configured server or silently change the owner\'s preset.')
+                            'an already configured server.')
 
         if self.provider.kind not in ("anthropic", "cli"):
             names = ", ".join(self._local_subs)
@@ -713,8 +707,9 @@ class Engine:
         return delegate_local_tool(model=model, limit=limit, names=sorted(local_subagents()))
 
     def _attach_local_helpers(self, built) -> None:
-        """DREAM-213: the session's local helpers, once delegate_local is among its built tools (a skill preset may
-        leave it out): their workers get the session's other tools, its permission callback and its emitter."""
+        """DREAM-213: the session's local helpers, once delegate_local is among its built tools (it is offered only
+        on a computer with the local engine): their workers get the session's other tools, its permission callback
+        and its emitter."""
         if any(tool.name == "delegate_local" for tool in built["tools"]):
             from .local_helpers import LocalHelpers
             self._tool_context.local_helpers = LocalHelpers(
@@ -1981,21 +1976,17 @@ class Engine:
         available = {tool.name for tool in extensions.filter_tools(tools)}
         rows = []
         seen = set()
-        preset = getattr(self, 'preset', 'Default')
         for item in getattr(self, '_mcp_inventory', []):
             name = item['name']
             if name in seen:
                 continue
             seen.add(name)
             enabled = extensions.is_enabled('mcp:' + name, parent=item.get('parent'))
-            included = item['included']
             discovered = list(connected.get(name, []))
             usable = [name + '__' + remote for remote in discovered if name + '__' + remote in available]
             worker = workers.get(name)
             if not enabled:
                 state, reason = 'disabled', 'Disabled in Extensions; execution is blocked.'
-            elif not included:
-                state, reason = 'excluded', f'Excluded by this session\'s {preset} preset. Include it and start a new session.'
             elif not item['enabled'] and name not in connected:
                 state, reason = 'not_loaded', 'Enabled after this session started; start a new session to connect it.'
             elif name in failures:
@@ -2009,11 +2000,11 @@ class Engine:
                 state, reason = 'not_loaded', 'Connection has not completed discovery.'
             else:
                 state, reason = 'disconnected', 'No live connection in this session. Check startup warnings and start a new session.'
-            rows.append({'name': name, 'enabled': enabled, 'included': included, 'state': state,
+            rows.append({'name': name, 'enabled': enabled, 'state': state,
                          'reason': reason, 'discovered_count': len(discovered),
-                         'available_count': len(usable) if enabled and included else 0,
-                         'tools': usable if enabled and included else []})
-        return {'session_id': getattr(self, 'session_id', None), 'preset': preset, 'servers': rows}
+                         'available_count': len(usable) if enabled else 0,
+                         'tools': usable if enabled else []})
+        return {'session_id': getattr(self, 'session_id', None), 'servers': rows}
 
     async def _ask_owner_app_skill(self, skill):
         """DREAM-792: ask the owner whether a model may read a skill shipped by a remote connected app. True /

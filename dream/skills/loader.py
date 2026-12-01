@@ -50,8 +50,8 @@ MAX_DEPTH = 4
 HEADER_MAX_CHARS = 16384
 
 _MANIFEST = "SKILL.md"
-# DREAM-174: the Skills editor's copy of a plugin's skill names its plugin here, so the plugin's switch and presets
-# cover the copy too. Read only inside the private library (DATA_DIR/skills).
+# DREAM-174: the Skills editor's copy of a plugin's skill names its plugin here, so the plugin's switch
+# covers the copy too. Read only inside the private library (DATA_DIR/skills).
 COPY_MARKER = ".dream-copy.json"
 
 

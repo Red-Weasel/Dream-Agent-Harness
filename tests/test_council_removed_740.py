@@ -42,7 +42,6 @@ def test_the_two_tools_are_not_registered_anywhere_a_session_builds_its_tools():
     assert importlib.util.find_spec("dream.tools.moe_tools") is None
     assert not {tool.name for tool in _session_tools()} & set(GONE)
     built = registry.build(extra_tools=[*NATIVE_TOOLS, *DEMONSTRATION_TOOLS, *CAPABILITY_TOOLS])
-    assert not {tool.name for tool in built["catalog"]} & set(GONE)
     assert not set(built["names"]) & set(GONE)
     assert not set(ONE_LINERS) & set(GONE)
     assert not policy.builtin_names() & set(GONE)

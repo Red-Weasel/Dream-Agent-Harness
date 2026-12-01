@@ -137,11 +137,10 @@ html.dream-design.companion footer .hint{margin-block:8px 0;padding:0 8px;gap:4p
 html.dream-design.companion :is(#chat-mode,#read-twice,#fresh-start){min-height:24px;padding:2px 10px;border:1px solid var(--ch-line);border-radius:999px;background:none;color:var(--ch-quiet);font:inherit}
 html.dream-design.companion :is(#chat-mode,#read-twice,#fresh-start):hover:not(:disabled){border-color:var(--ch-line-strong);background:none;color:var(--ch-text)}
 html.dream-design.companion #read-twice.on{border-color:var(--plum-line);background:var(--plum);color:var(--ch-text)}
-html.dream-design.companion #preset-pick select{min-height:22px;color:var(--ch-quiet);border-color:var(--ch-line)}
-/* The two selects of the Chat view. WebKitGTK (the desktop's engine) paints its own themed menu button for a select whatever
-   the background says -- grey, about 29 px tall -- where Chromium draws the flat control (tests/test_chat_webkit.py). They are
+/* The feed toolbar's select. WebKitGTK (the desktop's engine) paints its own themed menu button for a select whatever
+   the background says -- grey, about 29 px tall -- where Chromium draws the flat control (tests/test_chat_webkit.py). It is
    drawn here instead, with a chevron in the quiet text colour (the theme's --dim, #b6b9ce: a data URI cannot read a token). */
-html.dream-design.companion :is(#preset-pick select,.feed-toolbar select){-webkit-appearance:none;appearance:none;padding-right:22px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23b6b9ce' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5l3 3 3-3'/%3E%3C/svg%3E");background-position:right 6px center;background-size:12px;background-repeat:no-repeat}
+html.dream-design.companion .feed-toolbar select{-webkit-appearance:none;appearance:none;padding-right:22px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23b6b9ce' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5l3 3 3-3'/%3E%3C/svg%3E");background-position:right 6px center;background-size:12px;background-repeat:no-repeat}
 /* The keyboard hint has no room beside the controls in a 768 px row (it was cut to "Enter to sen..."); the Send button's tooltip says it. */
 html.dream-design.companion footer .hint .keys{display:none}
 /* A phone-width window: narrower gutters, the same for the column and the composer. */

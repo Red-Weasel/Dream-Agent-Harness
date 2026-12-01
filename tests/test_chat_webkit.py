@@ -495,32 +495,31 @@ async def test_stop_is_the_round_button_while_a_turn_runs(desktop, tmp_path):
     assert {'action': 'interrupt'} in controls, controls
 
 
-async def test_selects_are_drawn_flat_like_the_other_controls(desktop, tmp_path):
+async def test_the_select_is_drawn_flat_like_the_other_controls(desktop, tmp_path):
     """WebKitGTK paints a themed menu button (grey, about 29 px tall) for a select whatever its background says;
-    chat.css draws the two selects of the Chat view itself, so the row under the composer keeps its one 24 px line."""
+    chat.css draws the Chat view's select itself, and the row under the composer keeps its one 24 px line (the skill
+    preset select that sat in that row is gone, DREAM-818)."""
     srv, wk, _, _ = desktop
     await converse(srv, wk)
     await wk.js("(() => { document.getElementById('main').scrollTop = 0; return true; })()")
-    await wk.wait("document.getElementById('preset-select').options.length > 0")
+    assert await wk.js("document.getElementById('preset-select') === null && document.getElementById('preset-pick') === null")
     info = await wk.js("""(() => { const box = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
             return {x: r.x, y: r.y, w: r.width, h: r.height, appearance: s.appearance, bg: s.backgroundColor, image: s.backgroundImage.slice(0, 24)}; };
-        return {preset: box(document.getElementById('preset-select')), detail: box(document.getElementById('feed-detail')),
+        return {detail: box(document.getElementById('feed-detail')),
                 row: box(document.querySelector('footer .hint')), mode: box(document.getElementById('chat-mode'))}; })()""")
-    preset, detail, row = info['preset'], info['detail'], info['row']
-    assert preset['appearance'] == 'none' and detail['appearance'] == 'none', info
-    assert preset['h'] <= 24 and row['h'] <= 24.5 and detail['h'] <= 32, info                 # the row is one line of 24 px controls
-    assert 'svg' in preset['image'] and 'svg' in detail['image'], info                        # each keeps a chevron
-    # What was painted: inside each select, left of its text, and beside it.
-    points = [[preset['x'] + 2, preset['y'] + preset['h'] / 2], [row['x'] + 3, row['y'] + 2],
-              [detail['x'] + 3, detail['y'] + detail['h'] / 2], [detail['x'] - 6, detail['y'] + detail['h'] / 2]]
+    detail, row = info['detail'], info['row']
+    assert detail['appearance'] == 'none', info
+    assert row['h'] <= 24.5 and detail['h'] <= 32, info                                       # the row is one line of 24 px controls
+    assert 'svg' in detail['image'], info                                                     # it keeps a chevron
+    # What was painted: inside the select, left of its text, and beside it.
+    points = [[detail['x'] + 3, detail['y'] + detail['h'] / 2], [detail['x'] - 6, detail['y'] + detail['h'] / 2]]
     painted = (await wk.call('snapshot', pixels=points))['pixels']
     near = lambda a, b: all(abs(x - y) <= 6 for x, y in zip(a, b))
-    assert near(painted[0], painted[1]), painted                                              # Preset: the row's own surface, no grey fill
     # Feed detail: painted as the stylesheet says (its own background, or the surface beside it when that is
     # clear), never the toolkit's grey button
     own = [float(v) for v in __import__('re').findall(r'[\d.]+', detail['bg'])]
-    expected = [round(v) for v in own[:3]] if len(own) == 3 or (len(own) > 3 and own[3] >= 0.99) else painted[3]
-    assert near(painted[2], expected), (painted, detail['bg'])
+    expected = [round(v) for v in own[:3]] if len(own) == 3 or (len(own) > 3 and own[3] >= 0.99) else painted[1]
+    assert near(painted[0], expected), (painted, detail['bg'])
     await wk.shot('selects.png', tmp_path)
 
 

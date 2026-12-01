@@ -1,14 +1,13 @@
-"""DREAM-172 domain skills: format, real Dream tool names that their presets keep, working links, the owner's
+"""DREAM-172 domain skills: format, real Dream tool names, working links, the owner's
 disclaimers and scope lines, and no near-duplicate text of the installed third-party skill packs (word 8-gram overlap;
 DREAM_SKILL_OVERLAP_ROOTS, default ~/.claude/plugins and ~/.claude/skills, skipped where none exist)."""
-import json
 import os
 import re
 from pathlib import Path
 
 import pytest
 
-from dream import config, presets
+from dream import config
 from dream.skills import loader
 from dream.tools import installed_skill_tools as ist, registry
 from dream.tools.capability_tools import CAPABILITY_TOOLS
@@ -17,26 +16,32 @@ from dream.tools.native import NATIVE_TOOLS
 
 ROOT = Path(__file__).resolve().parents[1] / "skills" / "domains"
 TOOLS = list(registry._BASE_TOOLS) + list(NATIVE_TOOLS) + DEMONSTRATION_TOOLS + CAPABILITY_TOOLS
-BUILTIN = json.loads(presets.BUILTIN_PATH.read_text())["presets"]
+# The domains whose skills must carry the owner's line (DREAM-172). They were the built-in skill presets' lists;
+# the presets are gone (DREAM-818), the skills and their lines stay.
+CARRY_A_LINE = {
+    "not legal advice": ("contract-review", "clause-comparison", "nda-triage", "legal-research-memo",
+                         "compliance-checklist"),
+    "not financial, tax or investment advice": ("financial-statements", "variance-analysis", "cash-flow-forecast",
+                                                "reconciliation", "unit-economics"),
+    "Defensive use only": ("threat-model", "secure-code-review", "dependency-audit", "incident-triage",
+                           "hardening-checklist"),
+}
 SKILLS, WARNINGS = loader.discover([ROOT])
 
 
-def test_every_domain_skill_is_well_formed_and_owned_by_a_preset():
+def test_every_domain_skill_is_well_formed():
     assert not WARNINGS and len(SKILLS) == len(list(ROOT.iterdir())) == 34
-    listed = {name for p in BUILTIN.values() for name in p["skills"]}
-    assert listed <= {s.name for s in SKILLS} | set(config.CURATED_SKILLS)
     for skill in SKILLS:
         text = skill.manifest.read_text(encoding="utf-8")
         assert skill.root.name == skill.name and not skill.curated and skill.provenance == "dream-owned", skill.name
         assert 0 < len(skill.description) <= 150 and 1500 <= len(text) <= 3500, skill.name
         assert all(f"\n## {h}\n" in text for h in ("Method", "Output", "Checks", "Pitfalls")), skill.name
-        assert skill.name in listed, skill.name
         for link in re.findall(r"\]\(([^)]+)\)", text):
             assert link.startswith("https://") or (skill.root / link).is_file(), (skill.name, link)
 
 
-def test_the_tools_named_are_real_and_kept_by_every_preset_that_lists_the_skill():
-    groups = {t.name: presets.group(t) for t in TOOLS}
+def test_the_tools_named_are_real_and_declared():
+    groups = {t.name: t.handler.__module__.rsplit(".", 1)[-1] for t in TOOLS}   # a tool's group: its module
     curated = loader.discover(config.bundled_skill_dirs())[0]
     for skill in SKILLS + curated:
         text = skill.manifest.read_text(encoding="utf-8")
@@ -46,32 +51,15 @@ def test_the_tools_named_are_real_and_kept_by_every_preset_that_lists_the_skill(
         assert named <= set(groups), (skill.name, named - set(groups))
         if not skill.curated:
             assert set(skill.capabilities) == named, skill.name              # the manifest declares what it uses
-        needs = (set(skill.capabilities) & set(groups)) | named              # declared and mentioned (DREAM-174)
-        for preset in (p for p in BUILTIN.values() if skill.name in p["skills"]):
-            kept = presets.CORE_TOOLS | {n for n, g in groups.items() if g in preset["tools"] or n in preset["tools"]}
-            assert needs <= kept, (skill.name, needs - kept)
-
-
-def test_every_built_in_preset_lists_all_its_skills_in_the_wake_index(monkeypatch):
-    monkeypatch.setattr(ist, "_CACHE", None)
-    installed = {s.name for s in ist.inventory(refresh=True)}
-    for name, preset in BUILTIN.items():
-        monkeypatch.setattr(presets, "_SESSION", presets._normal(name, preset))
-        listed = {line.split(" — ")[0] for line in ist.index_lines()}
-        assert set(preset["skills"]) & installed <= listed, (name, set(preset["skills"]) & installed - listed)
 
 
 def test_legal_finance_and_security_carry_their_lines():
-    lines = {"Legal": "not legal advice", "Finance": "not financial, tax or investment advice",
-             "Security": "Defensive use only"}
-    for preset, line in lines.items():
-        for name in BUILTIN[preset]["skills"]:
-            if (ROOT / name).is_dir():
-                assert line in (ROOT / name / "SKILL.md").read_text(), name
+    for line, names in CARRY_A_LINE.items():
+        for name in names:
+            assert line in (ROOT / name / "SKILL.md").read_text(), name
 
 
-def test_default_searches_them_but_lists_only_the_curated_index(monkeypatch):
-    monkeypatch.setattr(presets, "_SESSION", None)
+def test_search_sees_them_and_the_curated_index_does_not_list_them(monkeypatch):
     monkeypatch.setattr(ist, "_CACHE", None)
     names = {s.name for s in ist.installed(refresh=True)}
     assert {s.name for s in SKILLS} <= names

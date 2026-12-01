@@ -161,7 +161,7 @@ When one model is not enough, the main model can ask the others you are signed i
 - **Artifacts** — pages, reports, images, media and documents the session produced, with a live preview beside
   the chat. PDF and Office files preview as pages.
 - **Projects** — saved workspaces with their instructions and documents.
-- **Skills** — read, edit and write reusable skills; presets choose what a new session loads.
+- **Skills** — read, edit and write reusable skills; a new session has every enabled skill.
 - **Memories** — durable Markdown memory you can read and edit, with keyword recall and optional semantic search.
 - **Sleepwalk** — written instructions that run on a schedule, read-only, with optional Gmail, Google Calendar
   and Telegram connectors.

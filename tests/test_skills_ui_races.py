@@ -54,25 +54,6 @@ async def test_name_changes_only_frontmatter_without_destroying_description(sele
     await expect(text).to_have_value(body)
 
 
-async def test_profile_draft_survives_refresh_and_selection_and_deleted_choice(selection):
-    page, state, _, _ = selection
-    await page.route('**/api/presets', lambda r:r.fulfill(json={'presets':[{'name':'Saved','items':{'skills':['writing']}}],'sha256':'p1'}))
-    await page.locator('#dream-nav-skills').click()
-    await page.get_by_label('Skill profile', exact=True).select_option('Saved')
-    await page.get_by_role('button', name='Save as profile', exact=True).click()
-    name = page.get_by_label('Profile name', exact=True)
-    await name.fill('My unsaved profile')
-    await page.get_by_role('button', name='Activate writing', exact=True).click()
-    await expect(name).to_have_value('My unsaved profile')
-    await page.route('**/api/presets', lambda r:r.fulfill(json={'presets':[],'sha256':'p2'}))
-    await page.locator('#dream-skills-page').get_by_role('button', name='Refresh', exact=True).click()
-    await expect(name).to_have_value('My unsaved profile')
-    await page.get_by_role('button', name='Cancel', exact=True).click()
-    await expect(page.get_by_label('Skill profile', exact=True)).to_have_value('')
-    await expect(page.get_by_role('button', name='Apply profile', exact=True)).to_be_disabled()
-    assert state['names'] == ['writing']
-
-
 async def test_save_blocks_discard_and_destination_but_preserves_typing_and_new_metadata(selection):
     page, _, _, _ = selection
     gate = asyncio.Event()
@@ -203,24 +184,6 @@ async def test_read_answer_after_close_does_not_reopen_instructions(selection):
     await page.wait_for_timeout(100)
     await expect(page.get_by_role('heading', name='Instructions you can shape')).to_be_visible()
     await expect(page.get_by_label('Skill Markdown', exact=True)).to_have_count(0)
-
-
-async def test_profile_failure_preserves_name_and_cancel_restores_keyboard_focus(selection):
-    page, _, _, _ = selection
-    await page.locator('#dream-nav-skills').click()
-    await page.get_by_role('button', name='Save as profile', exact=True).click()
-    name = page.get_by_label('Profile name', exact=True)
-    await name.fill('Keep this name')
-    await page.route('**/api/presets', lambda r:r.fulfill(status=503, content_type='text/plain', body='Temporarily unavailable'))
-    await page.get_by_role('button', name='Save profile', exact=True).focus()
-    await page.keyboard.press('Enter')
-    await expect(page.locator('#dream-skills-page .library-status')).to_contain_text('Request failed (503)')
-    await expect(name).to_have_value('Keep this name')
-    await expect(name).to_be_editable()
-    await expect(page.get_by_role('button', name='Save profile', exact=True)).to_be_enabled()
-    await page.get_by_role('button', name='Cancel', exact=True).focus()
-    await page.keyboard.press('Enter')
-    await expect(page.get_by_role('button', name='Save as profile', exact=True)).to_be_focused()
 
 
 async def test_save_refresh_failure_still_reports_saved_and_keeps_current_revision(selection):

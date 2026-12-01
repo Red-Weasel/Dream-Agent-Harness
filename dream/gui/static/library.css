@@ -112,22 +112,17 @@ html[data-dream-view=skills] .studio-foot,html[data-dream-view=projects] .studio
 @media(max-width:600px){.library-keyboard-hint{display:none}.dream-design[data-banners=collapsed] .dream-library .library-heading{flex-direction:row;flex-wrap:wrap}.library-list{max-height:170px}}
 @media(min-width:601px) and (max-width:900px){.library-filters{grid-template-columns:1fr}}
 
-/* DREAM-171: the Skills workspace -- library, preset and editor side by side (narrower below 1280 px); below
-   1100 px the preset sits under the library, below 600 px everything stacks. */
+/* DREAM-171: the Skills workspace -- the library and the editor side by side (narrower below 1280 px); below
+   600 px everything stacks. */
 .library-layout.skills-workspace{grid-template-columns:minmax(220px,280px) minmax(220px,280px) minmax(0,1fr)}
 .library-row{display:flex;gap:6px;align-items:flex-start}
 .library-row>button:first-child:first-child{flex:1;min-width:0}
 .dream-library .library-list .library-assign{flex:none;align-self:flex-start;width:34px;min-height:34px;height:34px;margin-top:10px;padding:0;border-radius:50%;text-align:center;font-size:15px;line-height:1}
 .dream-library .library-assign[aria-pressed=true]{border-color:#646464;background:#131313}
-.library-preset-col{min-width:0;border-radius:12px}
-.library-preset-head label{margin-bottom:6px}
-.library-preset-head .library-meta{font-size:12px;margin:0 0 12px}
-.library-preset-col.drop{outline:2px dashed #e1007d;outline-offset:3px}
-.dream-library .library-cost{font-size:12px;border-top:1px solid var(--line);padding-top:10px;margin-top:14px}
 .skills-workspace textarea.skill-markdown{min-height:max(480px,calc(100vh - 300px))}
 @media(max-width:1279px){.library-layout.skills-workspace{grid-template-columns:minmax(190px,230px) minmax(190px,230px) minmax(0,1fr);gap:16px}}
-@media(max-width:1099px){.library-layout.skills-workspace{grid-template-columns:minmax(210px,280px) minmax(0,1fr)}.skills-workspace .library-sidebar{grid-column:1;grid-row:1}.skills-workspace .library-preset-col{grid-column:1;grid-row:2}.skills-workspace .library-detail{grid-column:2;grid-row:1/span 2}.skills-workspace .library-list{max-height:38vh}}
-@media(max-width:600px){.library-layout.skills-workspace{grid-template-columns:1fr}.skills-workspace :is(.library-sidebar,.library-preset-col,.library-detail){grid-column:1;grid-row:auto}.skills-workspace textarea.skill-markdown{min-height:300px}}
+@media(max-width:1099px){.library-layout.skills-workspace{grid-template-columns:minmax(210px,280px) minmax(0,1fr)}.skills-workspace .library-sidebar{grid-column:1;grid-row:1}.skills-workspace .library-detail{grid-column:2;grid-row:1/span 2}.skills-workspace .library-list{max-height:38vh}}
+@media(max-width:600px){.library-layout.skills-workspace{grid-template-columns:1fr}.skills-workspace :is(.library-sidebar,.library-detail){grid-column:1;grid-row:auto}.skills-workspace textarea.skill-markdown{min-height:300px}}
 
 .memory-row { display:flex; align-items:flex-start; gap:8px; }
 .memory-row > input[type=checkbox] { flex:none; width:auto; min-width:0; margin:14px 0 0; }
@@ -169,14 +164,13 @@ html[data-dream-view=skills] .studio-foot,html[data-dream-view=projects] .studio
 .dream-design .dream-library .library-list::-webkit-scrollbar-track{background:transparent}
 .dream-design .dream-library .library-list::-webkit-scrollbar-thumb{background:var(--line-strong);border-radius:8px}
 .dream-design .dream-library .library-list::-webkit-scrollbar-thumb:hover{background:var(--line-strong)}
-/* The editor panel: narrower, so the library and preset columns get the room. */
+/* The editor panel: narrower, so the library column gets the room. */
 .dream-design :is(.dream-panel,.library-editor){border:1px solid color-mix(in srgb,var(--line) 90%,transparent);border-radius:14px;background:color-mix(in srgb,var(--panel) 94%,transparent);box-shadow:none;padding:22px 24px}
 .dream-design .library-editor h2{font-size:19px;letter-spacing:-.01em}
 .dream-design .dream-library :is(input,textarea,select){background:var(--bg);border-color:var(--line);color:var(--fg)}
 .dream-design .dream-library :is(input,textarea,select):hover{border-color:var(--line-strong)}
 .dream-design .dream-library button:not(.primary):not(.library-assign):not(.library-list .library-row>button:first-child):not(.sw-tabs button):not(.lucid-style):not(.lucid-file){background:var(--raised);border-color:var(--line-strong);color:var(--fg);border-radius:8px}
 .dream-design .library-layout.skills-workspace{grid-template-columns:minmax(240px,1fr) minmax(240px,1fr) minmax(0,2.1fr);gap:28px}
-.dream-design .skills-workspace .library-preset-col{padding-left:0}
 @media(max-width:1279px){.dream-design .library-layout.skills-workspace{grid-template-columns:minmax(200px,1fr) minmax(200px,1fr) minmax(0,1.6fr);gap:18px}}
 @media(max-width:1099px){.dream-design .library-layout.skills-workspace{grid-template-columns:minmax(220px,300px) minmax(0,1fr);gap:18px}}
 @media(max-width:600px){.dream-design .library-layout.skills-workspace{grid-template-columns:1fr;gap:16px}.dream-design .dream-library .library-list{padding-right:10px}}
@@ -224,10 +218,6 @@ html[data-dream-view=skills] .studio-foot,html[data-dream-view=projects] .studio
 /* DREAM-326: paired selection stays compact beside the persistent instructions. */
 #dream-skills-page .skills-selection-workspace{display:grid;grid-template-columns:minmax(390px,min(46%,640px)) minmax(0,1fr);gap:24px;align-items:start}
 #dream-skills-page .skills-selection{min-width:0}
-#dream-skills-page .skills-profile-toolbar{display:flex;align-items:end;gap:8px 12px;padding:0 0 16px;border-bottom:1px solid var(--line);margin-bottom:16px;flex-wrap:wrap}
-#dream-skills-page .skills-profile-toolbar label{margin:0;min-width:0;flex:1 1 190px}
-#dream-skills-page .skills-profile-state{flex:1 1 160px;align-self:center;font-size:12px;color:var(--dim)}
-#dream-skills-page .skills-profile-form{display:flex;align-items:end;gap:12px;flex-wrap:wrap;width:100%}
 #dream-skills-page .skills-search-toolbar{display:grid;grid-template-columns:1fr;gap:12px;align-items:end}
 #dream-skills-page .skills-search-toolbar label{margin:0}
 #dream-skills-page .skills-search-toolbar .library-filters{margin:0;grid-template-columns:1fr 1fr}
@@ -269,9 +259,6 @@ html[data-dream-view=skills] .studio-foot,html[data-dream-view=projects] .studio
   #dream-skills-page .skills-table .library-list{max-height:38vh}
 }
 @media(max-width:600px){
-  #dream-skills-page .skills-profile-toolbar{gap:8px}
-  #dream-skills-page .skills-profile-toolbar label{flex-basis:100%}
-  #dream-skills-page .skills-profile-state{flex-basis:100%}
   #dream-skills-page .skills-column-headings h2{font-size:13px;padding:12px 10px}
   #dream-skills-page .skills-catalog-cell>button,#dream-skills-page .skills-active-cell{padding:12px 10px}
   #dream-skills-page .skills-active-cell{gap:7px}

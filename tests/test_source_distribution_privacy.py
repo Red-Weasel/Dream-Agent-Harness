@@ -15,6 +15,9 @@ import zipfile
 
 import pytest
 
+# The archive root carries the package's version; read it so a version bump does not break these fixtures.
+VERSION = tomllib.loads((Path(__file__).resolve().parents[1] / 'pyproject.toml').read_text())['project']['version']
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts/audit_source_distribution.py'
 PRIVATE = 'skills/thinking-out-loud/references/example.md'
@@ -113,14 +116,14 @@ def fixture_members():
             paths.append(next((ROOT / selected).rglob('SKILL.md')).relative_to(ROOT).as_posix())
     paths += list(auditor().required_runtime_assets(ROOT))
     data = {p: (ROOT / p).read_bytes() for p in paths}
-    data['PKG-INFO'] = b'Metadata-Version: 2.4\nName: dream\nVersion: 0.2.0\n'
+    data['PKG-INFO'] = f'Metadata-Version: 2.4\nName: dream\nVersion: {VERSION}\n'.encode()
     return data
 
 
 def write_archive(path, members, extras=()):
     with tarfile.open(path, 'w:gz') as archive:
         for name, body in members.items():
-            info = tarfile.TarInfo('dream-0.2.0/' + name)
+            info = tarfile.TarInfo(f'dream-{VERSION}/' + name)
             info.size = len(body)
             archive.addfile(info, io.BytesIO(body))
         for info, body in extras:
@@ -192,7 +195,7 @@ def test_explicit_build_rules_exclude_private_canaries_without_gitignore(archive
 @pytest.mark.parametrize('kind', [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE])
 def test_audit_rejects_nonregular_members(tmp_path, kind):
     archive = tmp_path / 'source.tar.gz'
-    member = tarfile.TarInfo('dream-0.2.0/dream/linked')
+    member = tarfile.TarInfo(f'dream-{VERSION}/dream/linked')
     member.type = kind
     member.linkname = 'dream/__init__.py'
     write_archive(archive, fixture_members(), [(member, b'')])
@@ -212,7 +215,7 @@ def test_audit_requires_build_inputs(tmp_path, missing):
 
 def test_audit_rejects_duplicate_member(tmp_path):
     archive = tmp_path / 'source.tar.gz'
-    member = tarfile.TarInfo('dream-0.2.0/dream/__init__.py')
+    member = tarfile.TarInfo(f'dream-{VERSION}/dream/__init__.py')
     write_archive(archive, fixture_members(), [(member, b'')])
     with pytest.raises(ValueError):
         auditor().audit(archive, ROOT)
@@ -253,7 +256,7 @@ def test_audit_rejects_member_byte_budget_before_reading(tmp_path):
     archive = tmp_path / 'source.tar.gz'
     module = auditor()
     with tarfile.open(archive, 'w:gz') as stream:
-        member = tarfile.TarInfo('dream-0.2.0/dream/huge')
+        member = tarfile.TarInfo(f'dream-{VERSION}/dream/huge')
         member.size = module.MAX_MEMBER_BYTES + 1
         stream.addfile(member)  # A malicious header, without allocating its claimed body.
     with pytest.raises(ValueError, match='budget'):

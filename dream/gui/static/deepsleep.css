@@ -264,16 +264,14 @@
   background:transparent;border:1px solid #303030;color:#b8b8b8}
 #dream-deepsleep .ds-chat-row .ds-chip:hover:not(:disabled),#dream-deepsleep .ds-chat-row .ds-chip:focus-visible{border-color:#f0609e;color:#f2f2f2}
 #dream-deepsleep .ds-chat-row .ds-mode-chip[data-mode=auto]{border-color:#f0609e;color:#b8b8b8;background:#131313}
-#dream-deepsleep .ds-chat-row .ds-preset-pick{display:flex;align-items:center;gap:5px;margin:0}
 #dream-deepsleep .ds-chat-row select{font-size:10.5px;padding:0 4px;height:18px;max-width:130px;min-height:0}
-#dream-deepsleep .ds-chat-row .ds-preset-cost{color:#a6a6a6;white-space:nowrap}
 #dream-deepsleep .ds-chat-row .ds-read-chip.on{border-color:#f0609e;color:#b8b8b8;background:#131313}
 #dream-deepsleep .ds-chat-row .ds-ctx-info{color:#f5cf70;white-space:nowrap}
 
 /* The tile's bottom area, polished (the owner, 2026-10-11; this block overrides the layered rules above).
    Two even rows. Row one: Tools and the repo on the left, Out in the middle, the terminal's id and Effort on the
-   right. Row two: three groups -- this terminal's mode and context | Read x2 and Handoff | the skill preset and
-   what it costs -- that wrap as whole groups on a narrow tile and never overlap. Every control is 24 px tall,
+   right. Row two: two groups -- this terminal's mode and context | Read x2 and Handoff -- that wrap as whole
+   groups on a narrow tile and never overlap. Every control is 24 px tall,
    11 px text, 6 px apart; groups are 14 px apart. */
 #dream-deepsleep .ds-node .ds-footer-tools{padding:6px 10px 7px;background:#050505;border-top:1px solid #303030}
 #dream-deepsleep .ds-node .ds-footer-tools .ds-repo-bar{min-height:24px;gap:8px;flex-wrap:nowrap}
@@ -294,10 +292,6 @@
 #dream-deepsleep .ds-node .ds-footer-tools .ds-mode-chip::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;
   background:currentColor;vertical-align:1px;opacity:.85}
 #dream-deepsleep .ds-node .ds-footer-tools .ds-ctx-info{font:10.5px ui-monospace,monospace;color:#d8b968;white-space:nowrap}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-preset-pick{display:flex;align-items:center;gap:6px;margin:0;color:#a6a6a6;min-width:0;flex-shrink:0}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-preset-pick select{height:24px;max-width:160px;min-width:90px;padding:0 6px;border-radius:6px;
-  font-size:11px;background:#101010;border:1px solid #303030;color:#b8b8b8;text-overflow:ellipsis}
-#dream-deepsleep .ds-node .ds-footer-tools .ds-preset-cost{font-size:10.5px;color:#a6a6a6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 
 /* Factory camera: board geometry stays in world units, chrome stays at readable size. */
 #dream-deepsleep .ds-canvas{position:relative;flex:1;min-height:120px;min-width:0;overflow:hidden;display:flex;flex-direction:column}

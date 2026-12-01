@@ -92,13 +92,6 @@ async def test_sdk_only_executes_canonical_name(tmp_path):
         assert not result.is_error and any(c.type == 'image' for c in result.content)
 
 
-def test_preset_selection_uses_exact_name():
-    from dream import presets
-    for name in ('see', 'view_image'):
-        assert presets.keeps_tool(vision.view_image, {'tools': frozenset({name}),
-            'mcp': frozenset(), 'plugins': frozenset()}) is (name == 'view_image')
-
-
 async def test_engine_bridge_requires_exact_name_and_validates_before_permission(tmp_path):
     from dream.core.engine import Engine
     image = tmp_path / 'fixture.png'

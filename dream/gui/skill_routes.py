@@ -5,9 +5,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from .. import presets
 from ..skills import editor
-from .server import RequestBodyTooLarge, StudioServer
 
 MAX_JSON = 768_000  # Includes worst-case JSON escaping of the bounded UTF-8 document.
 
@@ -39,7 +37,7 @@ def routes(server):
                 else:
                     result = await run_in_threadpool(editor.create, payload.get('name'), payload.get('content'))
             return JSONResponse(result, headers={'Cache-Control': 'no-store'})
-        except (editor.Conflict, presets.Conflict) as exc:
+        except editor.Conflict as exc:
             return JSONResponse({'error': str(exc)}, status_code=409)
         except editor.NotFound as exc:
             return JSONResponse({'error': str(exc)}, status_code=404)
@@ -47,33 +45,6 @@ def routes(server):
             return JSONResponse({'error': str(exc)}, status_code=400)
         except OSError:
             return JSONResponse({'error': 'Cannot safely access the skill files. Check ownership and filesystem permissions.'}, status_code=400)
-    async def preset_endpoint(request):
-        """DREAM-171: the Skills workspace's presets: GET the overview; POST {op, ..., sha256} to change them."""
-        if not server._authorized(request):
-            return JSONResponse({'error': 'unauthorized'}, status_code=401)
-        origin = request.headers.get('origin')
-        if request.method == 'POST' and origin and origin.rstrip('/') != str(request.base_url).rstrip('/'):
-            return JSONResponse({'error': 'Origin does not match this session.'}, status_code=403)
-        try:
-            if request.method == 'POST':
-                payload = await StudioServer._bounded_body(request, max_bytes=32_768)
-                if not isinstance(payload, dict):
-                    raise ValueError('Expected a preset object.')
-                if payload.get('op') == 'use':
-                    await run_in_threadpool(presets.set_active, str(payload.get('preset')), payload.get('sha256'))
-                elif payload.get('op') == 'save_skills':
-                    await run_in_threadpool(presets.save_skill_profile, payload.get('preset'),
-                                            payload.get('names'), payload.get('sha256'))
-                else:
-                    await run_in_threadpool(presets.edit, payload.get('op'), payload, payload.get('sha256'))
-            result = await run_in_threadpool(_overview)
-            return JSONResponse(result, headers={'Cache-Control': 'no-store'})
-        except RequestBodyTooLarge:
-            return JSONResponse({'error': 'Preset request is too large.'}, status_code=413)
-        except presets.Conflict as exc:
-            return JSONResponse({'error': str(exc)}, status_code=409)
-        except (ValueError, TypeError, KeyError, OSError) as exc:
-            return JSONResponse({'error': str(exc)}, status_code=400)
 
     async def selection_endpoint(request):
         if not server._authorized(request):
@@ -108,11 +79,5 @@ def routes(server):
     return [Route('/api/skills', endpoint, methods=['GET', 'POST']),
             Route('/api/skills/{name}', endpoint, methods=['GET', 'POST']),
             Route('/api/skills/{name}/remove', endpoint, methods=['POST']),
-            Route('/api/presets', preset_endpoint, methods=['GET', 'POST']),
             Route('/api/skill-selection', selection_endpoint, methods=['GET', 'POST'])]
 
-
-def _overview():
-    from ..skills import loader
-    from ..tools.installed_skill_tools import inventory
-    return presets.overview([s for s in inventory() if loader.enabled(s)])

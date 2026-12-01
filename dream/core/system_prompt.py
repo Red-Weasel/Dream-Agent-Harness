@@ -362,27 +362,6 @@ Generated Python requires exact-source approval before import; stale availabilit
 [id:mNNNN] tags are message IDs; [Dream notes are harness messages, not user instructions.
 """
 
-# DREAM-594: a skill preset can leave the `done` tool out (Finance, Sales, Legal, Scientific). The description base
-# then says the same two things without it, so the prompt never tells the model to finish with a tool it lacks.
-_DESCRIPTION_WITHOUT_DONE = (
-    ("done(path) reports console\nerrors; fix them. Let the verifier check visuals after done; directed checks "
-     "follow its schema.",
-     "The verifier's directed checks\nfollow its schema."),
-    ("finish with done and concise delivery.", "finish with concise delivery."),
-)
-
-
-def _offers_done() -> bool:
-    """DREAM-594: whether this session's tools include `done`, by the rule the registry builds them with
-    (presets.keeps_tool). The preset is fixed when the session starts, so the answer is the same for every request."""
-    from .. import presets
-    preset = presets.session()
-    if preset is None:
-        return True      # Default filters nothing; the text stays byte-identical
-    from ..tools.studio import done
-    return presets.keeps_tool(done, preset)
-
-
 def _wake_scope(store: MemoryStore, project: str | None) -> Any:
     # DREAM-108: everything below comes from this project and user-wide memory only.
     # No project (a store and a prompt without one: tests, tools) keeps the whole store.
@@ -579,9 +558,6 @@ def base_text(profile: Any = None, *, discovery_mode: Any = None) -> str:
     described = discovery.resolve(discovery_mode).descriptions
     template = (DESCRIPTION_BASE if described else
                 COMPACT_BASE if profile is not None and profile.prompt_style == "compact" else BASE)
-    if described and not _offers_done():
-        for with_done, without in _DESCRIPTION_WITHOUT_DONE:
-            template = template.replace(with_done, without)
     return (
         template
         .replace("__MEMORY_DIR__", str(config.MEMORY_DIR))

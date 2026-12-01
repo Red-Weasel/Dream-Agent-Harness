@@ -267,7 +267,7 @@ async def test_engine_start_builds_the_tool_set_with_the_bot(scout, monkeypatch)
     engine = App(provider="machx", workspace=scout.work, bot=scout.home, gui=False)._boot_engine()
     with pytest.raises(_Stop):
         await engine.start()
-    assert builds == []  # Bots never load the global custom tools/preset registry.
+    assert builds == []  # Bots never load the global custom tools registry.
     assert engine._tool_context.bot is engine.bot
     names = set(engine.tool_names)
     assert "bot_sentinel" in names and {"read_file", "write_file", "run_bash", "skill_find"} <= names
@@ -438,7 +438,7 @@ def test_without_bot_nothing_changes(tmp_path, monkeypatch):
         assert "SENTINEL-BOT" in bot and "SENTINEL-GLOBAL" not in bot and "SENTINEL-PROJECT" not in bot
     finally:
         store.close()
-    # M7: a linked (DeepSleep) terminal keeps its RAM tools whatever its preset, but never past an explicit exclude.
+    # M7: a linked (DeepSleep) terminal has its RAM tools, but never past an explicit exclude.
     monkeypatch.setenv("DREAM_DEEPSLEEP_NODE_ID", "node-1")
     linked = registry.build(exclude=frozenset({"ram_post"}))
     assert "ram_post" not in linked["names"] and "ram_read" in linked["names"] and "session_send" in linked["names"]

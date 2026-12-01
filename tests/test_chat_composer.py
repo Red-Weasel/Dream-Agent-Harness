@@ -176,7 +176,7 @@ async def test_no_sideways_scroll_idle_and_busy_at_390_720_1100(chat, width):
         assert all(r <= edge + 0.5 for r in rights), (width, state, rights, edge)
 
 
-@pytest.mark.skip(reason="the row of Read x2, New chat, the preset and the numbers under the composer is not shown in the chat "
+@pytest.mark.skip(reason="the row of Read x2, New chat and the numbers under the composer is not shown in the chat "
                          "window any more (its controls moved into the composer's own row, Tools and the counts line); the rows "
                          "under the composer are measured by test_prompt_rows_642.py")
 async def test_the_row_under_the_composer_keeps_its_controls_and_wraps(chat):
@@ -184,7 +184,7 @@ async def test_the_row_under_the_composer_keeps_its_controls_and_wraps(chat):
     srv.bus.publish(Event('stats', {'pp_ms': 1200, 'pp_n': 4000, 'prompt_tokens': 4000, 'gen_ms': 5000, 'gen_n': 130, 'window': 262144, 'cached': 2000}))
     await expect(page.locator('#perf')).to_contain_text('decode 26.0 tok/s')
     row = page.locator('footer .hint')
-    for selector in ('#chat-mode', '#read-twice', '#fresh-start', '#preset-select', '#perf'):   # the same controls as before
+    for selector in ('#chat-mode', '#read-twice', '#fresh-start', '#perf'):   # the same controls as before
         await expect(row.locator(selector)).to_be_visible()
     assert await row.evaluate("e => getComputedStyle(e).flexWrap") == 'wrap'
     hint, composer = await box(page, 'footer .hint'), await box(page, 'footer .composer')
@@ -192,7 +192,7 @@ async def test_the_row_under_the_composer_keeps_its_controls_and_wraps(chat):
     await page.set_viewport_size({'width': 390, 'height': 844})
     assert await row.evaluate('e => e.scrollWidth <= e.clientWidth + 1')     # it wraps; it does not scroll
     assert (await box(page, 'footer .hint'))['h'] > hint['h'] + 10
-    for selector in ('#chat-mode', '#read-twice', '#fresh-start', '#preset-select', '#perf'):
+    for selector in ('#chat-mode', '#read-twice', '#fresh-start', '#perf'):
         await expect(row.locator(selector)).to_be_visible()
     # They still work: Read x2 toggles, the mode chip asks Dream for its mode.
     await page.locator('#read-twice').click()

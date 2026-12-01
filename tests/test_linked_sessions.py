@@ -245,13 +245,12 @@ async def test_model_cannot_supply_ancestry_or_credentials(bridge):
 
 
 @pytest.mark.parametrize('child', [False, True])
-def test_registry_offers_session_tools_only_to_children_even_with_narrow_preset(monkeypatch, child):
+def test_registry_offers_session_tools_only_to_children(monkeypatch, child):
     from dream.tools import registry
     from dream.core import task_checkpoints
     monkeypatch.setattr(registry, '_load_custom_tools', lambda: ([], []))
     monkeypatch.setattr(registry.extensions, 'filter_tools', lambda tools: tools)
     monkeypatch.setattr(registry.extensions, 'guard_tool', lambda tool: tool)
-    monkeypatch.setattr(registry.presets, 'session', lambda: {'tools': frozenset(), 'plugins': frozenset()})
     monkeypatch.setattr(task_checkpoints, 'wrap_tool', lambda tool: tool)
     monkeypatch.setattr(registry, 'create_sdk_mcp_server', lambda *args: {})
     monkeypatch.setattr('dream.core.backends.anthropic.always_load', lambda server, names: server)

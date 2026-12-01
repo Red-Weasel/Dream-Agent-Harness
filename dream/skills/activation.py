@@ -24,10 +24,9 @@ class SkillSelection:
         self.warning = warning
 
     @classmethod
-    def from_saved(cls, skills):
-        from .. import presets
-        names, source, warning = presets.initial_skill_names(skills)
-        return cls(names, source=source, warning=warning)
+    def for_new_session(cls, skills):
+        """A session starts with every enabled skill active (DREAM-818: nothing saved narrows it)."""
+        return cls([s.name for s in skills if loader.enabled(s)], source='All enabled skills')
 
     def eligible(self, skills):
         return [s for s in skills if s.name.casefold() in self.names and loader.enabled(s)]

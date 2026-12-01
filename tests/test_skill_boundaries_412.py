@@ -6,7 +6,7 @@ import signal
 
 import pytest
 
-from dream import config, presets
+from dream import config
 from dream.skills import editor, loader, selection
 from dream.core.invocations import expand_invocation
 
@@ -45,31 +45,6 @@ def test_bundle_stat_denial_is_a_refusal(skill, monkeypatch):
 @pytest.mark.parametrize('limit', [0, -1])
 def test_bundle_nonpositive_limit_is_empty(skill, limit):
     assert loader.bundled_names(skill, limit) == []
-
-
-def test_missing_saved_preset_is_named_accurately(monkeypatch, skill):
-    monkeypatch.setattr(presets, '_read_user', lambda: ({'active': 'Gone'}, 'sha'))
-    monkeypatch.setattr(presets, 'presets', lambda: {})
-    names, label, warning = presets.initial_skill_names([skill])
-    assert names == []
-    assert 'Gone' in warning and 'does not exist or is malformed' in warning
-    assert 'could not be read' not in warning
-
-
-def test_preset_name_and_reserved_name_errors_identify_rule():
-    with pytest.raises(ValueError, match='control'):
-        presets._new_name('bad\x01name', {})
-    with pytest.raises(presets.PresetsError, match='reserved'):
-        presets._normal('Default', {k: [] for k in presets.KEYS})
-
-
-def test_bad_builtin_override_is_not_labeled_edited(monkeypatch):
-    monkeypatch.setattr(presets, '_builtins', lambda: {'Fixture': {'skills': ['example']}})
-    monkeypatch.setattr(presets, '_read_user', lambda: ({'presets': {'Fixture': {'skills': 2}}}, 'sha'))
-    result = presets.overview([])
-    row = next(r for r in result['presets'] if r['name'] == 'Fixture')
-    assert row['origin'] == 'builtin'
-    assert row['warning'] and 'ignored' in row['warning']
 
 
 def test_explicit_invocation_accepts_unicode_separator(skill, monkeypatch):

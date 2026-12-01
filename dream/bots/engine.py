@@ -156,7 +156,7 @@ async def start_bot_engine(engine) -> None:
     denied = getattr(engine.bot, 'denied_tools', frozenset())
     if denied:
         tools = [tool for tool in tools if tool.name not in denied]
-    # Scoped native tools do not run the global custom-tool/preset loader. Wrapping
+    # Scoped native tools do not run the global custom-tool loader. Wrapping
     # still binds Engine authorization, execution and ToolContext for every call.
     engine._built_tools = {"tools": [engine._wrap_tool(wrap_action_receipt(engine, tool)) for tool in tools],
                            "server": None, "exempt_tool_ids": [], "custom_names": [],

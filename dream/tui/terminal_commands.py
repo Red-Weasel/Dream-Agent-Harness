@@ -30,7 +30,6 @@ COMMANDS = {
     'plugins': 'Show loaded plugins and loading failures',
     'mcp': 'List connected MCP servers and their tools',
     'profile': 'Choose the context profile for the next session',
-    'preset': 'Choose the skills and tools preset for the next session',
     'extensions': 'List, enable or disable extensions',
     'learn': 'Record a demonstration and draft a skill',
     'red-team': 'Start or stop a scoped local exercise',

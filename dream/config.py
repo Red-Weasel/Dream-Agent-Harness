@@ -95,7 +95,7 @@ def bundled_skill_dirs() -> list[Path]:
 
 
 # DREAM-172: Dream's domain skills (skills/domains/<name>). Discovered like any Dream-owned skill but not curated:
-# searchable everywhere, listed in the wake index only by a skill preset that names them.
+# searchable everywhere, listed in the wake index only for a session that has them among its active skills.
 DOMAIN_SKILL_DIRS = [root / 'domains' for root in dict.fromkeys((ROOT / 'skills', PKG_DIR.parent / 'skills',
                                                                    PKG_DIR / 'resources' / 'skills'))]
 

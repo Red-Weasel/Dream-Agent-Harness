@@ -189,13 +189,8 @@ button:disabled{opacity:.35;cursor:default}
 #fresh-start{background:none;border:1px solid var(--line);color:var(--faint);font:inherit;border-radius:999px;padding:2px 11px;cursor:pointer}
 #fresh-start:hover:not(:disabled){color:var(--fg);border-color:var(--dim)}
 #fresh-start:disabled{opacity:.45;cursor:not-allowed}
-/* DREAM-170: the skill preset for new sessions, beside the prompt; the row wraps on a narrow window, never scrolls sideways. */
+/* The row under the prompt wraps on a narrow window, never scrolls sideways. */
 footer .hint{flex-wrap:wrap;row-gap:4px}
-#preset-pick{white-space:nowrap}
-#preset-pick select{background:none;border:1px solid var(--line);color:var(--faint);font:inherit;border-radius:6px;padding:0 3px;max-width:11em}
-#preset-cost{white-space:nowrap}
-/* Below the companion's side-by-side width (1000 px) the hint keeps its one line and the preview its height: the cost moves into the select's tooltip. */
-@media (max-width:999px){.companion #preset-cost{display:none}.companion #preset-pick select{max-width:8.5em}}
 /* The desktop pane (480 px): the keyboard hint yields its width to the pills rather than wrap the row, which would take a line from the preview. */
 .companion footer .hint .keys{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 main::-webkit-scrollbar,.tool pre::-webkit-scrollbar{width:9px;height:9px}
@@ -516,7 +511,6 @@ table.artsheet td.n{color:var(--faint);text-align:right}
     <span>⏎ send · ⇧⏎ newline</span><span>one session, two views</span>
     <button id="read-twice" type="button" aria-pressed="false" title="Read ×2: the model reads each message you type twice (only your words, never the history)">Read ×2</button>
     <button id="fresh-start" type="button" title="Handoff: rewrite this conversation as one short Handoff now: your requests, Dream&#39;s last reply, the files written this session and open tasks. Earlier detail stays in the session transcript. Between turns only; typing /handoff does the same.">Handoff</button>
-    <label id="preset-pick" title="Skill preset for new sessions: the skills and tools a new session starts with. This session keeps its own. Manage presets in Skills.">Preset <select id="preset-select" aria-label="Skill preset for new sessions"></select></label><span id="preset-cost"></span>
     <span id="perf" title="Last request: prompt reading speed, generation speed, and how full the context window is"></span>
     <span id="counts"></span>
   </div>
@@ -1026,7 +1020,6 @@ function handle(m){
       ].filter(Boolean).join('');
       companion?.session(s);
       if(s.workspace_session_id&&document.documentElement.dataset.workspaceSynchronized!=='true')window.DreamWorkspaceVisibility?.setSynchronized(false);
-      loadPresets();
       break;
     }
     case 'text_delta': {
@@ -1267,47 +1260,6 @@ async function freshStart(){
   finally{ if(b) b.disabled = working; }
 }
 document.addEventListener('click', e => { if(e.target.closest?.('#fresh-start')) freshStart(); });
-// Skill presets (DREAM-170/171): the select chooses the preset NEW sessions start with, with what it costs. One source
-// of truth, /api/presets, shared with the Skills workspace; each tells the other through a dream:presets event.
-let presetState = null;
-let presetGeneration = 0, presetSaving = false;
-async function presetFetch(body){
-  const r = await fetch('/api/presets', body ? {method:'POST', headers:{'Content-Type':'application/json','X-Dream-Token':TOKEN}, body: JSON.stringify(body)}
-                                            : {headers:{'X-Dream-Token':TOKEN}, cache:'no-store'});
-  const data = await r.json().catch(() => ({}));
-  if(!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
-  return data;
-}
-async function loadPresets(){
-  const sel = $('preset-select'); if(!sel || presetSaving) return;
-  const generation = ++presetGeneration;
-  try{
-    const state = await presetFetch();
-    if(generation !== presetGeneration) return;
-    presetState = state;
-    sel.replaceChildren(...presetState.presets.map(p => new Option(p.name, p.name, false, p.name === presetState.active)));
-    const c = presetState.presets.find(p => p.name === sel.value)?.cost;
-    sel.title = $('preset-cost').textContent = presetState.error || ((c ? `${c.skills} skills · ${c.tools} tools · ~${(c.tokens / 1000).toFixed(1)}K tokens` : '')
-      + (sel.value === presetState.session ? '' : ' · new sessions'));
-  }catch(e){ if(generation === presetGeneration) $('preset-cost').textContent = 'Presets unavailable: ' + e.message; }
-}
-document.addEventListener('change', async e => {
-  if(e.target.id !== 'preset-select' || !presetState || presetSaving) return;
-  const sel = e.target, requested = sel.value;
-  // Reads started before this mutation cannot replace its confirmed snapshot.
-  // Events during the write are covered by the mandatory refresh afterward.
-  presetSaving = true;
-  ++presetGeneration;
-  sel.disabled = true;
-  try{
-    presetState = await presetFetch({op:'use', preset:requested, sha256:presetState.sha256});
-    sel.value = presetState.active;
-    sysline(`Skill preset ${presetState.active} applies to new sessions (New chat or /new).`);
-    window.dispatchEvent(new CustomEvent('dream:presets', {detail:'composer'}));
-  }catch(err){ sel.value = presetState.active; sysline(err.message, 'error'); }
-  finally{ presetSaving = false; await loadPresets(); sel.disabled = false; }
-});
-window.addEventListener('dream:presets', e => { if(e.detail !== 'composer') loadPresets(); });
 // The project's phased plan (update_plan): a one-line strip left of the prompt box, collapsed by default, the
 // phases in a popover on click (#88), with the age of the last update, stale after 30 minutes (#89). The age
 // comes from the plan event's updated_at (the write's time); a reload replays the retained event.

@@ -159,7 +159,7 @@ def test_unsearchable_manifest_check_preserves_other_roots(healthy, monkeypatch)
 @pytest.mark.parametrize('name', ['x' * 241, 'tab\there'])
 async def test_inventory_consumers_keep_healthy_skill_and_commands(healthy, monkeypatch, name):
     from types import SimpleNamespace
-    from dream import config, extensions, plugins, presets
+    from dream import config, extensions, plugins
     from dream.gui import server
     from dream.skills import editor
     from dream.skills.activation import SkillSelection
@@ -174,11 +174,10 @@ async def test_inventory_consumers_keep_healthy_skill_and_commands(healthy, monk
     monkeypatch.setattr(installed, '_NOTES', [])
     monkeypatch.setattr(extensions, '_RUNTIME', {})
     monkeypatch.setattr(extensions, '_USAGE_WARNINGS', [])
-    monkeypatch.setattr(presets, '_read_user', lambda: ({'active': presets.DEFAULT}, 'fixture'))
     plugins.load()
     inventory = installed.inventory(refresh=True)
     assert [s.name for s in inventory] == ['healthy']
-    assert [s.name for s in SkillSelection.from_saved(inventory).eligible(inventory)] == ['healthy']
+    assert [s.name for s in SkillSelection.for_new_session(inventory).eligible(inventory)] == ['healthy']
     rows = extensions.catalog(refresh=True)
     assert [r['id'] for r in rows['extensions'] if r['kind'] == 'skill'] == ['skill:healthy']
     assert rows['warnings']

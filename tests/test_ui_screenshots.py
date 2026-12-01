@@ -55,7 +55,6 @@ async def test_skills_tab_screenshot(size):
             await expect(page.locator('#stream')).to_contain_text('no error table')
             await page.screenshot(path=str(OUT / f'{LABEL}-{size[0]}-chat.png'))
             await page.locator('#dream-nav-skills').click()
-            await page.get_by_label('Preset', exact=True).select_option('Software Development')
             await page.locator('[data-key=api-design]').first.click()
             await expect(page.get_by_label('Skill Markdown', exact=True)).to_have_value(re.compile('API design'))
             await page.wait_for_timeout(300)

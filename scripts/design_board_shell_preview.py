@@ -74,7 +74,6 @@ def shell_routes(static: Path, token: str, nonce: str, workspace: Path, headers:
         'runtime': {'workspace': str(workspace), 'provider': 'preview', 'model': 'No model running',
                     'run': {'state': 'idle'}, 'execution': {'checked': False, 'reason': 'Isolated preview'},
                     'performance': {'supported': False}},
-        'presets': {'presets': [], 'active': '', 'session': '', 'sha256': ''},
         'telemetry': {}, 'artifacts': {'session': [], 'earlier': []},
         'commands': {'commands': []},
     }

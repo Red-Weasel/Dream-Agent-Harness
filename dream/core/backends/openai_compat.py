@@ -8927,7 +8927,7 @@ class OpenAICompatBackend(Backend):
                 "its list will not run, and your reply ends the check.]\n\n" + spec.prompt + "\n\n" + prompt)})
         else:
             # Recovery reads are read-only and run-bound; do not widen any other
-            # worker capability. Extension/preset/permission checks still apply.
+            # worker capability. Extension/permission checks still apply.
             if subagent_type not in self._NOT_DISPATCHED and 'artifact_read' in self.tools_by_name:
                 if 'artifact_read' not in names:
                     names.append('artifact_read')

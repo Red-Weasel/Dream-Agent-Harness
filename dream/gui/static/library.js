@@ -22,8 +22,7 @@
     return data;
   }
   const pages = {};
-  // The list column: search, Show and Sort, count, keyboard hint and rows. DREAM-174: the Skills page's preset column
-  // is built by the same function, so the two columns are identically structured.
+  // The list column: search, Show and Sort, count, keyboard hint and rows.
   function sidebar(view, title, key=view, cls='library-sidebar') {
     const aside = node('aside',null,{class:cls,'aria-label':title+' list'});
     const search = node('input',null,{type:'search',placeholder:'Search '+title.toLowerCase(),'aria-label':'Search '+title.toLowerCase()});
@@ -90,29 +89,27 @@
   const removingSkills=new Set();
   skills.actions.append(button('Refresh',safe(skills,()=>skills.refresh())),button('New skill',()=>newSkill(),{class:'primary'}));
   // One shared row owns both cells, so search, wrapping and scrolling cannot misalign them.
-  let presetData=null,presetName='',skillNotes=[],selection=null,selectionBusy=false;
-  let skillRefreshBusy=false,skillRefreshRequest=0,presetRequest=0,selectionEpoch=0,selectionTask=null,profileDraftForm=null,profileSaving=false;
+  let skillNotes=[],selection=null,selectionBusy=false;
+  let skillRefreshBusy=false,skillRefreshRequest=0,selectionEpoch=0,selectionTask=null;
   const selectionPending=()=>selectionBusy||skillRefreshBusy;
   const layout=skills.root.querySelector('.library-layout');
   layout.classList.add('skills-workspace','skills-selection-workspace');
   const workspace=node('div',null,{class:'skills-selection'});
-  const profiles=node('div',null,{class:'skills-profile-toolbar'});
   const controls=node('div',null,{class:'skills-search-toolbar'});
   const headings=node('div',null,{class:'skills-pair skills-column-headings'});
   const allHeading=node('h2','All Skills'),activeHeading=node('h2','Active Skills');
   headings.append(allHeading,activeHeading);
   const help=node('p','Available to this session; instructions load when needed.',{class:'skills-help'});
-  const policy=node('p','New sessions start with no skills unless you previously saved a startup profile. Removing a skill does not erase instructions already read in this conversation.',{class:'skills-help'});
+  const policy=node('p','New sessions start with every enabled skill active. Removing a skill does not erase instructions already read in this conversation.',{class:'skills-help'});
   const count=skills.count;
   const searchLabel=node('label','Search skills');searchLabel.append(skills.search);
   controls.append(searchLabel,skills.aside.querySelector('.library-filters'));
   skills.filter.replaceChildren(...[['all','All skills'],['active','Active skills'],['managed','Your versions'],['installed','Installed originals']].map(([value,label])=>node('option',label,{value})));
   const table=node('div',null,{class:'skills-table'});table.append(headings,skills.list);
-  workspace.append(profiles,controls,help,count,skills.aside.querySelector('.library-keyboard-hint'),table,policy);
+  workspace.append(controls,help,count,skills.aside.querySelector('.library-keyboard-hint'),table,policy);
   skills.aside.replaceWith(workspace);
   const same=(a,b)=>String(a).toLowerCase()===String(b).toLowerCase();
   const activeNames=()=>new Set((selection?.names||[]).map(n=>n.toLowerCase()));
-  const tokens=c=>`${c.skills} skills · ${c.tools} tools · ~${(c.tokens/1000).toFixed(1)}K tokens`;
   function drawSkills(){
     if(!skills.loaded){
       allHeading.textContent='All Skills';activeHeading.textContent='Active Skills';
@@ -150,7 +147,7 @@
   for(const c of [skills.search,skills.filter,skills.sort])c[c===skills.search?'oninput':'onchange']=drawSkills;
   async function applyNames(names){
     if(selectionPending()||!selection)throw Error('Skill selection is unavailable. Refresh to reconnect.');
-    selectionBusy=true;drawSkills();drawPreset();
+    selectionBusy=true;drawSkills();
     selectionTask=(async()=>{try{
       selection=await api('/api/skill-selection',{names,revision:selection.revision,session_id:selection.session_id});
       report(skills,'Active skills updated for the next request. Previously read instructions remain in conversation history.');
@@ -158,79 +155,33 @@
     }catch(e){
       try{selection=await api('/api/skill-selection');}catch{selection=null;}
       throw e;
-    }finally{selectionBusy=false;drawSkills();drawPreset();}})();
+    }finally{selectionBusy=false;drawSkills();}})();
     try{await selectionTask;}finally{selectionTask=null;}
   }
   async function changeSelection(name,on){
     const names=(selection.names||[]).filter(n=>!same(n,name));if(on)names.push(name);
     await applyNames(names);skills.list.querySelector(`[data-assign="${CSS.escape(name)}"]`)?.focus();
   }
-  function drawPreset(){
-    if(presetName&&!(presetData?.presets||[]).some(p=>p.name===presetName))presetName='';
-    if(profileDraftForm){
-      profileDraftForm.querySelector('[type=submit]').disabled=profileSaving||selectionPending()||!selection||!presetData||!!presetData.error;
-      return;
-    }
-    const select=node('select',null,{'aria-label':'Skill profile'}),label=node('label','Profile');label.append(select);
-    select.append(node('option','Choose a saved profile',{value:''}));
-    for(const p of presetData?.presets||[])select.append(node('option',p.name+(p.items?'':' (all enabled skills)'),{value:p.name}));
-    select.value=presetName;select.disabled=selectionPending();
-    select.onchange=()=>{presetName=select.value;drawPreset();profiles.querySelector('select')?.focus();};
-    const apply=button('Apply profile',safe(skills,async()=>{
-      const p=presetData.presets.find(p=>p.name===presetName);if(!p)throw Error('That profile is no longer available. Choose a saved profile.');
-      const names=skillRows.filter(s=>s.enabled!==false&&(!p.items||(p.items.skills||[]).some(n=>same(n,s.name))
-        ||s.plugin&&(p.items.plugins||[]).some(n=>same(n,s.plugin)))).map(s=>s.name);
-      await applyNames(names);
-    }));apply.disabled=selectionPending()||!selection||!presetName;
-    const save=button('Save as profile',()=>profileForm());save.disabled=selectionPending()||!selection||!presetData||!!presetData.error;
-    const state=node('span',selectionPending()?'Updating…':selection?(selection.names.length+' active skills'):'Session unavailable',{class:'skills-profile-state',role:'status'});
-    profiles.replaceChildren(label,apply,state,save);
-  }
-  function profileForm(){
-    if(profileDraftForm)return;
-    const form=node('form',null,{class:'skills-profile-form'}),name=field(form,'Profile name','input',{required:'',maxlength:'60'});
-    const cancel=button('Cancel',()=>{if(profileSaving)return;profileDraftForm=null;drawPreset();profiles.querySelector('button:last-child')?.focus();});
-    const actions=node('div',null,{class:'library-actions'});actions.append(node('button','Save profile',{type:'submit',class:'primary'}),cancel);form.append(actions);
-    form.onsubmit=safe(skills,async()=>{
-      if(profileSaving||selectionPending()||!selection||!presetData||presetData.error)throw Error('Skill selection is unavailable. Refresh to reconnect.');
-      const value=name.value.trim();if((presetData.presets||[]).some(p=>same(p.name,value)))throw Error('That profile name already exists. Choose a different name.');
-      profileSaving=true;name.readOnly=true;cancel.disabled=true;drawPreset();
-      ++presetRequest; // A read started before this write must not replace its result.
-      try{
-        const result=await api('/api/presets',{op:'save_skills',preset:value,names:[...selection.names],sha256:presetData.sha256});
-        ++presetRequest;presetData=result;presetName=value;profileDraftForm=null;
-        report(skills,'Profile saved. Apply profile selects its skills for this session; saving does not change startup settings.');
-        window.dispatchEvent(new CustomEvent('dream:presets',{detail:'skills'}));
-      }finally{profileSaving=false;name.readOnly=false;cancel.disabled=false;drawPreset();}
-    });profileDraftForm=form;profiles.replaceChildren(form);drawPreset();name.focus();
-  }
-  window.addEventListener('dream:presets',async e=>{
-    if(e.detail==='skills'||!skills.loaded)return;
-    const request=++presetRequest;
-    try{const data=await api('/api/presets');if(request!==presetRequest)return;presetData=data;drawPreset();}
-    catch(err){if(request===presetRequest)report(skills,err.message,true);}
-  });
-  window.addEventListener('dream:skills-selection',e=>{if(!skills.loaded||!e.detail)return;++selectionEpoch;selection=e.detail;drawSkills();drawPreset();});
+  window.addEventListener('dream:skills-selection',e=>{if(!skills.loaded||!e.detail)return;++selectionEpoch;selection=e.detail;drawSkills();});
   // Each refresh supersedes earlier reads. Save always gets a post-write listing,
   // even when an owner's earlier Refresh has not answered yet.
   skills.refresh=async()=>{
     if(selectionTask)await selectionTask.catch(()=>{});
-    const request=++skillRefreshRequest,profilesRequest=++presetRequest,currentEpoch=selectionEpoch;
-    skillRefreshBusy=true;drawSkills();drawPreset();
+    const request=++skillRefreshRequest,currentEpoch=selectionEpoch;
+    skillRefreshBusy=true;drawSkills();
     try{
-      const [data,presetsNow,current]=await Promise.all([api('/api/skills'),api('/api/presets'),api('/api/skill-selection').catch(e=>({error:e.message}))]);
+      const [data,current]=await Promise.all([api('/api/skills'),api('/api/skill-selection').catch(e=>({error:e.message}))]);
       if(request!==skillRefreshRequest)return false;
       skillRows=data.skills||[];skillNotes=data.notes||[];
-      if(profilesRequest===presetRequest)presetData=presetsNow;
       if(currentEpoch===selectionEpoch)selection=current.error?null:current;
       skills.loaded=true;
-      const problem=data.warnings?.length?'Library warnings: '+data.warnings.join(' · '):presetData?.error||(currentEpoch===selectionEpoch&&current.error)||selection?.warning;
+      const problem=data.warnings?.length?'Library warnings: '+data.warnings.join(' · '):(currentEpoch===selectionEpoch&&current.error)||selection?.warning;
       report(skills,problem||skillNotes.join('. ')||'Skill library refreshed.',!!problem);
       return true;
     }catch(error){
       if(request!==skillRefreshRequest)return false;
       report(skills,error.message,true);return false;
-    }finally{if(request===skillRefreshRequest){skillRefreshBusy=false;drawSkills();drawPreset();}}
+    }finally{if(request===skillRefreshRequest){skillRefreshBusy=false;drawSkills();}}
   };
   function mayChangeSkill() {
     if(skillSaving){report(skills,'Wait for this skill to finish saving before changing instructions.',true);return false;}

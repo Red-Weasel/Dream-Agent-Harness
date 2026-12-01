@@ -1,16 +1,15 @@
-"""The four Studio write routes share the bounded JSON reader."""
+"""The Studio write routes share the bounded JSON reader (the presets route went with skill presets, DREAM-818)."""
 import json
 
 import pytest
 
-from dream.gui import lucid_routes, memory_routes, skill_routes
+from dream.gui import lucid_routes, memory_routes
 from dream.gui.server import StudioServer
 from test_bounded_bodies_574 import _Request, _server
 
 
 @pytest.fixture(params=[
     (None, "/api/follow", 100_000, "Follow request is too large.", 'Expected {"on": true|false}'),
-    (skill_routes, "/api/presets", 32_768, "Preset request is too large.", "Expected a preset object."),
     (memory_routes, "/api/memory/{scope}/{name}", 768_000, "Memory request is too large.", "Expected a memory object."),
     (lucid_routes, "/api/lucid/{scope}/{key}", 768_000, "That request is too large.", "Expected an object."),
 ])

@@ -101,12 +101,11 @@ def test_production_defaults_select_gemma_and_explicit_optout_works(tmp_path):
 
 
 async def test_actual_engine_start_installs_selected_shared_embedder(monkeypatch):
-    from dream import config, presets
+    from dream import config
     from dream.core.engine import Engine
     from dream.memory import embeddings
     monkeypatch.setattr(config, 'SEMANTIC_MEMORY', True)
     monkeypatch.setattr(config, 'RERANK', False)
-    monkeypatch.setattr(presets, 'start_session', lambda: ('fixture', None))
     selected = object()
     calls = []
     def factory(name, **kwargs):

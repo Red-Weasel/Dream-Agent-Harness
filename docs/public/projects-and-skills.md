@@ -182,7 +182,7 @@ small metadata comment identifying the note and its context selection. Session a
 consolidation data remain in the existing database. Keep all of these out of source
 releases and back them up privately.
 
-## Choose active skills and save profiles
+## Choose active skills
 
 **Skills** has aligned **All Skills** and **Active Skills** columns. Use the
 right-hand activation control on a row; a green check means that skill is active
@@ -190,16 +190,14 @@ for the main session. Changes require an idle turn. Refresh after a session or
 revision conflict. Disabled/unavailable skills cannot be selected.
 
 Active means eligible for routing and loading as needed; activating a skill does
-not insert every skill's full instructions immediately. Fresh sessions with no
-explicit saved startup profile begin with no active skills. Existing explicitly
-selected startup profiles remain respected. Tool/MCP permissions and bot skill
-settings are separate. Removing a skill does not erase instructions already read
-into the conversation.
+not insert every skill's full instructions immediately. A new session starts with
+every enabled skill active. Tool/MCP permissions and bot skill settings are
+separate. Removing a skill does not erase instructions already read into the
+conversation.
 
-**Save profile** stores the current selection. **Apply profile** selects only its
-skills for this session; it does not change tool groups, plugins, MCP selections
-or the startup default. The preset selector is no longer on the creative Chat
-composer. The familiar editor remains available by opening a skill.
+Skill presets and saved skill profiles were removed (DREAM-818): there is no
+profile to save or apply and no preset selector. The familiar editor remains
+available by opening a skill.
 
 An edited bundled skill legitimately overrides its original. For example, an
 edited private `handoff` is identified as **Using your edited handoff skill**;

@@ -93,7 +93,7 @@ asyncio.run(run())
 
 @pytest.mark.asyncio
 async def test_managed_engine_start_binds_original_job_store_before_connecting(tmp_path, monkeypatch):
-    from dream import config, mcp_client, plugins, presets
+    from dream import config, mcp_client, plugins
     from dream.core import execution
     from dream.media import blender_live
     from dream.tools import context as tool_context
@@ -130,7 +130,6 @@ async def test_managed_engine_start_binds_original_job_store_before_connecting(t
     monkeypatch.setattr(plugins, 'mcp_servers', list)
     monkeypatch.setattr(blender_live, 'managed_servers', lambda _: ([], []))
     monkeypatch.setattr(mcp_client, 'load_config', lambda _: ([], []))
-    monkeypatch.setattr(presets, 'start_session', lambda: ('Default', None))
     class ReachedConnections(Exception):
         pass
     async def reached(manager, configs):

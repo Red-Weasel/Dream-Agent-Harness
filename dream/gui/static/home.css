@@ -48,6 +48,6 @@ html.dream-design.companion[data-startup=true] body>footer .hint{display:none}
 #dream-startup-chat{max-width:768px;margin:0 auto;padding:14px 16px;border:1px solid var(--palette-rule,#303030);border-radius:12px;background:var(--palette-field,#050505);display:flex;align-items:center;justify-content:space-between;gap:16px;font-size:13px;line-height:1.6}
 #dream-startup-chat[hidden]{display:none}
 #dream-startup-chat button{min-height:44px;flex-shrink:0;border-color:var(--palette-pink,#f0609e);color:var(--palette-pink,#f0609e);background:transparent}
-html[data-startup=true] :is(.cw-bench,.cw-measures,#dream-workbar,#preset-pick,#perf,#ctx,#cn-view,#cn-tools){display:none}
+html[data-startup=true] :is(.cw-bench,.cw-measures,#dream-workbar,#perf,#ctx,#cn-view,#cn-tools){display:none}
 @media(max-width:1050px){.dh-quote-wrap{padding-inline:28px}.dh-layout{grid-template-columns:minmax(340px,1fr) minmax(220px,.8fr)}.dh-content{padding:28px}.dh-steps>li{grid-template-columns:20px minmax(0,1fr);gap:8px}.dh-steps button{grid-column:2;justify-self:start}}
 @media(max-width:850px){.dh-layout{display:block}.dh-content{padding:clamp(24px,7vw,52px);padding-top:clamp(120px,20vh,200px);max-width:640px}.dh-art{background-position:75% top;background-size:auto 100%;opacity:.65}.dh-content h1{font-size:34px}.dh-intro{margin-bottom:24px}.dh-steps button,.dh-shortcuts button{min-height:44px}.dh-quote-wrap{padding:28px 7vw 0}.dh-quote{font-size:clamp(28px,4.5vw,36px);max-width:29ch}#dream-startup-chat{align-items:flex-start;flex-direction:column;gap:8px;margin:0 8px}}

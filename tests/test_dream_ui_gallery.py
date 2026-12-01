@@ -125,7 +125,6 @@ class GalleryAPI:
                 ('source-review','Compare primary sources and retain the evidence behind each conclusion.'),
                 ('interface-check','Inspect keyboard access, text contrast, and layouts at narrow widths.'),
                 ('project-notes','Keep concise decisions and next steps in the project notes.')]], 'notes':[]},
-            'presets': {'presets':[], 'sha256':'fixture'},
             'skill-selection': {'names':[], 'revision':1,'session_id':'gallery-preview'},
             'memory': {'items':[]},
             'lucid': {'global':[{'scope':'global','key':'instructions','label':'Instructions','about':'How Dream should work with you.','exists':False,'editable':True}],
