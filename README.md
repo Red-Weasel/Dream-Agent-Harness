@@ -41,7 +41,7 @@ content.</sub>
 
 ![Chat with a model at work: tool calls as single lines, the answer beneath](docs/public/images/dream-chat.png)
 
-![Sandman at work in a long conversation: another model reviews the work mid-turn while a report stays open on the right](docs/public/images/dream-chat-sandman.png)
+![Sandman at work in a long session: helpers on another model run mid-turn, several conversations stay live in the list on the left, and a report is open on the right](docs/public/images/dream-chat-sandman.png)
 
 The main conversation with the agent you choose, beside a preview of what it builds.
 
