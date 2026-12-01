@@ -2,9 +2,9 @@
 
 **Your models. Your workspace. One place to build.**
 
-[![Watch the Dream tour: Local + Frontier AI in one harness (8 minutes, on YouTube)](docs/public/images/dream-tour-video.jpg)](https://youtu.be/IJhxkDJrn4Y)
+[![Watch the Dream tour: The Next Gen of AI Harnesses (9 minutes, on YouTube)](docs/public/images/dream-tour-video.jpg)](https://youtu.be/8xtkqM8GTDQ)
 
-**▶ [Watch the 8-minute tour on YouTube](https://youtu.be/IJhxkDJrn4Y)** · [dreamlabsresearch.com](https://dreamlabsresearch.com)
+**▶ [Watch the 9-minute tour on YouTube](https://youtu.be/8xtkqM8GTDQ)** · [dreamlabsresearch.com](https://dreamlabsresearch.com)
 
 > ☕ **Dream is free. Please support it.** Extremely grateful for any support. If Dream is useful
 > to you, donations are welcome, one-time or monthly. All donations support the project.
