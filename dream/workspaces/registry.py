@@ -61,14 +61,23 @@ def project_identity(workspace):
     info = path.stat()
     if not path.is_dir():
         raise ValueError('Choose an existing repository folder')
-    key = f'{path}\0{info.st_dev}\0{info.st_ino}'
+    # DREAM-819: a folder is its path and its inode. The device number is recorded, but it is no part of the
+    # identity or of the project id: the kernel gives a disk its number when the machine starts, and it need not be
+    # the same one next time. The owner's restart (2026-12-01) turned 66306 into 66307 on one drive and 66308 into
+    # 66309 on another; every conversation from before it was then refused as "folder was replaced".
+    key = f'{path}\0{info.st_ino}'
     return str(path), info.st_dev, info.st_ino, hashlib.sha256(key.encode()).hexdigest()[:24]
 
 
 def validate_project(row):
-    current = project_identity(row['workspace'])
-    if current != (row['workspace'], row['device'], row['inode'], row['project_id']):
+    """Refuse a conversation whose folder is no longer the one it was opened in: another path once resolved, or
+    another inode at that path. For the same folder, what the row recorded about it is brought up to date (the
+    device number of this start; the project id of a row written before DREAM-819), and is saved with the row's
+    next change."""
+    workspace, device, inode, project_id = project_identity(row['workspace'])
+    if (workspace, inode) != (row['workspace'], row['inode']):
         raise ValueError('Repository folder was replaced; open a new conversation')
+    row['device'], row['project_id'] = device, project_id
 
 
 def _local_options_shape(options):

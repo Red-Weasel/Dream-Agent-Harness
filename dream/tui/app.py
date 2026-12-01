@@ -2353,7 +2353,7 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
         try:
             root = Path(root_env)
             resolved = root.resolve(strict=True)
-            workspace, device, inode, _ = project_identity(self.workspace)
+            workspace, _device, inode, _ = project_identity(self.workspace)
             if (root != resolved or not resolved.is_dir() or resolved.is_relative_to(workspace)
                     or not (resolved / 'sessions' / identifier).is_dir()):
                 return None
@@ -2363,7 +2363,9 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             if row['workspace'] != workspace:
                 return None
             private_dir(resolved / 'sessions' / identifier)
-            key = hashlib.sha256(f'{resolved}\0{identifier}\0{workspace}\0{device}\0{inode}'.encode()).hexdigest()
+            # DREAM-819: no device number in the key. It changes when the machine restarts, and this conversation's
+            # tickets must be found again after exactly that.
+            key = hashlib.sha256(f'{resolved}\0{identifier}\0{workspace}\0{inode}'.encode()).hexdigest()
             return resolved / 'app-task-tickets', key
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             return None
