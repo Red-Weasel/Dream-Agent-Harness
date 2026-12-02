@@ -134,7 +134,10 @@ def test_editable_preferences_appear_once_with_label_help_value_and_source(studi
     assert 'output.ceiling' not in rows and 'providers' not in view
 
 
-def test_only_owned_editable_preferences_are_rendered(studio):
+def test_only_owned_editable_preferences_are_rendered(studio, monkeypatch):
+    # DREAM-830: the Semantic search row is not offered when DREAM_SEMANTIC_MEMORY is set where Dream starts, and
+    # GitHub's machines start the tests with it set. This test lists the page as a plain start shows it.
+    monkeypatch.delenv('DREAM_SEMANTIC_MEMORY', raising=False)
     _, _, _, call = studio
     _write({'version': 1, 'roles': {'subagents': {'researcher': {'model': 'fixture-small'}}}})
     view = call({'action': 'settings_get'})

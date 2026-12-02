@@ -269,6 +269,16 @@ def memory_label(text: str) -> str | None:
 from .workflow_additions import WorkflowAdditions, ChatHistory, is_side_question
 
 
+def _command_notice(app, message: str) -> None:
+    """What a typed command could not do, said in the terminal and (DREAM-826) in the chat. The terminal alone had
+    it: a command sent from the chat page was answered by nothing at all. A function, not a method: the command
+    reader is also driven with a stand-in that has a renderer and nothing else of App's (DREAM-830)."""
+    bus = getattr(app, 'bus', None)
+    if bus is not None:
+        bus.publish(Event("system", message))
+    app.renderer.console.print(message, style="red", markup=False, emoji=False, highlight=False)
+
+
 class App(WorkflowAdditions, AutomationControls, CouncilControls):
     def __init__(
         self,
@@ -3862,21 +3872,13 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             c.print("  No helper is switched on.", markup=False, highlight=False)
         c.print("Choose helpers and roles in Settings, Sandman.", markup=False, highlight=False)
 
-    def _command_notice(self, message: str) -> None:
-        """What a typed command could not do, said in the terminal and (DREAM-826) in the chat. The terminal alone
-        had it: a command sent from the chat page was answered by nothing at all."""
-        bus = getattr(self, 'bus', None)
-        if bus is not None:
-            bus.publish(Event("system", message))
-        self.renderer.console.print(message, style="red", markup=False, emoji=False, highlight=False)
-
     async def _command(self, line: str) -> bool:
         if line.startswith(('/skill ', '/plugin ')):
             from ..core.invocations import expand_invocation
             try:
                 prompt = await asyncio.to_thread(expand_invocation, line)
             except ValueError as exc:
-                self._command_notice(str(exc))
+                _command_notice(self, str(exc))
                 return False
             from ..core import turn_origin
 
@@ -4331,7 +4333,7 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             try:
                 prompt = await asyncio.to_thread(named_invocation, parts[0], arg)
             except ValueError as exc:
-                self._command_notice(str(exc))
+                _command_notice(self, str(exc))
                 return False
             except Exception:  # noqa: BLE001 — the skills could not be listed: the line is then simply unknown
                 prompt = None
@@ -4340,5 +4342,5 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
                 return False
             from ..core.profiles import printable
 
-            self._command_notice(printable(f"unknown command: /{cmd}  (try /help)"))
+            _command_notice(self, printable(f"unknown command: /{cmd}  (try /help)"))
         return False
