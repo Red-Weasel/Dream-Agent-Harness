@@ -124,7 +124,9 @@ def test_signout_and_status(capsys):
     memory.write(cred)
     assert cli.main(["status"]) == 0
     out = capsys.readouterr().out
-    assert out == "Claude: not signed in\nChatGPT: signed in\nGrok: not signed in\nGemini: not signed in\nGitHub Copilot: not signed in\n"
+    # DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+    assert out == ("Claude: not signed in\nChatGPT: signed in\nGrok: not signed in\n"
+                   "Gemini: signs in inside Antigravity\nGitHub Copilot: not signed in\n")
     assert cred.access not in out and cred.refresh not in out and "acct_status" not in out and "@" not in out
 
     assert cli.main(["signout", "chatgpt"]) == 0
@@ -159,7 +161,8 @@ def test_signout_busy_lock_reports_failure_without_deleting(capsys, monkeypatch)
 def test_bad_provider_exits_2_without_echo(capsys, no_browser, monkeypatch):
     assert cli.main(["signin", "zzz-secret-name"]) == 2
     captured = capsys.readouterr()
-    assert captured.err == "Unknown provider. Choose one of: claude, chatgpt, grok, gemini, copilot.\n" and captured.out == ""
+    # DREAM-834: Gemini is no longer a sign-in Dream offers, so it is not among the choices.
+    assert captured.err == "Unknown provider. Choose one of: claude, chatgpt, grok, copilot.\n" and captured.out == ""
     assert "zzz-secret-name" not in captured.err
     assert cli.main(["signout", "zzz-secret-name"]) == 2
     assert "zzz-secret-name" not in capsys.readouterr().err
@@ -195,8 +198,11 @@ def test_cli_accepts_copilot_aliases(alias, monkeypatch):
     assert calls == [("copilot", {"code": False, "open_browser": False, "paste": False})]
 
 
+# DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+# The terminal's paste handling below was written against Gemini, whose sign-in pasted by default. The same handling
+# is exercised with Claude and --paste, the sign-in that still pastes.
 class PasteFlow(ScriptedFlow):
-    def __init__(self, provider="gemini"):
+    def __init__(self, provider="anthropic"):
         super().__init__()
         self.provider = provider
         self.label = signin.LABELS[provider]
@@ -214,7 +220,7 @@ class PasteFlow(ScriptedFlow):
 
 
 @pytest.mark.parametrize("provider,flags,method", [
-    ("gemini", [], "paste"), ("anthropic", ["--paste"], "paste"), ("codex", ["--paste"], None)])
+    ("anthropic", ["--paste"], "paste"), ("codex", ["--paste"], None)])
 def test_terminal_paste_retry_and_success(provider, flags, method, monkeypatch, capsys, no_browser):
     flow = PasteFlow(provider)
     monkeypatch.setitem(signin.FLOWS, provider, lambda: flow)
@@ -231,11 +237,11 @@ def test_terminal_paste_retry_and_success(provider, flags, method, monkeypatch, 
 
 def test_terminal_paste_eof_cancels(monkeypatch, capsys, no_browser):
     flow = PasteFlow()
-    monkeypatch.setitem(signin.FLOWS, "gemini", lambda: flow)
+    monkeypatch.setitem(signin.FLOWS, "anthropic", lambda: flow)
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
-    assert cli.main(["signin", "gemini"]) == 1
+    assert cli.main(["signin", "claude", "--paste"]) == 1
     assert oauth.CANCELLED in capsys.readouterr().err
-    assert store.default_store().read("gemini") is None
+    assert store.default_store().read("anthropic") is None
     assert not flow.waits and len(flow.cancelled) == 1
 
 
@@ -264,7 +270,7 @@ def test_grok_device_code_is_visible_without_paste(monkeypatch, capsys, no_brows
 async def test_terminal_pending_input_is_cancellable_without_threads(complete, monkeypatch, capsys):
     from dream.core.signin.manager import SignIn
     flow = PasteFlow()
-    manager = SignIn(store.MemoryStore(), {"gemini": flow})
+    manager = SignIn(store.MemoryStore(), {"anthropic": flow})
     read_fd, write_fd = os.pipe()
     stream = os.fdopen(read_fd, "r")
     monkeypatch.setattr(sys, "stdin", stream)
@@ -277,11 +283,11 @@ async def test_terminal_pending_input_is_cancellable_without_threads(complete, m
         return await original()
 
     monkeypatch.setattr(cli, "_read_paste", reading)
-    task = asyncio.create_task(cli._run(manager, "gemini", "Gemini", code=False, open_browser=False))
+    task = asyncio.create_task(cli._run(manager, "anthropic", "Claude", code=False, open_browser=False, paste=True))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         if complete:
-            flow.finish(next(iter(flow.waits)), make_credential("gemini", expires_at=time.time() + 3600))
+            flow.finish(next(iter(flow.waits)), make_credential("anthropic", expires_at=time.time() + 3600))
             assert await asyncio.wait_for(task, 1) == 0
         else:
             task.cancel()

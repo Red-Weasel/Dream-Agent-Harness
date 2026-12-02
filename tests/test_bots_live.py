@@ -630,7 +630,8 @@ async def test_library_import_folder_and_existing_group_edit(live, monkeypatch, 
     await page.screenshot(path="/tmp/dream-bots-group-edited.png")
 
 
-@pytest.mark.parametrize("engine,label", [("claude", "Claude"), ("codex", "ChatGPT"), ("grok", "Grok"), ("gemini", "Gemini")])
+# DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+@pytest.mark.parametrize("engine,label", [("claude", "Claude"), ("codex", "ChatGPT"), ("grok", "Grok")])
 async def test_each_signin_click_opens_provider_and_keeps_controls(live, engine, label):
     page = live
     class Signin:

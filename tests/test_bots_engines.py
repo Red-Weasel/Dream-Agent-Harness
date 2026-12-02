@@ -130,7 +130,8 @@ async def test_cloud_engines_report_sign_in_through_the_seam():
     rows = {row["id"]: row for row in engines.engines()}
     assert rows["claude"] == {"id": "claude", "label": "Claude", "mark": "claude", "ready": False,
                               "reason": sign_in_state("claude")["reason"]}
-    assert rows["gemini"]["reason"] == "Sign in to Gemini in Bots Settings > Models."
+    # DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+    assert rows["gemini"]["reason"] == "Install Google's Antigravity and sign in there. Dream uses Antigravity's own program."
     assert engines.ready("codex") == (False, "Sign in to ChatGPT in Bots Settings > Models.")
     models = engines.models(DEFAULTS)
     assert models["codex"]["signed"] is False and models["codex"]["account"] == "Not signed in"

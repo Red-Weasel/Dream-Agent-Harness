@@ -326,7 +326,7 @@ class BotsServer:
                                 status_code=503, headers=headers)
 
     async def _signin_action(self, body: dict) -> dict:
-        from ..core.signin import FLOWS, flow_for, resolve_provider
+        from ..core.signin import FLOWS, GOOGLE, GOOGLE_MANAGED, flow_for, resolve_provider
         from ..core.signin.manager import SignIn
         from ..core.signin.oauth import plain_error
         from ..core.signin.store import default_store
@@ -337,6 +337,15 @@ class BotsServer:
         if kind == 'signin-refresh':
             if set(body) - {'type', 'p', 'sel'} or set(payload) != {'engine'} or payload['engine'] != 'codex':
                 raise ValueError('Choose ChatGPT to refresh its sign-in.')
+        if kind in ('signin-start', 'signout'):
+            # DREAM-834: Gemini signs in inside Google's own Antigravity program. Refused before any sign-in
+            # manager, flow, keyring or request; an unknown name is left to the existing answer below.
+            try:
+                named = resolve_provider(payload.get("engine"))
+            except ValueError:
+                named = None
+            if named == GOOGLE:
+                raise ValueError(GOOGLE_MANAGED)
         if self.signin is None:
             self.signin = SignIn(default_store(), {name: flow_for(name) for name in FLOWS})
         try:

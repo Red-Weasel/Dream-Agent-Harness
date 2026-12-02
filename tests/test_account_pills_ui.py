@@ -11,6 +11,7 @@ from dream.gui.server import StudioServer
 from test_council_ui import CouncilAPI
 
 FRONTIERS = [('anthropic', 'Claude'), ('grok', 'Grok'), ('antigravity', 'Gemini'), ('codex', 'Codex')]
+GEMINI_NOT_INSTALLED = "Install Google's Antigravity and sign in there. Dream uses Antigravity's own program."
 
 
 @pytest.fixture
@@ -36,6 +37,9 @@ async def accounts_page(tmp_path, monkeypatch):
             'status': 'signed_out',
             'detail': 'Sign in to use this account in Dream and Bots.',
         })
+    # DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+    # Its row is what the Accounts service gives now: managed by Antigravity, with the sentence for "not installed".
+    account['accounts'][3].update(managed_by='antigravity', detail=GEMINI_NOT_INSTALLED)
     async def control(route):
         payload = route.request.post_data_json
         if payload['action'] in ('provider_login', 'provider_login_status'):
@@ -113,7 +117,11 @@ async def test_pills_are_spaced_login_actions_not_roster_switches(accounts_page)
     card = panel.locator('.da-account').filter(
         has=page.get_by_role('heading', name='Gemini', exact=True)
     )
-    await expect(card.get_by_role('button', name='Sign in with browser', exact=True)).to_be_visible()
+    # DREAM-834: the Gemini card says where its sign-in lives and has no sign-in control; another card still has one.
+    await expect(card.get_by_text(GEMINI_NOT_INSTALLED, exact=True)).to_be_visible()
+    await expect(card.get_by_role('button')).to_have_count(0)
+    claude_card = panel.locator('.da-account').filter(has=page.get_by_role('heading', name='Claude', exact=True))
+    await expect(claude_card.get_by_role('button', name='Sign in with browser', exact=True)).to_be_visible()
     await expect(gemini).to_have_attribute('data-account-status', 'signed_out')
     await expect(page.locator('#dream-frontier-feedback')).to_be_hidden()
     assert not any(call['action'] == 'provider_login' for call in council.login_calls)

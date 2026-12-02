@@ -8,17 +8,16 @@ import pytest
 
 from dream.core.backends.transports import base
 from dream.core.backends.transports.chat import ChatCompletionsTransport
-from dream.core.backends.transports.antigravity import AntigravityTransport
 from dream.tools.context import bind_context
 from test_transport_anthropic import transport as claude_transport, payload as claude_payload
 from test_transport_responses import transport as grok_transport, payload as grok_payload
-from test_transport_antigravity import Credentials, payload as gemini_payload, sse, event
 from test_transport_codex import CodexResponsesTransport, _credentials, SOL
 
 FIXTURES = Path(__file__).parent / 'transport_fixtures'
 
 
-@pytest.mark.parametrize('provider', ['claude', 'codex', 'grok', 'gemini', 'local'])
+# DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+@pytest.mark.parametrize('provider', ['claude', 'codex', 'grok', 'local'])
 async def test_provider_wire_bodies_are_retained_without_authorization(provider, monkeypatch, tmp_path):
     monkeypatch.setenv('DREAM_RAW_TRACE', '1')
     if provider == 'claude':
@@ -32,9 +31,6 @@ async def test_provider_wire_bodies_are_retained_without_authorization(provider,
                                              model_card=SOL, timeout=httpx.Timeout(2))
         payload = {'model': 'gpt-6-sol', 'messages': [{'role': 'user', 'content': 'hello'}], 'max_tokens': 256}
         body = (FIXTURES / 'codex_reasoning.sse').read_bytes()
-    elif provider == 'gemini':
-        transport, payload = AntigravityTransport(credentials=Credentials(), session_id='wire-session'), gemini_payload()
-        body = sse(event([{'text': 'wire-thought', 'thought': True}, {'text': 'hello'}])).encode()
     else:
         transport = ChatCompletionsTransport(base_url='https://local.invalid/v1', api_key='SYNTHETIC_SECRET_TOKEN',
                                              timeout=httpx.Timeout(2))

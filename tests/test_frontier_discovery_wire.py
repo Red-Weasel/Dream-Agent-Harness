@@ -11,11 +11,11 @@ from dream.core.providers import get_provider
 from test_description_discovery import _started_with
 from test_transport_anthropic import transport as claude_transport, payload as claude_payload
 from test_transport_responses import transport as grok_transport, payload as grok_payload
-from test_transport_antigravity import AntigravityTransport, Credentials, payload as gemini_payload, event, sse
 from test_transport_codex import CodexResponsesTransport, _credentials, SOL, FIXTURES
 
 
-@pytest.mark.parametrize('provider', ['anthropic', 'codex', 'xai', 'gemini'])
+# DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+@pytest.mark.parametrize('provider', ['anthropic', 'codex', 'xai'])
 async def test_default_deferred_surface_reaches_actual_provider_wire(monkeypatch, provider):
     _started_with(monkeypatch, None)
     async def handler(arguments):
@@ -34,12 +34,9 @@ async def test_default_deferred_surface_reaches_actual_provider_wire(monkeypatch
                                              timeout=httpx.Timeout(2))
         payload = {'model': 'gpt-6-sol', 'messages': [{'role': 'user', 'content': 'hello'}], 'max_tokens': 256}
         body = (FIXTURES / 'codex_text.sse').read_bytes()
-    elif provider == 'xai':
+    else:
         transport, payload = grok_transport(), grok_payload()
         body = (FIXTURES / 'responses_text.sse').read_bytes()
-    else:
-        transport, payload = AntigravityTransport(credentials=Credentials(), session_id='wire'), gemini_payload()
-        body = sse(event([{'text': 'hello'}])).encode()
     payload['tools'] = schemas
     requests = []
     def send(request):

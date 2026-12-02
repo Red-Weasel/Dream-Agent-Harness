@@ -9,10 +9,8 @@ host:
   windows, each a percentage used and a reset time;
 - ChatGPT (Codex): `GET chatgpt.com/backend-api/wham/usage` -- the plan, the primary and secondary windows (percent
   used, length, reset time) and which models the plan can use now;
-- Gemini (Antigravity): `POST <cloudcode host>/v1internal:retrieveUserQuotaSummary` -- per family of models (Gemini,
-  the other makers' models on the same plan, a separately metered family), a weekly and a five-hour bucket with the
-  fraction left and a reset time. Only Gemini's own groups are kept (DREAM-659): the plan's other makers' models
-  are not Gemini's usage;
+- Gemini (Antigravity): nothing is asked (DREAM-833, DREAM-834). Gemini runs through Google's own program, which
+  holds its own sign-in and shows its own usage; Dream holds no Google sign-in. Its reading is "unavailable";
 - Grok: `GET cli-chat-proxy.grok.com/v1/billing?format=credits` (DREAM-659) -- the share of the current
   period's credits used and the period itself (weekly or monthly, with its end).
 
@@ -38,8 +36,7 @@ GROK_USAGE_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 GROK_PRIVACY_HINT = "Switch your xAI account to Privacy Mode to show Grok usage limits."
 MAX_BYTES = 262_144
 MAX_AGE = 60.0                      # seconds a reading is reused; a refresh asks again
-_HOSTS = ("https://daily-cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com")
-_WINDOW_MINUTES = {"5h": 300, "weekly": 10080, "five_hour": 300, "seven_day": 10080}
+_WINDOW_MINUTES = {"five_hour": 300, "seven_day": 10080}
 
 
 def _iso(value: Any) -> str | None:
@@ -119,39 +116,6 @@ def parse_codex(data: Any) -> dict:
             "limit_reached": reached}
 
 
-def parse_antigravity(data: Any) -> dict:
-    """Google's quota summary: groups of buckets, each {bucketId, window, remainingFraction, resetTime}."""
-    if not isinstance(data, dict):
-        raise ValueError("unknown shape")
-    groups = data.get("groups") if isinstance(data.get("groups"), list) else [{"buckets": data.get("buckets")}]
-    windows = []
-    for group in groups[:16]:
-        if not isinstance(group, dict):
-            continue
-        family = _text(group.get("displayName"), 60) or "Gemini"
-        covered = _text(group.get("description"), 200)
-        covered = covered.split(":", 1)[1].strip() if covered.lower().startswith("models within this group:") else ""
-        # DREAM-659: this is Gemini's card. A plan's group for other makers' models (Claude, GPT) is not Gemini's
-        # usage and is left out; a kept group names its Gemini models only.
-        gemini_models = ", ".join(name.strip() for name in covered.split(",") if "gemini" in name.lower())
-        if "gemini" not in family.lower() and not gemini_models:
-            continue
-        covered = gemini_models
-        for bucket in (group.get("buckets") if isinstance(group.get("buckets"), list) else [])[:8]:
-            if not isinstance(bucket, dict) or bucket.get("disabled") is True:
-                continue
-            left = bucket.get("remainingFraction")
-            if isinstance(left, bool) or not isinstance(left, (int, float)) or not math.isfinite(left):
-                continue
-            kind = bucket.get("window")
-            label = "Weekly" if kind == "weekly" else "5-hour" if kind == "5h" else "Limit"
-            row = _window(_text(bucket.get("bucketId"), 64), label, (1.0 - max(0.0, min(1.0, left))) * 100.0,
-                          bucket.get("resetTime"), _WINDOW_MINUTES.get(kind), covered, family)
-            if row:
-                windows.append(row)
-    return {"plan": None, "windows": windows, "models": []}
-
-
 def parse_grok(data: Any) -> dict:
     """Grok's billing answer (DREAM-659): {config: {creditUsagePercent, currentPeriod: {type, start, end}}}. One
     window. Grok leaves the percentage out when nothing is used yet in a whole weekly or monthly period."""
@@ -210,11 +174,12 @@ class SubscriptionUsage:
         from .account_model_catalog import SignedOut, catalog
         if provider == "antigravity":
             # DREAM-833: Dream no longer asks Google anything itself with the Antigravity sign-in. Gemini runs
-            # through Google's own program, which shows its usage (`agy usage`).
+            # through Google's own program, which shows its usage (`agy usage`). DREAM-834: Dream holds no Google
+            # sign-in at all, and the request this once made is gone.
             return self._status(provider, "unavailable",
                                 "Gemini runs through Google's Antigravity program; its usage is shown there.")
         try:
-            auth = await (self._auth or catalog._auth)("gemini" if provider == "antigravity" else provider)
+            auth = await (self._auth or catalog._auth)(provider)
         except SignedOut:
             return self._status(provider, "signed_out", "Not signed in.")
         except Exception:
@@ -227,10 +192,8 @@ class SubscriptionUsage:
                     found = parse_anthropic(await self._get(client, *self._anthropic(token)))
                 elif provider == "codex":
                     found = parse_codex(await self._get(client, *self._codex(token, credential)))
-                elif provider == "grok":
-                    found = parse_grok(await self._grok(client, token))
                 else:
-                    found = await self._antigravity(client, token, credential)
+                    found = parse_grok(await self._grok(client, token))
         except _Hint as hint:
             return self._status(provider, "unavailable", str(hint))
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
@@ -257,23 +220,6 @@ class SubscriptionUsage:
         if account:
             headers["chatgpt-account-id"] = account
         return "GET", "https://chatgpt.com/backend-api/wham/usage", headers, None
-
-    async def _antigravity(self, client: httpx.AsyncClient, token: str, credential: Any) -> dict:
-        from .. import __version__
-        from .signin.antigravity import user_agents
-        body = {"project": credential.project} if getattr(credential, "project", None) else {}
-        headers = {"Authorization": "Bearer " + token, "Accept": "application/json",
-                   "User-Agent": user_agents(__version__)[0]}
-        merged: dict[str, dict] = {}
-        for host in _HOSTS:      # the first host is the one that meters a personal plan; its reading of a bucket wins
-            try:
-                found = parse_antigravity(await self._get(client, "POST", host + "/v1internal:retrieveUserQuotaSummary",
-                                                         headers, body))
-            except (httpx.HTTPError, ValueError):
-                continue
-            for row in found["windows"]:
-                merged.setdefault(row["id"], row)
-        return {"plan": None, "windows": list(merged.values()), "models": []}
 
     @staticmethod
     async def _grok(client: httpx.AsyncClient, token: str) -> Any:

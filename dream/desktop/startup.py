@@ -68,8 +68,11 @@ def account_choices():
         try:
             if provider == 'antigravity':
                 # DREAM-833: Gemini runs through Google's own Antigravity program, which holds its own sign-in.
-                # Dream's saved Google sign-in is not read.
+                # Dream's saved Google sign-in is not read. DREAM-834: one an older version saved is removed from
+                # this computer (a local delete; Google is not contacted).
+                from ..core.signin import forget_google
                 from ..core.backends.transports.antigravity_cli import installed
+                forget_google(store)
                 ready = installed() is not None
                 note = ("Runs through Google's Antigravity program. Model access is checked on the first message."
                         if ready else "Install Google's Antigravity program (agy) and sign in with it, then Refresh.")

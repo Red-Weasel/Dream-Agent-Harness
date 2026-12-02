@@ -84,7 +84,7 @@
         node('p',[short(life.tokens_in)+' in',short(life.tokens_out)+' out',many(Number(life.models)||0,'model'),since?'counted since '+since:''].filter(Boolean).join(' · '),'da-model-sub'));
       totals.append(card);}
     if(totals.children.length)totals.append(node('p','A percentage on a model is its share of all the tokens Dream counted in the '+span(data.days)+'. What is left of a limit is the account\'s own figure.','da-help da-totals-note'));}
-  function usageBlock(row){const use=usage[row.provider==='gemini'?'antigravity':row.provider];if(row.status!=='signed_in'||!use||use.state==='signed_out')return null;
+  function usageBlock(row){const use=usage[row.provider==='gemini'?'antigravity':row.provider];if(row.managed_by||row.status!=='signed_in'||!use||use.state==='signed_out')return null;
     const box=node('div',undefined,'da-usage');box.dataset.usage=use.provider;
     if(use.state!=='ready'){box.append(node('p',use.error||'Usage is not available.','da-help'));return box;}
     box.append(node('p','Usage'+(use.plan?' · '+use.plan+' plan':''),'da-usage-title'));
@@ -123,7 +123,9 @@
   function render(){mount();const keyInputs=new Map(Array.from(keys.querySelectorAll('form[data-provider]')).map(form=>[form.dataset.provider,form.querySelector('input')]));list.replaceChildren();keys.replaceChildren();for(const row of snapshot?.accounts||[]){
     const card=node('article',undefined,'da-account'),header=node('div',undefined,'da-account-heading');header.append(node('h3',row.label),node('span',row.status==='signed_in'?'Signed in':row.status==='signed_out'?'Signed out':'Check needed','da-badge'));header.prepend(logoOf(row));card.dataset.status=row.status;card.dataset.provider=row.provider;card.append(header,node('p',row.detail,'da-help'));
     const actions=node('div',undefined,'da-actions'),provider=row.signin_provider||row.provider;
-    if(row.status==='signed_in'){
+    // DREAM-834: an account that signs in inside its own program (Gemini, in Antigravity) has no sign-in controls here.
+    if(row.managed_by){}
+    else if(row.status==='signed_in'){
       if(provider==='codex'){
         const renew=button(busyAction==='signin_refresh'?'Refreshing sign-in…':'Refresh sign-in',()=>mutate({action:'signin_refresh',provider}));renew.dataset.accountAction='refresh';actions.append(renew,button('Sign in again',()=>start(provider)));
       }

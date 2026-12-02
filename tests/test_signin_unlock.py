@@ -17,10 +17,15 @@ def test_locked_status_is_distinct_from_signed_out(monkeypatch):
             raise signin_store.StoreLocked()
 
     monkeypatch.setattr(signin_store, 'default_store', Locked)
-    status = sign_in_state('gemini')
+    # DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+    # The locked keyring is read for Grok here (it was Gemini); Gemini's state never reads the keyring at all.
+    status = sign_in_state('grok')
     assert status['signed'] is False
     assert status['account'] == 'Keyring locked'
     assert 'saved sign-in' in status['reason']
+    gemini = sign_in_state('gemini')
+    assert gemini['signed'] is False and gemini['account'] == 'Not signed in'
+    assert gemini['reason'] == "Install Google's Antigravity and sign in there. Dream uses Antigravity's own program."
 
 
 class LockedStore(MemoryStore):

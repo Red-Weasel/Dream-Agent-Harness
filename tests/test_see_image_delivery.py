@@ -13,7 +13,6 @@ from PIL import Image
 
 from dream.core.backends.openai_compat import OpenAICompatBackend
 from dream.core.backends.transports.anthropic import AnthropicMessagesTransport
-from dream.core.backends.transports.antigravity import AntigravityTransport
 from dream.core.backends.transports.chat import ChatCompletionsTransport
 from dream.core.backends.transports.codex import CodexResponsesTransport
 from dream.core.providers import get_provider
@@ -58,10 +57,10 @@ async def test_seventh_image_is_refused_without_forwarding_partial_set(tmp_path)
     assert any(event.data.get("is_error") for event in events if event.kind == "tool_result")
 
 
-@pytest.mark.parametrize("route", ["local", "grok", "claude", "codex", "gemini"])
+# DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+@pytest.mark.parametrize("route", ["local", "grok", "claude", "codex"])
 async def test_actual_six_image_observation_survives_provider_serialization(tmp_path, route):
     payload, encoded, _ = await image_turn(tmp_path, 6)
-    # Gemini's real replay metadata belongs to the provider's tool-call reply.
     # This fixture checks the image observation itself after shared-loop delivery.
     evidence = next(message for message in payload["messages"]
                     if message.get("name") == "dream_visual_evidence")
@@ -74,14 +73,9 @@ async def test_actual_six_image_observation_survives_provider_serialization(tmp_
         body = transport.build(request)
         actual = [part["source"]["data"] for message in body["messages"]
                   for part in message["content"] if part.get("type") == "image"]
-    elif route == "codex":
+    else:
         transport = CodexResponsesTransport(credentials=None, session_id="fixture", model_card={"images": True})
         body = transport.build(request)
         actual = [part["image_url"].split(",", 1)[1] for message in body["input"]
                   for part in message.get("content", []) if part.get("type") == "input_image"]
-    else:
-        transport = AntigravityTransport(credentials=None, session_id="fixture")
-        body = transport.build(request)
-        actual = [part["inlineData"]["data"] for message in body["request"]["contents"]
-                  for part in message["parts"] if "inlineData" in part]
     assert actual == encoded

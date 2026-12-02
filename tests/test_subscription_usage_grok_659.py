@@ -69,12 +69,12 @@ async def test_a_grok_refusal_over_privacy_mode_says_what_to_do_and_any_other_re
     assert signed_out["state"] == "signed_out"
 
 
-def test_gemini_keeps_geminis_own_groups_and_names_gemini_models_only():
-    found = su.parse_antigravity(MIXED)
-    assert [(w["id"], w["group"]) for w in found["windows"]] == [("gemini-weekly", "Gemini Models"), ("premium-weekly", "Premium")]
-    assert [w["models"] for w in found["windows"]] == ["Gemini 4 Neon, Gemini 4 Hydrogen", "Gemini 4 Hydrogen Deep Think"]
-    text = str(found)
-    assert "Claude" not in text and "GPT" not in text
-    # an answer with no groups at all is still Gemini's own
-    plain = su.parse_antigravity({"buckets": [{"bucketId": "w", "window": "weekly", "remainingFraction": 0.5}]})
-    assert [(w["id"], w["group"]) for w in plain["windows"]] == [("w", "Gemini")]
+# DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+# This was test_gemini_keeps_geminis_own_groups_and_names_gemini_models_only, which read Google's quota answer and
+# kept Gemini's own groups. Nothing of Google's is read now, so Gemini's card holds no limits at all.
+async def test_gemini_reads_nothing_from_google_even_where_a_service_would_answer():
+    seen = []
+    row = await _service({"googleapis.com": (200, MIXED)}, seen).read("antigravity")
+    assert row["state"] == "unavailable" and row["windows"] == [] and row["models"] == []
+    assert seen == []                                                # no request was made, to Google or anyone
+    assert not hasattr(su, "parse_antigravity")                      # and nothing is left that reads its answer

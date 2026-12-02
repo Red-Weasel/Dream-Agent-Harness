@@ -5,10 +5,11 @@ generation or tool capability. No native CLI caches or bundled model lists are
 consulted. Unsupported metadata leaves effort controls empty.
 
 Wire references: Anthropic /v1/models and OpenAI/xAI Models API references;
-OpenAI codex-rs/codex-api/src/endpoint/models.rs (models + client_version);
-Antigravity fetchAvailableModels qualification recorded in the project's
-2026-10-16-antigravity-desktop-comparison handoff. Copilot uses its existing
-account catalog and capability admission unchanged.
+OpenAI codex-rs/codex-api/src/endpoint/models.rs (models + client_version).
+Copilot uses its existing account catalog and capability admission unchanged.
+
+Gemini's list is not fetched here (DREAM-833, DREAM-834): it is what Google's own
+Antigravity program lists. Dream holds no Google sign-in and asks Google nothing.
 """
 from __future__ import annotations
 
@@ -376,30 +377,18 @@ class AccountModelCatalog:
             residency = claims.get('chatgpt_compute_residency')
             if residency and residency != 'no_constraint':
                 headers[RESIDENCY_HEADER] = residency
-        elif provider == 'gemini':
-            from .signin.antigravity import BASE_URL, user_agents
-            url = BASE_URL + '/v1internal:fetchAvailableModels'
-            method, body = 'POST', {}
-            if credential.project:
-                body['project'] = credential.project
-            # DREAM-502 (owner-approved): ask as the installed Antigravity release, which is what returns the
-            # current model list; Dream's own identity is the fallback if that is refused.
-            identities = list(user_agents(__version__))
-            headers['User-Agent'] = identities.pop(0)
-        else:
+        elif provider in {'grok', 'openai', 'xai'}:
             url = 'https://api.openai.com/v1/models' if provider == 'openai' else 'https://api.x.ai/v1/models'
             if provider == 'grok':
                 headers['referrer'] = 'dream'
+        else:
+            # DREAM-834: Gemini has no request of Dream's own. Its list is Google's own program's (discover).
+            raise CatalogUnavailable('Model discovery is unavailable for this provider.')
         rows, seen, cursors, total = [], set(), set(), 0
-        if provider != 'gemini':
-            identities = []
         async with httpx.AsyncClient(timeout=httpx.Timeout(5), trust_env=False, follow_redirects=False,
                                      transport=base.TRANSPORT) as client:
             for _ in range(MAX_PAGES):
                 async with client.stream(method, url, headers=headers, params=params, json=body) as response:
-                    if response.status_code == 403 and identities:
-                        headers['User-Agent'] = identities.pop(0)    # the next identity, once
-                        continue
                     if response.status_code != 200 or response.headers.get('content-encoding', 'identity') != 'identity':
                         raise CatalogUnavailable('The model catalog request was refused.')
                     content = bytearray()

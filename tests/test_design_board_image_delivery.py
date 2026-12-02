@@ -12,7 +12,6 @@ from dream import config
 from dream.core import vision_helper
 from dream.core.backends.openai_compat import OpenAICompatBackend
 from dream.core.backends.transports.anthropic import AnthropicMessagesTransport
-from dream.core.backends.transports.antigravity import AntigravityTransport
 from dream.core.backends.transports.chat import ChatCompletionsTransport
 from dream.core.backends.transports.codex import CodexResponsesTransport
 from dream.core.backends.transports.gemini import GeminiTransport
@@ -73,10 +72,6 @@ def wire_pixels(route, request):
         body = AnthropicMessagesTransport(timeout=httpx.Timeout(10)).build(request)
         return [part['source']['data'] for message in body['messages']
                 for part in message['content'] if part.get('type') == 'image']
-    if route == 'gemini_subscription':
-        body = AntigravityTransport(credentials=None, session_id='fixture').build(request)
-        return [part['inlineData']['data'] for message in body['request']['contents']
-                for part in message['parts'] if 'inlineData' in part]
     if route == 'gemini_api':
         body = GeminiTransport(api_key='fixture-only', base_url='https://unused.invalid/v1',
                                timeout=httpx.Timeout(10)).build(request)
@@ -93,7 +88,8 @@ def wire_pixels(route, request):
             for part in message.get('content', []) if part.get('type') == 'input_image']
 
 
-@pytest.mark.parametrize('route', ['chat', 'anthropic', 'gemini_subscription', 'gemini_api', 'codex', 'responses'])
+# DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+@pytest.mark.parametrize('route', ['chat', 'anthropic', 'gemini_api', 'codex', 'responses'])
 async def test_saved_crop_pixels_survive_actual_tool_execution_and_provider_wire(cropped_board, route):
     payload, events = await board_turn(cropped_board)
     assert not any(event.data.get('is_error') for event in events if event.kind == 'tool_result')

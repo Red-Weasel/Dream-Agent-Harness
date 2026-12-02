@@ -212,10 +212,11 @@ async def test_stop_cancels_pending_headers(factory, monkeypatch, provider):
 
 
 def test_explicit_constructor_timeout_is_preserved(monkeypatch):
-    from dream.core.backends.transports.antigravity import AntigravityTransport
+    # DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+    from dream.core.backends.transports.antigravity_cli import AntigravityCliTransport
     monkeypatch.setenv("DREAM_LLM_READ_TIMEOUT_S", "42")
     deadline = httpx.Timeout(3)
-    assert AntigravityTransport(credentials=Credentials(), session_id="s", timeout=deadline).timeout == deadline
+    assert AntigravityCliTransport(model="fixture", timeout=deadline).timeout == deadline
     transport = CodexResponsesTransport(credentials=Credentials(), session_id="s", model_card={},
                                         timeout=deadline, idle_timeout=4, header_timeout=5)
     assert transport.timeout == deadline
@@ -362,9 +363,10 @@ def test_local_factory_policy_is_unchanged(factory):
 
 
 def test_direct_subscription_constructors_share_generation_policy(monkeypatch):
-    from dream.core.backends.transports.antigravity import AntigravityTransport
+    # DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+    from dream.core.backends.transports.antigravity_cli import AntigravityCliTransport
     monkeypatch.delenv("DREAM_LLM_READ_TIMEOUT_S", raising=False)
-    transports = [AntigravityTransport(credentials=Credentials(), session_id="s"),
+    transports = [AntigravityCliTransport(model="fixture"),
                   CodexResponsesTransport(credentials=Credentials(), session_id="s", model_card={})]
     for transport in transports:
         assert transport.timeout.as_dict() == {"connect": 15, "pool": 15, "read": None, "write": None}

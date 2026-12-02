@@ -47,14 +47,9 @@ def test_chatgpt_gives_the_plan_the_window_and_the_models_usable_now():
     assert window["resets_at"] == "2026-11-22T05:38:24+00:00"
 
 
-def test_google_buckets_become_windows_and_a_disabled_family_is_left_out():
-    found = su.parse_antigravity(GOOGLE)
-    assert [(w["id"], w["group"], w["label"], w["used_percent"]) for w in found["windows"]] == [
-        ("gemini-weekly", "Gemini Models", "Weekly", 8.0), ("gemini-5h", "Gemini Models", "5-hour", 50.0)]
-    assert found["windows"][0]["models"] == "Gemini 4 Neon, Gemini 4 Hydrogen"
-
-
-@pytest.mark.parametrize("parse", [su.parse_anthropic, su.parse_codex, su.parse_antigravity])
+# DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+# (test_google_buckets_become_windows_and_a_disabled_family_is_left_out read Google's quota answer; the reader is gone.)
+@pytest.mark.parametrize("parse", [su.parse_anthropic, su.parse_codex])
 @pytest.mark.parametrize("answer", [None, [], "text", 7])
 def test_an_answer_that_is_not_an_object_is_refused(parse, answer):
     with pytest.raises(ValueError):
@@ -64,7 +59,6 @@ def test_an_answer_that_is_not_an_object_is_refused(parse, answer):
 def test_numbers_that_are_not_numbers_make_no_window():
     assert su.parse_anthropic({"seven_day": {"utilization": "31"}, "five_hour": {"utilization": float("nan")}})["windows"] == []
     assert su.parse_codex({"rate_limit": {"primary_window": {"used_percent": True}}})["windows"] == []
-    assert su.parse_antigravity({"groups": [{"buckets": [{"bucketId": "x", "remainingFraction": "1"}]}]})["windows"] == []
 
 
 def _service(answers, seen, signed_out=()):

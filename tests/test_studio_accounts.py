@@ -72,15 +72,21 @@ async def test_signin_submit_finish_reused_by_bots_and_signout(key_store):
     await bots.close()
 
 
+# DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+# This was test_antigravity_uses_same_gemini_entry (the Antigravity row was the saved "gemini" sign-in, and Sign out
+# deleted it). A saved Google sign-in now says nothing about the row, is removed when the page is read, and no
+# sign-in action for it is taken.
 @pytest.mark.asyncio
-async def test_antigravity_uses_same_gemini_entry(key_store):
+async def test_antigravity_row_is_not_the_saved_gemini_entry_and_that_entry_is_removed(key_store):
     credentials = store.default_store()
     credentials.write(make_credential("gemini", expires_at=9999999999))
     service = StudioAccounts(key_store=key_store[0], flows={})
     row = next(x for x in (await service.snapshot())["accounts"] if x["provider"] == "antigravity")
-    assert row["status"] == "signed_in"
-    await service.control({"action": "signout", "provider": "antigravity"})
+    assert row["status"] == "signed_out" and row["managed_by"] == "antigravity"     # the program is not installed here
     assert credentials.read("gemini") is None
+    with pytest.raises(ValueError, match="Gemini signs in inside Antigravity"):
+        await service.control({"action": "signout", "provider": "antigravity"})
+    assert service._signin is None
     await service.close()
 
 

@@ -107,6 +107,16 @@ def _signed_in(provider: str) -> bool:
     """A saved sign-in for this account. Reads the keyring entry's presence only; nothing is sent anywhere."""
     if provider == "machx":
         return True
+    if provider == "antigravity":
+        # DREAM-834: Gemini signs in inside Google's own program, and Dream keeps no Google sign-in to look for.
+        # Whether the program is on this computer is what Dream can know. Nothing is started.
+        def installed():
+            try:
+                from .backends.transports import antigravity_cli
+                return antigravity_cli.installed() is not None
+            except Exception:
+                return False
+        return _lately("signin:" + provider, 20.0, installed)
     def read():
         try:
             from .signin import store as signin_store

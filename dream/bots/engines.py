@@ -35,6 +35,13 @@ def sign_in_state(engine: str) -> dict:
     """Read Dream's subscription credentials, never a coding CLI's token files."""
     from ..core.signin.store import state, StoreLocked, StoreUnavailable
     provider = PROVIDER[engine]
+    if provider == "gemini":
+        # DREAM-834: Gemini signs in inside Google's own Antigravity program. Dream keeps no Google sign-in, so the
+        # keyring is not read: whether the program is on this computer is what Dream can know. Nothing is started.
+        from ..core.backends.transports import antigravity_cli
+        ready = antigravity_cli.installed() is not None
+        return {"signed": ready, "account": "Signed in" if ready else "Not signed in", "reason": "" if ready else
+                "Install Google's Antigravity and sign in there. Dream uses Antigravity's own program."}
     try:
         signed = state(provider)["signed"]
     except StoreLocked:

@@ -1348,6 +1348,7 @@
   }
 
   function signinControls(row, model, engine){
+    if(engine.id === 'gemini') return;   // DREAM-834: Gemini signs in inside Google's own Antigravity program, never here
     const provider = engine.id === 'codex' ? 'ChatGPT' : engine.label;
     const bar = node('div', '', {class: 'bt-bar'});
     if(model.signed){

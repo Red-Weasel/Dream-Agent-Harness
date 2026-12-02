@@ -1,7 +1,7 @@
 """Gemini through Google's own Antigravity program (`agy`), and nothing else (DREAM-833).
 
 Dream used to send Gemini requests itself, to Antigravity's consumer service, with the user's Antigravity
-subscription sign-in and the Antigravity app's client identity (transports/antigravity.py). Google's terms allow
+subscription sign-in and the Antigravity app's client identity (code DREAM-834 removed). Google's terms allow
 that sign-in in Google's own clients only, and Google disables the service on accounts used otherwise. Decided
 2026-12-02: Gemini is the one model that runs through its own program, and nothing looks different.
 

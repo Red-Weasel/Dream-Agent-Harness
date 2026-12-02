@@ -3,6 +3,10 @@
 The HTTP owner authenticates, checks Origin and bounds the request before calling
 control. This service validates action schemas and never exposes stored secrets.
 No login, browser, provider request or unlock happens during snapshot.
+
+Gemini (DREAM-834, the owner, 2026-12-02): its row says whether Google's own Antigravity program is installed.
+Dream keeps no Google sign-in, so the row is never read from the keyring, a sign-in an older version saved is
+removed when the page is read, and every sign-in action that names it is refused in one fixed sentence.
 """
 from __future__ import annotations
 
@@ -11,7 +15,7 @@ import re
 from typing import Mapping
 
 from ..core import api_keys
-from ..core.signin import FLOWS, LABELS, flow_for
+from ..core.signin import FLOWS, GOOGLE, LABELS, flow_for, forget_google, refuse_google
 from ..core.signin import store as signin_store
 from ..core.signin.manager import SignIn
 from ..core.signin.oauth import SignInFailed
@@ -29,6 +33,19 @@ _SCHEMAS = {
     "api_key_save": ({"action", "provider", "key"}, set()),
     "api_key_remove": ({"action", "provider"}, set()),
 }
+
+
+def _antigravity_status() -> dict:
+    """Whether Google's own program is on this computer. Nothing is started and nothing is asked of Google."""
+    try:
+        from ..core.backends.transports import antigravity_cli
+        ready = antigravity_cli.installed() is not None
+    except Exception:
+        ready = False
+    if ready:
+        return {"status": "signed_in", "detail": "Signs in inside Antigravity. Dream uses Antigravity's own program."}
+    return {"status": "signed_out",
+            "detail": "Install Google's Antigravity and sign in there. Dream uses Antigravity's own program."}
 
 
 class StudioAccounts:
@@ -53,6 +70,11 @@ class StudioAccounts:
             accounts = []
             for provider in _DISPLAY:
                 key = _PROVIDERS[provider]
+                if key == GOOGLE:
+                    forget_google(self.store)      # a local delete; nothing is read and Google is not contacted
+                    accounts.append({"provider": provider, "signin_provider": key, "label": LABELS[key],
+                                     "managed_by": "antigravity", **_antigravity_status()})
+                    continue
                 try:
                     signed = self.store.read(key) is not None
                     status = "signed_in" if signed else "signed_out"
@@ -89,6 +111,7 @@ class StudioAccounts:
             if not isinstance(provider, str) or provider not in _PROVIDERS:
                 raise ValueError("Choose a supported sign-in provider.")
             provider = _PROVIDERS[provider]
+            refuse_google(provider)      # DREAM-834: before any manager, flow, keyring or request
         if "id" in body and (not isinstance(body["id"], str)
                               or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", body["id"])):
             raise ValueError("Invalid sign-in session.")
@@ -96,7 +119,7 @@ class StudioAccounts:
                                 or any(ord(c) < 32 or ord(c) == 127 for c in body["text"])):
             raise ValueError("Paste the sign-in code or final browser address.")
         if action == "signin_start":
-            methods = {None, "browser", "paste"} if provider in {"anthropic", "gemini"} else {None, "browser", "device"}
+            methods = {None, "browser", "paste"} if provider == "anthropic" else {None, "browser", "device"}
             if not isinstance(body.get("method"), (str, type(None))) or body.get("method") not in methods:
                 raise ValueError("Choose a supported sign-in method.")
         manager = self._manager()

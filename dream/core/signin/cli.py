@@ -12,14 +12,14 @@ import stat
 import sys
 import webbrowser
 
-from . import FLOWS, LABELS, UNKNOWN, flow_for, resolve_provider
+from . import FLOWS, GOOGLE, LABELS, UNKNOWN, flow_for, forget_google, refuse_google, resolve_provider
 from . import store as signin_store
 from .manager import SignIn
 from .oauth import CANCELLED, SignInFailed, plain_error
 from .store import StoreUnavailable
 
 POLL = 0.2
-CHOICES = "claude, chatgpt, grok, gemini, copilot"
+CHOICES = "claude, chatgpt, grok, copilot"
 
 
 def main(argv: list[str]) -> int:
@@ -31,7 +31,7 @@ def main(argv: list[str]) -> int:
     signin.add_argument("provider")
     method = signin.add_mutually_exclusive_group()
     method.add_argument("--code", action="store_true", help="use device authorization (ChatGPT or Grok)")
-    method.add_argument("--paste", action="store_true", help="paste the final browser address or code (default for Gemini)")
+    method.add_argument("--paste", action="store_true", help="paste the final browser address or code (Claude)")
     signin.add_argument("--open", action="store_true", help="open the sign-in link in your browser")
     signout = commands.add_parser("signout", help="forget the saved sign-in on this computer")
     signout.add_argument("provider")
@@ -44,6 +44,11 @@ def main(argv: list[str]) -> int:
         if args.command == "status":
             return _status()
         provider = resolve_provider(args.provider)
+        if provider == GOOGLE:
+            # DREAM-834: Gemini signs in inside Google's own program. A sign-in an older version saved is removed
+            # from this computer (nothing is sent to Google) and the request is answered in plain words.
+            forget_google(signin_store.default_store())
+            refuse_google(provider)
         if args.command == "signout":
             return _signout(provider)
         if args.paste and provider == "grok":
@@ -62,6 +67,9 @@ def _status() -> int:
     store = signin_store.default_store()
     lines = []
     for provider, label in LABELS.items():
+        if provider == GOOGLE:       # DREAM-834: nothing of Google's is kept here, and nothing is read
+            lines.append(f"{label}: signs in inside Antigravity")
+            continue
         if provider not in FLOWS:
             lines.append(f"{label}: not available yet")
             continue
@@ -202,8 +210,7 @@ async def _run(manager: SignIn, provider: str, label: str, *, code: bool, open_b
                paste: bool = False) -> int:
     try:
         try:
-            paste = paste or provider == "gemini"
-            method = "device" if code else "paste" if paste and provider in {"anthropic", "gemini"} else None
+            method = "device" if code else "paste" if paste and provider == "anthropic" else None
             begin = await manager.start(provider, method=method)
         except Exception as exc:
             print(plain_error(exc, label), file=sys.stderr)

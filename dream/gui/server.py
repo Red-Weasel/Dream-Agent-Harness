@@ -766,8 +766,11 @@ class StudioServer:
                 raise ValueError('Invalid account request.') from None
             result = await self._studio_accounts.control(payload)
             return JSONResponse({'ok': True, 'result': result}, headers=headers)
-        except (ValueError, TypeError, KeyError, OSError):
+        except (ValueError, TypeError, KeyError, OSError) as exc:
             # Login URLs and pasted API keys must never be reflected in route errors.
+            from ..core.signin import GOOGLE_MANAGED, GoogleManaged
+            if isinstance(exc, GoogleManaged):      # DREAM-834: one fixed sentence, nothing of the request
+                return JSONResponse({'error': GOOGLE_MANAGED}, status_code=400, headers=headers)
             if isinstance(payload, dict) and payload.get('action') == 'signin_refresh':
                 return JSONResponse({'error': 'ChatGPT sign-in could not be refreshed. Try again, or choose Sign in again. Interrupted work remains paused.'}, status_code=400, headers=headers)
             return JSONResponse({'error': 'Account action could not complete. Check the sign-in or keyring and retry.'}, status_code=400, headers=headers)

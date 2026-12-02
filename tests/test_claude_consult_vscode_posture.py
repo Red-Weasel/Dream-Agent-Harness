@@ -91,7 +91,7 @@ def _assert_claude_code_posture(options, tmp_path, mode, append):
     assert options.tools == _PRESET_TOOLS
     assert options.permission_mode == _MODES.get(mode, 'plan')
     assert options.cwd == str(tmp_path) and options.max_turns is None
-    assert options.env == {'CLAUDE_AGENT_SDK_CLIENT_APP': 'dream/0.3.3'}
+    assert options.env == {'CLAUDE_AGENT_SDK_CLIENT_APP': 'dream/0.3.4'}
     assert options.strict_mcp_config is False  # the owner's MCP servers load
     # Dream's own tool server is NOT attached: without Dream's policy callback its tools
     # would run ungated under bypassPermissions.

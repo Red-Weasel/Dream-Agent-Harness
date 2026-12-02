@@ -18,7 +18,6 @@ import httpx
 import pytest
 
 from dream.core.signin import credentials, oauth
-from dream.core.signin.antigravity import AntigravityFlow
 from dream.core.signin.claude import ClaudeFlow
 from dream.core.signin.manager import SignIn
 from dream.core.signin.openai import ChatGPTFlow, Endpoints
@@ -216,7 +215,8 @@ async def test_cancelled_and_timed_out_waiters_leave_no_descriptors_or_tasks(tmp
     assert len(flow.refreshed) == 1
 
 
-FLOWS = {flow.provider: flow for flow in (ChatGPTFlow, ClaudeFlow, XaiFlow, AntigravityFlow)}
+# DREAM-834: Dream's own Google sign-in and requests were removed; Gemini runs through Google's own program.
+FLOWS = {flow.provider: flow for flow in (ChatGPTFlow, ClaudeFlow, XaiFlow)}
 
 
 @pytest.mark.parametrize("provider", FLOWS)

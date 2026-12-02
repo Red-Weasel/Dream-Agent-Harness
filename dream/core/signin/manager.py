@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from typing import Callable, Mapping
 
 from . import store as signin_store
-from . import unavailable_message
+from . import refuse_google, unavailable_message
 from .credentials import Credentials, SignedOut, credential_guard, intent_guard, current_claim, new_claim
 from .oauth import CANCELLED, TIMED_OUT, Begin, Flow, SignInFailed, Transient, plain_error
 from .store import CredentialStore
@@ -87,6 +87,7 @@ class SignIn:
 
     async def start(self, provider: str, *, method: str | None = None) -> dict:
         """The Begin as a dict plus {"state": "pending"}. A login already open for the provider is replaced first."""
+        refuse_google(provider)      # DREAM-834: whatever flows this manager was handed
         flow = self._flow(provider)
         if self._closed:
             raise SignInFailed(CANCELLED)
@@ -256,6 +257,7 @@ class SignIn:
 
     async def refresh(self, provider: str) -> dict:
         """Explicit owner action; rotates saved ChatGPT credentials without model work."""
+        refuse_google(provider)
         if provider != 'codex':
             raise ValueError('Refresh sign-in is available for ChatGPT. Use Sign in again for other providers.')
         flow = self._flow(provider)

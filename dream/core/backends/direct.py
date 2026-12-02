@@ -17,7 +17,6 @@ from ..providers import Provider
 from ..signin.credentials import SignedOut, credentials_for
 from .transports import ChatCompletionsTransport, CodexResponsesTransport, OpenAIResponsesTransport, Transport
 from .transports.anthropic import AnthropicMessagesTransport
-from .transports.antigravity import AntigravityTransport
 
 
 def table_model_choices(provider: str) -> list[dict]:
@@ -161,8 +160,9 @@ def make_transport(provider: Provider, model: str, *, session_id: str, root: Pat
             session_id=session_id, model_card=card, model_card_resolver=resolve_card, provider_key="xai", extra_headers={"referrer": "dream"}, timeout=timeout)
     if provider.key in {"gemini", "antigravity"}:
         # DREAM-833 (2026-12-02): Gemini runs through Google's own Antigravity program and nothing else. Dream
-        # no longer sends Gemini requests itself with the subscription sign-in (AntigravityTransport): Google's
-        # terms allow that sign-in in Google's own clients only, and it disables accounts used otherwise.
+        # no longer sends Gemini requests itself with the subscription sign-in: Google's terms allow that
+        # sign-in in Google's own clients only, and it disables accounts used otherwise. DREAM-834 removed
+        # that route's code.
         from .transports.antigravity_cli import AntigravityCliTransport
         return AntigravityCliTransport(model=model, timeout=timeout)
     env = {"xai": "XAI_API_KEY", "openai": "OPENAI_API_KEY"}.get(provider.key)
