@@ -188,7 +188,12 @@ class ArtifactStore:
             with self._root() as fd:
                 info = os.fstat(fd)
                 _private(info, directory=True, forbidden=0o022, fd=fd)
-                self.workspace_key = _key(f'{self.workspace}\0{info.st_dev}\0{info.st_ino}')
+                # DREAM-821: persisted workspace_key omits st_dev (disk device numbers
+                # change on reboot); same-process checks still compare (_workspace_dev, _workspace_ino).
+                # Keep legacy_workspace_key (Dream <=0.3.1 format) so pre-upgrade handles on the same boot remain readable.
+                self._workspace_dev, self._workspace_ino = info.st_dev, info.st_ino
+                self.workspace_key = _key(f'{self.workspace}\0{info.st_ino}')
+                self.legacy_workspace_key = _key(f'{self.workspace}\0{info.st_dev}\0{info.st_ino}')
         except (OSError, TypeError, ValueError):
             raise ArtifactError('unsafe_path') from None
 
@@ -222,7 +227,8 @@ class ArtifactStore:
             with self._root() as root:
                 info = os.fstat(root)
                 _private(info, directory=True, forbidden=0o022, fd=root)
-                if self.workspace_key != _key(f'{self.workspace}\0{info.st_dev}\0{info.st_ino}'):
+                if (self.workspace_key != _key(f'{self.workspace}\0{info.st_ino}')
+                        or (info.st_dev, info.st_ino) != (self._workspace_dev, self._workspace_ino)):
                     raise ArtifactError('scope')
                 fd = os.dup(root)
             try:
@@ -251,7 +257,8 @@ class ArtifactStore:
         if match is None:
             raise ArtifactError('invalid_handle')
         workspace, session, run, call, digest, size = match.groups()
-        if (workspace, session, run) != (self.workspace_key, self.session_key, self.run_key):
+        if (workspace not in (self.workspace_key, self.legacy_workspace_key)
+                or (session, run) != (self.session_key, self.run_key)):
             raise ArtifactError('scope')
         if int(size) > self.max_result_bytes:
             raise ArtifactError('result_limit')

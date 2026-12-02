@@ -201,7 +201,7 @@ CONTEXT_SETTINGS = tuple(f"behaviour.{name}" for name in CONTEXT_DEFAULTS)
 # DREAM-181: how replies are worded (core/response_styles); read when a session's prompt is built.
 RESPONSE_STYLES = ("default", "professional", "warm", "concise", "weasel-ee")
 STYLE_SETTING = "behaviour.response_style"
-_BEHAVIOUR_KEYS = {"vitals", "response_style", *CONTEXT_DEFAULTS}
+_BEHAVIOUR_KEYS = {"vitals", "semantic_search", "response_style", *CONTEXT_DEFAULTS}
 
 
 def _overflow_word(value: object) -> object:
@@ -215,6 +215,8 @@ def _validate_behaviour(raw: dict) -> dict:
         raise ValueError("behaviour must be an object holding only " + ", ".join(sorted(_BEHAVIOUR_KEYS)))
     if "vitals" in behaviour and type(behaviour["vitals"]) is not bool:
         raise ValueError("behaviour.vitals must be true or false")
+    if "semantic_search" in behaviour and type(behaviour["semantic_search"]) is not bool:
+        raise ValueError("behaviour.semantic_search must be true or false")
     if "context_self_edit" in behaviour and type(behaviour["context_self_edit"]) is not bool:
         raise ValueError("behaviour.context_self_edit must be true or false")
     if "context_overflow" in behaviour and _overflow_word(behaviour["context_overflow"]) not in CONTEXT_OVERFLOW:
@@ -803,6 +805,23 @@ def response_style() -> str:
         return "default"
 
 
+SEMANTIC_SETTING = "behaviour.semantic_search"
+
+
+def semantic_search() -> bool:
+    """DREAM-828: whether memory recall and tool search use the local embedding model. On unless the owner switched
+    it off in Settings (behaviour.semantic_search) or DREAM_SEMANTIC_MEMORY=0 says so; a settings file that cannot be
+    read leaves it as the environment has it. Whether the model is INSTALLED is a separate fact
+    (memory/semantic_setup.py): without it recall falls back to keywords as before."""
+    from .. import config
+    if not config.SEMANTIC_MEMORY:
+        return False
+    try:
+        return _own_section(_validate_behaviour).get("semantic_search", True) is not False
+    except ValueError:
+        return True
+
+
 def vitals_enabled() -> bool:
     """behaviour.vitals: whether the local engine is asked for vital signs (`ie_vitals`); on by default."""
     return _own_section(_validate_behaviour).get("vitals", True)
@@ -1085,7 +1104,7 @@ def _parse(key: str, text: str) -> Any:
             raise ValueError(f"output.max_tokens must be an integer from {MIN_MAX_TOKENS} to {MAX_OVERRIDE_NUMBER}")
         digits = digits.lstrip("0") or "0"
         return _max_tokens(int(digits))
-    if key in {"behaviour.vitals", "behaviour.context_self_edit"}:
+    if key in {"behaviour.vitals", "behaviour.context_self_edit", SEMANTIC_SETTING}:
         words = {"on": True, "true": True, "1": True, "yes": True, "off": False, "false": False, "0": False, "no": False}
         if text.lower() not in words:
             raise ValueError(f"{key} must be on or off, not {text!r}")
@@ -1217,7 +1236,8 @@ def set_value(key: str, text: str, *, scope: str = "global") -> str:
     _nested_global_only(key, scope)
     if scope == "project" and key in {"roles.evaluator", "roles.evaluator.model", "roles.evaluator.provider"}:
         raise ValueError(f"{key} is global-only: project files cannot choose their grader")
-    if key in ("output.max_tokens", "behaviour.vitals", STYLE_SETTING, *CONTEXT_SETTINGS, NESTED_SETTING):
+    if key in ("output.max_tokens", "behaviour.vitals", SEMANTIC_SETTING, STYLE_SETTING, *CONTEXT_SETTINGS,
+               NESTED_SETTING):
         section, name = key.split(".")
         value = _parse(key, text)
         if name in _CONTEXT_RANGES:
@@ -1291,7 +1311,8 @@ def unset_value(key: str, *, scope: str = "global") -> str:
     role goes too. Removing a field the role requires (a sub-agent's, the verifier's or the filer's model; the
     critic's provider) removes the role."""
     _nested_global_only(key, scope)
-    if key in ("output.max_tokens", "behaviour.vitals", STYLE_SETTING, *CONTEXT_SETTINGS, NESTED_SETTING) or key in NUMERIC_KEYS:
+    if (key in ("output.max_tokens", "behaviour.vitals", SEMANTIC_SETTING, STYLE_SETTING, *CONTEXT_SETTINGS,
+                NESTED_SETTING) or key in NUMERIC_KEYS):
         section, name = key.split(".")
         trail = [(section,), (section, name)]
     elif key.startswith("roles."):

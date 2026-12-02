@@ -97,6 +97,19 @@ def _safe_text(value: object) -> bool:
                     and not 0xD800 <= ord(c) <= 0xDFFF for c in value))
 
 
+def codex_context(entry) -> int | None:
+    """The most context the installed Codex catalog allows this model.
+
+    An entry carries two sizes. `context_window` is the size Codex starts a model with unless it is told otherwise
+    (272,000 for most); `max_context_window` is the most it accepts when a larger one is asked for, and Codex clamps
+    a request to it. DREAM-825: Dream read the first as the model's limit, so the owner's saved 1,000,000 opened
+    GPT-6.2 Astra at 272,000 where the catalog allows 872,000 (2026-12-01)."""
+    def size(value):
+        return value if type(value) is int and 2048 <= value <= 2_000_000 else None
+    usual, most = size(entry.get('context_window')), size(entry.get('max_context_window'))
+    return max(usual, most) if usual is not None and most is not None else most if usual is None else usual
+
+
 def _cached_codex() -> list[dict]:
     home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
     try:
@@ -129,8 +142,8 @@ def _cached_codex() -> list[dict]:
             isinstance(item, dict) and item.get('effort') == level for item in levels)]
         choices[slug] = _choice(slug, label if _safe_text(label) else slug, efforts)
         choices[slug].update(_cache_metadata(data))
-        context=model.get('context_window')
-        if type(context) is int and 2048 <= context <= 2_000_000:
+        context=codex_context(model)
+        if context is not None:
             choices[slug]['context_window']=context
             choices[slug]['context_source']='Installed Codex model catalog'
     return list(choices.values())

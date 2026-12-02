@@ -305,6 +305,44 @@ class AppSkills:
         return sorted((skill for skill in self._skills.values() if self._on_offer(skill)),
                       key=lambda skill: skill.full_name)
 
+    def metadata(self, *, shadowed: set[str] | None = None) -> list[dict[str, Any]]:
+        """DREAM-822: read-only session-scoped metadata for the Skills page.
+
+        Never fetches skill contents, never grants or persists approval, never mutates
+        `_system_seen`, and omits raw server URIs or connection identities.
+        """
+        shadowed_keys = {str(name).strip().lower() for name in (shadowed or ()) if isinstance(name, str)}
+        rows: list[dict[str, Any]] = []
+        for skill in self.listing():
+            if not skill.remote:
+                approval = "local"
+            elif skill.fingerprint is None:
+                approval = "ask_each_read"
+            else:
+                provisioned, stamp = False, None
+                if self.asks and skill.approval_key is not None:
+                    provisioned, stamp = approvals.lookup(skill.approval_key)
+                if provisioned or self._system_seen:
+                    approval = "approved_system" if (provisioned and stamp is not None) else "ask_each_read"
+                elif self.allowed(skill):
+                    approval = "approved_session"
+                else:
+                    approval = "ask_on_open"
+            rows.append({
+                "app": skill.app,
+                "name": skill.name,
+                "full_name": skill.full_name,
+                "description": skill.description,
+                "remote": skill.remote,
+                "origin": "remote" if skill.remote else "local",
+                "dynamic": skill.files is None,
+                "supporting_files": skill.file_names(),
+                "approval": approval,
+                "shadowed": skill.full_name.lower() in shadowed_keys,
+                "read_only": True,
+            })
+        return rows
+
     def forget(self, app: str) -> None:
         """The app's connection has ended: its skills are no longer on offer."""
         self._requests.pop(app, None)

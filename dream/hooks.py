@@ -77,8 +77,9 @@ def fingerprint(spec: dict[str, Any]) -> str:
             raise ValueError(f"hook executable does not exist: {path}")
         # Hash scripts; executable binaries can be large, so stat the binary
         # identity as well. Any normal replacement/update requires new trust.
+        # DREAM-821: omit st_dev because Linux renumbers disk devices across reboots.
         stat = path.stat()
-        digest.update(f"{path.resolve()}:{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+        digest.update(f"{path.resolve()}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}".encode())
         if stat.st_size <= 2_000_000:
             with path.open("rb") as f:
                 digest.update(f.read(2_000_001))

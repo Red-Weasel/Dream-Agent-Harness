@@ -165,8 +165,9 @@ def parse_codex_cache(raw: bytes, *, now: datetime | None = None) -> list[dict]:
                 efforts.append(effort)
         row = _row(model, label, "installed_codex_cache", freshness=freshness,
                    checked=False, efforts=efforts, capability="cached" if levels else "unknown")
-        context = item.get("context_window")
-        if type(context) is int and 2048 <= context <= 2_000_000:
+        from .model_catalog import codex_context
+        context = codex_context(item)
+        if context is not None:
             row.update(context_window=context, context_source="Installed Codex model catalog")
         rows[model] = row
     if not rows:

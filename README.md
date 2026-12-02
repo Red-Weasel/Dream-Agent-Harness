@@ -162,7 +162,7 @@ When one model is not enough, the main model can ask the others you are signed i
   the chat. PDF and Office files preview as pages.
 - **Projects** — saved workspaces with their instructions and documents.
 - **Skills** — read, edit and write reusable skills; a new session has every enabled skill.
-- **Memories** — durable Markdown memory you can read and edit, with keyword recall and optional semantic search.
+- **Memories** — durable Markdown memory you can read and edit, with keyword recall, and semantic search you switch on in Settings (it installs itself, about 1.5 GB, and runs on your own computer).
 - **Sleepwalk** — written instructions that run on a schedule, read-only, with optional Gmail, Google Calendar
   and Telegram connectors.
 - **Understand** — a map of your codebase beside the chat.

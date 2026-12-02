@@ -185,7 +185,9 @@ def parse_models(provider: str, data: object) -> list[dict]:
                 isinstance(item, dict) and item.get('effort') in _EFFORTS for item in levels
             ):
                 efforts = [v for v in _EFFORTS if any(item['effort'] == v for item in levels)]
-        listed = entry.get('maxTokens') if provider == 'gemini' else entry.get('context_window') if provider == 'codex' else None
+        if provider == 'codex':
+            from .model_catalog import codex_context
+        listed = entry.get('maxTokens') if provider == 'gemini' else codex_context(entry) if provider == 'codex' else None
         rows.append(_row(identifier, entry.get('display_name') or entry.get('displayName') or entry.get('name'), efforts,
                          listed))
     return rows

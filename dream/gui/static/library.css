@@ -282,3 +282,19 @@ html[data-dream-view=skills] .studio-foot,html[data-dream-view=projects] .studio
 #dream-skills-page .skill-save-destination {margin-top:8px}
 @media(max-width:1250px) {#dream-skills-page .skill-editor-heading {grid-template-columns:minmax(0,1fr);gap:12px}#dream-skills-page .skill-activity {border-left:0;border-top:1px solid var(--line);padding:12px 0 0}}
 @media(max-width:600px) {#dream-skills-page .skill-activity-source summary {min-height:44px;padding-top:10px}#dream-skills-page .skill-activity-facts {gap:6px 10px}}
+
+/* DREAM-822: read-only session-scoped connected-app skills on the Skills page. */
+#dream-skills-page .skills-app-section {margin-top:16px;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+#dream-skills-page .skills-app-section[hidden] {display:none}
+#dream-skills-page .skills-app-section>h2 {font:600 14px/1.4 var(--sans);padding:12px;margin:0;background:var(--bg2);border-bottom:1px solid var(--line)}
+#dream-skills-page .skills-app-section>.skills-help {margin:0;padding:10px 12px;border-bottom:1px solid var(--line)}
+#dream-skills-page .skills-app-list {display:flex;flex-direction:column}
+#dream-skills-page .skills-app-row {width:100%;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:12px;text-align:left;background:transparent;display:flex;flex-direction:column;gap:4px}
+#dream-skills-page .skills-app-row:last-child {border-bottom:0}
+#dream-skills-page .skills-app-row:hover {background:var(--bg2)}
+#dream-skills-page .skills-app-row[aria-current=true] {box-shadow:inset 3px 0 #e1007d}
+#dream-skills-page .skills-app-row strong {font-size:13px;line-height:1.4}
+#dream-skills-page .skills-app-row small {font-size:12px;line-height:1.5;color:var(--dim)}
+#dream-skills-page .skills-app-detail-head {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+#dream-skills-page .skills-app-detail-head h2 {margin:0;overflow-wrap:anywhere}
+#dream-skills-page .skills-app-badge {font-size:11px;padding:3px 8px;border:1px solid var(--line-strong);border-radius:999px;color:var(--dim)}

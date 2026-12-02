@@ -26,6 +26,7 @@ from ..memory import curation, longterm
 from ..memory.store import MemoryStore, STARTUP_BUSY_SECONDS
 from ..memory.working import WorkingMemory
 from .budget import ToolBudget, default_tool_budget
+from .settings import semantic_search as semantic_search_on
 from ..tools import registry
 from ..tools.context import ToolContext, in_thread, set_context, bind_context, err
 from . import discovery, turn_origin
@@ -321,7 +322,8 @@ class Engine:
         config.ensure_dirs()
         embedder = None
         reranker = None
-        if config.SEMANTIC_MEMORY:
+        from .settings import semantic_search
+        if semantic_search():                    # DREAM-828: the environment and the owner's switch in Settings
             from ..memory.embeddings import shared_embedder
 
             embedder = shared_embedder(config.EMBED_MODEL, revision=config.EMBED_REVISION,
@@ -450,7 +452,8 @@ class Engine:
         report = await run_hooks("session_start", {"session": self.session_id, "workspace": str(self.workspace)})
         self._record_hooks(report)
 
-        if config.SEMANTIC_MEMORY and not getattr(self, "memory_unavailable", ""):
+        from .settings import semantic_search
+        if semantic_search() and not getattr(self, "memory_unavailable", ""):
             self._backfill_task = asyncio.create_task(self._backfill_embeddings())
 
     def _open_memory(self, embedder: Any = None, reranker: Any = None) -> None:
@@ -2131,7 +2134,7 @@ class Engine:
                           "remaining_seconds": max(0, self.execution_scope.expires_at - time.monotonic()) if self.execution_scope.expires_at else None,
                           "owner": "Dream tools use the workspace boundary; provider CLI native tools use that CLI's controls" if self.provider.kind == "cli" else "Dream workspace boundary for run_bash",
                           "targets": [str(p) for p in self.execution_scope.target_roots]},
-            "memory": {"semantic": config.SEMANTIC_MEMORY, "reranking": config.RERANK,
+            "memory": {"semantic": semantic_search_on(), "reranking": config.RERANK,
                        "embedding": self.store.embedder.status() if self.store and self.store.embedder
                            and hasattr(self.store.embedder, "status") else None,
                        "consolidation": config.CONSOLIDATE_ON_EXIT,

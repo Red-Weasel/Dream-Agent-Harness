@@ -257,7 +257,8 @@ def test_native_clm_chooser_journey(tmp_path):
         pytest.skip('needs private Broadway and system GTK')
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ, XDG_RUNTIME_DIR=str(tmp_path), GDK_BACKEND='broadway', BROADWAY_DISPLAY=':73',
-               NO_AT_BRIDGE='1', PYTHONPATH=str(root), LIBGL_ALWAYS_SOFTWARE='1')
+               NO_AT_BRIDGE='1', PYTHONPATH=str(root), LIBGL_ALWAYS_SOFTWARE='1',
+               DREAM_ROOT=str(tmp_path))   # DREAM-827: the chooser starts from saved settings; not this machine's
     env.pop('DISPLAY', None)
     env.pop('WAYLAND_DISPLAY', None)
     with (tmp_path / 'display.log').open('w+') as log:

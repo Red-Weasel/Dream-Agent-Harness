@@ -108,7 +108,7 @@ class Onboarding(Gtk.Box):
         self.clm_manager.get_accessible().set_name('Context rewrite manager')
         self.clm_schedule = Gtk.ComboBoxText()
         for key, title in (('manual', 'Manual — review when asked'), ('auto', 'Auto'),
-                           ('turn', 'Every completed turn'), ('step', 'Every model step'), ('threshold', 'At 64k tokens')):
+                           ('turn', 'Every completed turn'), ('step', 'Every model step'), ('threshold', 'At the saved token count')):
             self.clm_schedule.append(key, title)
         self.clm_schedule.set_active_id('auto')
         self.clm_schedule.get_accessible().set_name('Context rewrite schedule')
@@ -410,12 +410,27 @@ class Onboarding(Gtk.Box):
         self.bots_clm_edited = False
         self.reset_clm()
 
+    def saved_clm(self):
+        """DREAM-827: the context-rewrite defaults saved in Settings. The chooser starts from them: it used to start
+        from Off every time, so the saved switch never decided a conversation started here and the owner ticked the
+        box at every launch (2026-12-01: [feedback])."""
+        from ..core import settings
+        try:
+            return settings.context_policy()
+        except Exception:  # noqa: BLE001 — an unreadable settings file must not stop the chooser opening
+            return dict(settings.CONTEXT_DEFAULTS)
+
     def reset_clm(self):
-        self.clm_toggle.set_active(False)
+        saved = self.saved_clm()
+        on = bool(saved.get('context_self_edit') is True and self.clm_available()
+                  and not getattr(self, 'load_only', False))
+        self.clm_toggle.set_active(on)
         self.clm_toggle.set_sensitive(self.clm_available())
-        self.clm_options.set_sensitive(False)
-        self.clm_manager.set_active_id('self')
-        self.clm_schedule.set_active_id('auto')
+        self.clm_options.set_sensitive(on)
+        manager, schedule = saved.get('context_manager'), saved.get('context_schedule')
+        self.clm_manager.set_active_id(manager if manager in ('self', 'companion') else 'self')
+        self.clm_schedule.set_active_id(
+            schedule if schedule in ('manual', 'auto', 'turn', 'step', 'threshold') else 'auto')
         if self.load_only:
             text = 'Off. Choose CLM when starting an agent. Loading weights does not change the active conversation.'
         elif self.clm_available():
@@ -1061,10 +1076,13 @@ class Onboarding(Gtk.Box):
         request = dict(choice=dict(self.choices[index]), workspace=self.folder.get_filename() or self.owner.cwd,
                        context_self_edit=bool(self.clm_available() and self.clm_toggle.get_active()))
         if not self.load_only:
+            # DREAM-827: the numbers this screen does not show are the ones saved in Settings, not fixed ones here.
+            saved = self.saved_clm()
             request['context_management'] = {
                 'mode': (self.clm_manager.get_active_id() or 'self') if request['context_self_edit'] else 'off',
                 'schedule': self.clm_schedule.get_active_id() or 'auto',
-                'rewrite_at': 50, 'rewrite_tokens': 64000, 'target': 25, 'companion_model': '',
+                'rewrite_at': saved['context_rewrite_at'], 'rewrite_tokens': saved['context_rewrite_tokens'],
+                'target': saved['context_target'], 'companion_model': saved['context_companion_model'],
             }
             request['bots_context_self_edit'] = bool(self.bots_clm_toggle.get_active())
         try:

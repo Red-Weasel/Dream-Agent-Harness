@@ -14,13 +14,14 @@ from .core.providers import PROVIDERS, get_provider
 
 def runtime_status(provider: str = "machx") -> dict:
     from . import config, extensions
+    from .core.settings import semantic_search as semantic_search_on
     from .runtime_identity import runtime_identity
     selected = get_provider(provider)
     profile = resolve_profile(selected)
     return {"provider": provider, "runtime_identity": runtime_identity(),
             "profile": asdict(profile), "profile_settings": str(settings_path()),
             "context_capacity": "resolved at model connection; profile window is an assumption",
-            "memory": {"semantic": config.SEMANTIC_MEMORY, "reranking": config.RERANK,
+            "memory": {"semantic": semantic_search_on(), "reranking": config.RERANK,
                        "consolidation": config.CONSOLIDATE_ON_EXIT},
             "extensions": extensions.status(refresh=True), "model_loaded_by_this_command": False}
 

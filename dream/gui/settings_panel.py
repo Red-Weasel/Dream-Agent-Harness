@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import time
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -99,10 +100,10 @@ _CATALOG: dict[str, tuple[str, ...]] = {
     "behaviour.context_overflow": ("Main agent: when the context fills", "compact = cut old history into working "
                                    "notes; handoff = rewrite as one Handoff and keep going. Old Stop settings now "
                                    "compact and continue."),
-    "behaviour.context_self_edit": ("Ctx Rewrite: enabled by default", "Rewrite working context with local or "
-                                    "shared-sign-in agents. Explicit launch and live Chat choices override this "
-                                    "saved default. Use Ctx Rewrite beside Chat’s context count to change the "
-                                    "running session. Bots have a separate preference. Reviews use model requests."),
+    "behaviour.context_self_edit": ("Ctx Rewrite: on for new conversations", "Rewrite working context with local "
+                                    "or shared-sign-in agents. The start screen's Ctx Rewrite box starts from this "
+                                    "switch; what you choose there, or beside Chat’s context count, decides that "
+                                    "conversation. Bots have a separate preference. Reviews use model requests."),
     "behaviour.context_manager": ("Ctx Rewrite: manager", "Main model reviews its own context; Companion uses "
                                   "a separate request without changing your chat agent or authentication."),
     "behaviour.context_schedule": ("Ctx Rewrite: schedule", "Manual waits for Review now. Every turn reviews "
@@ -325,7 +326,8 @@ _OVERRIDE_EDITS = ("context_limit", "output_tokens", "idle_timeout_s", "max_run_
 
 
 def _editable(key: str) -> bool:
-    return key in ("output.max_tokens", "behaviour.vitals", settings.STYLE_SETTING, *settings.CONTEXT_SETTINGS,
+    return key in ("output.max_tokens", "behaviour.vitals", settings.SEMANTIC_SETTING, settings.STYLE_SETTING,
+                   *settings.CONTEXT_SETTINGS,
                    settings.NESTED_SETTING) or key in settings.NUMERIC_KEYS or key.removeprefix("overrides.") in (
         _OVERRIDE_EDITS if key.startswith("overrides.") else ()) or (
         key.startswith("roles.") and key != "roles.main" and not key.endswith(" (in file)")
@@ -344,6 +346,8 @@ def _applies(key: str) -> tuple[str, bool]:
                'behaviour.context_target', 'behaviour.context_companion_model'}:
         return ('When using saved defaults. Launch and live Chat choices take precedence; '
                 'change this session beside ctx in Chat. Bots are separate.'), False
+    if key == settings.SEMANTIC_SETTING:
+        return "When Dream starts (restart Dream). A first install runs in the background first.", True
     if key == "behaviour.vitals" or key in settings.CONTEXT_SETTINGS:
         return "Now, and in new sessions.", False
     if key == settings.NESTED_SETTING:
@@ -621,6 +625,51 @@ def _plain_row(key: str, label: str, help_text: str, value: Any, display: str, *
             "restart_label": restart_label, "edit": edit, "locked": locked}
 
 
+_STARTED = time.time()       # about when this Dream started: an install that finished later needs a restart
+
+
+def _semantic_row(saved: dict) -> dict | None:
+    """DREAM-828: the "Semantic search" switch, and in its text whether it is installed, installing or failed.
+    On means switched on AND installed (or being installed): a new install has the setting on and nothing
+    installed, and a switch that read On there would be the claim the owner caught in the explainer video. Switching
+    it on installs it (memory/semantic_setup.py). None when DREAM_SEMANTIC_MEMORY decides: that is set where Dream
+    is started, and this page shows only what can be changed here. Reading the state loads nothing."""
+    if "DREAM_SEMANTIC_MEMORY" in os.environ:
+        return None
+    try:
+        from ..memory import semantic_setup
+        state = semantic_setup.state()
+    except Exception:  # noqa: BLE001 -- the page must open whatever the embedding cache holds
+        return None
+    job = state["job"] or {}
+    running = job.get("state") == "running"
+    on = bool(state["enabled"] and (state["installed"] or running))
+    if running:
+        status = (f"Installing now: {semantic_setup.STEPS.get(job.get('step'), 'working')}. This can take several "
+                  "minutes and carries on if you close this page.")
+    elif not state["installed"] and job.get("state") == "failed":
+        status = f"The install did not finish: {job.get('message') or 'unknown error'}. Switch it on to try again."
+    elif not state["installed"]:
+        status = ("Not installed: Dream is using keyword search. Switch it on to install it "
+                  "(a download of about 1.5 GB, once).")
+    elif not state["enabled"]:
+        status = "Installed and switched off: Dream is using keyword search."
+    elif job.get("state") == "done" and float(job.get("finished") or 0) > _STARTED:
+        status = "Installed. Restart Dream to start using it."
+    else:
+        status = "Installed and on."
+    own = isinstance(saved.get("behaviour"), dict) and "semantic_search" in saved["behaviour"]
+    row = _plain_row(settings.SEMANTIC_SETTING, "Semantic search",
+                     "Finds memories and tools by what they mean, not only by matching words. It runs on this "
+                     "computer's processor; nothing is sent anywhere. " + status,
+                     on, "On" if on else "Off", source="global" if own else "default",
+                     source_text="Saved on this computer" if own else "Dream's default",
+                     applies="When Dream starts.", restart=True, restart_label="Restart Dream",
+                     edit={"kind": "switch"})
+    row["scopes"], row["busy"] = ["global"], running
+    return row
+
+
 # --- the engine layout (phase S3's module, read here) -----------------------------------------------------
 
 def engine_layout() -> tuple[list[dict], str]:
@@ -740,6 +789,9 @@ def view(*, provider: str, model: str | None, session: dict | None = None, mode:
             row["scopes"] = (["global", "project"] if key == "output.max_tokens" or key.startswith("behaviour.")
                              else ["global"])
             grouped[section].append(row)
+    semantic = _semantic_row(saved)
+    if semantic is not None:
+        grouped["memory"].insert(0, semantic)
     result["sections"] = [{"id": section, "title": title, "intro": intro, "rows": grouped[section]}
                           for section, title, intro in SECTIONS if grouped[section]]
     if result["project_error"]:
@@ -841,6 +893,9 @@ def save(key: Any, value: Any, scope: Any = "global", provider: str | None = Non
     if env:
         raise ValueError(f"{key} is set by the environment variable {env}. Change or unset it where Dream is "
                          "started, then restart Dream.")
+    if key == settings.SEMANTIC_SETTING and scope != "global":
+        raise ValueError(f"{key}: semantic search is installed for this computer (the global scope); a project file "
+                         "may not set it.")
     if key == settings.NESTED_SETTING and scope != "global":
         raise ValueError(f"{key}: the agent limit is set on this computer only (the global scope); a project file may "
                          "not set it.")
@@ -866,6 +921,15 @@ def save(key: Any, value: Any, scope: Any = "global", provider: str | None = Non
             if type(value) is not bool:
                 raise ValueError(f"{key}: choose on or off.")
             settings.set_value(key, "on" if value else "off", scope=scope)
+        elif key == settings.SEMANTIC_SETTING:
+            if type(value) is not bool:
+                raise ValueError(f"{key}: choose on or off.")
+            settings.set_value(key, "on" if value else "off", scope=scope)
+            if value:
+                # DREAM-828: switching it on installs what it needs, once, in a process of its own.
+                from ..memory import semantic_setup
+                if not semantic_setup.state()["installed"]:
+                    semantic_setup.start()
         elif key == settings.NESTED_SETTING:
             settings.set_value(key, value, scope=scope)
         elif key in settings.NUMERIC_KEYS:

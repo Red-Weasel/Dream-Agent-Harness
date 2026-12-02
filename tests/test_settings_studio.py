@@ -142,7 +142,9 @@ def test_only_owned_editable_preferences_are_rendered(studio):
     relocated = {'behaviour.response_style', 'nested.max_agents', 'overrides.context_limit',
                  'overrides.output_tokens', 'overrides.idle_timeout_s'}
     expected = {key for key in EDITABLE if not key.startswith('roles.') and key not in relocated}
-    assert set(rows) == expected
+    # DREAM-828: the Semantic search switch is a row of the page's own (it reports what is installed), not one of
+    # core/settings' effective rows.
+    assert set(rows) == expected | {'behaviour.semantic_search'}
     assert rows['behaviour.vitals']['edit'] == {'kind': 'switch'}
     assert rows['output.max_tokens']['edit']['kind'] == 'number'
     assert rows['output.max_tokens']['edit']['min'] == settings.MIN_MAX_TOKENS

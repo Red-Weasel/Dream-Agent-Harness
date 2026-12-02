@@ -203,6 +203,8 @@ class WorkerJournal:
         self._failed = False
         self._scope = {'workspace_key': self.store.workspace_key,
                        'session_key': self.store.session_key, 'run_id': run_id}
+        self._legacy_scope = {'workspace_key': self.store.legacy_workspace_key,
+                              'session_key': self.store.session_key, 'run_id': run_id}
 
     @contextmanager
     def _folder(self, create=False):
@@ -210,7 +212,8 @@ class WorkerJournal:
             with self.store._root() as root:
                 top = os.fstat(root)
                 _private(top, directory=True, forbidden=0o022, fd=root)
-                if self.store.workspace_key != _key(f'{self.store.workspace}\0{top.st_dev}\0{top.st_ino}'):
+                if (self.store.workspace_key != _key(f'{self.store.workspace}\0{top.st_ino}')
+                        or (top.st_dev, top.st_ino) != (self.store._workspace_dev, self.store._workspace_ino)):
                     raise WorkerCheckpointError('scope')
                 fd = os.dup(root)
             try:
@@ -298,7 +301,7 @@ class WorkerJournal:
             raise WorkerCheckpointError(getattr(exc, 'code', 'storage_io')) from None
 
     def _validate(self, state, seq):
-        if type(state) is not dict or set(state) != _FIELDS or state['scope'] != self._scope:
+        if type(state) is not dict or set(state) != _FIELDS or state['scope'] not in (self._scope, self._legacy_scope):
             raise WorkerCheckpointError('scope')
         binding = state['binding']
         if type(binding) is not dict or not binding or len(_encode(binding)) > MAX_BINDING_BYTES:

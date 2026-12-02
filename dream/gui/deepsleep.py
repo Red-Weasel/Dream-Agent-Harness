@@ -390,8 +390,15 @@ class DeepSleep:
             raise ValueError('The terminal repository is missing or has been replaced by a symlink.')
         info = path.stat()
         identity = (info.st_dev, info.st_ino)
-        if node.workspace_identity and node.workspace_identity != identity:
-            raise ValueError('The terminal repository was replaced. Create a new terminal for this directory.')
+        # DREAM-821: persisted workspace_identity keeps [dev, ino] for layout compatibility,
+        # comparing inode across restarts (Linux renumbers st_dev on reboot), while pinning
+        # ephemeral _runtime_dev in memory so mid-session device swaps are still rejected.
+        if node.workspace_identity:
+            saved_ino = node.workspace_identity[1] if len(node.workspace_identity) >= 2 else None
+            runtime_dev = getattr(node, '_runtime_dev', None)
+            if saved_ino != info.st_ino or (runtime_dev is not None and runtime_dev != info.st_dev):
+                raise ValueError('The terminal repository was replaced. Create a new terminal for this directory.')
+        node._runtime_dev = info.st_dev
         node.workspace_identity = identity
         return path
 

@@ -162,6 +162,7 @@
   let analytics = null, settingsEdited = false, settingsQuery = '';
   const expandedSettings = new Set(['output','context']);
   const settingDrafts = new Map();
+  let settingsBusyTimer = null;
   let contextStatus = null, contextEdited = false, contextDefaultKnown = false, contextDefault = null;
   byId('dc-settings-content').addEventListener('input', event => {
     const row = event.target.closest('[data-key]');
@@ -1180,6 +1181,11 @@
     });
     box.querySelectorAll('[data-settings-scope]').forEach(radio => radio.onchange = () => { if(radio.checked) { settingsScope = radio.value; renderSettings(); } });
     filterSettings(); syncDisabled();
+    // DREAM-828: a row whose work is still running (semantic search installing) is read again until it settles,
+    // unless something on the page is being typed.
+    clearTimeout(settingsBusyTimer);
+    if(view.sections.some(section => section.rows.some(row => row.busy)))
+      settingsBusyTimer = setTimeout(() => { if(settingDrafts.size === 0) loadSettings(); }, 5000);
     if(focusKey && focusIndex >= 0) {
       const row = [...box.querySelectorAll('[data-key]')].find(node => node.dataset.key === focusKey);
       row?.querySelectorAll('input,select,button')[focusIndex]?.focus({preventScroll:true});

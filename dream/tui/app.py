@@ -1235,7 +1235,8 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
         engine_label = getattr(self, "provider_label", "Claude · Anthropic")
         if getattr(self, "provider_kind", "anthropic") == "machx":
             engine_label += "  ⚡ local"
-        if config.SEMANTIC_MEMORY:
+        from ..core.settings import semantic_search
+        if semantic_search():
             recall = "hybrid — keyword + semantic" + (" + rerank" if config.RERANK else "")
         else:
             recall = "keyword (FTS5)"
@@ -2794,8 +2795,17 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             if selection is None:
                 selection = engine.skill_selection = SkillSelection.for_new_session(available)
                 engine._tool_context.skill_selection = selection
+            app_registry = getattr(getattr(engine, '_mcp', None), 'skills', None)
+            shadowed = {
+                str((item.get('name') if isinstance(item, dict) else getattr(item, 'name', '')) or '').lower()
+                for item in available
+            }
+            app_skills = (await asyncio.to_thread(app_registry.metadata, shadowed=shadowed)
+                          if app_registry is not None and hasattr(app_registry, 'metadata') else [])
+            if engine is not self.engine:
+                raise ValueError('The session changed. Refresh Skills.')
             if action == 'skill_selection_status':
-                return selection.snapshot(available, engine.session_id)
+                return {**selection.snapshot(available, engine.session_id), 'app_skills': app_skills}
             if payload.get('session_id') != engine.session_id:
                 raise ValueError('The session changed. Refresh Skills before applying.')
             if self._council_busy() or self._project_active_work():
@@ -2810,7 +2820,7 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             except BaseException:
                 selection.names, selection.revision, selection.source, selection.warning = before
                 raise
-            return result
+            return {**result, 'app_skills': app_skills}
         if action == 'dream_agent_work_stop':
             return self._stop_dream_agent_work(payload.get('request'))
         if action == 'agent_status':
@@ -3852,13 +3862,21 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             c.print("  No helper is switched on.", markup=False, highlight=False)
         c.print("Choose helpers and roles in Settings, Sandman.", markup=False, highlight=False)
 
+    def _command_notice(self, message: str) -> None:
+        """What a typed command could not do, said in the terminal and (DREAM-826) in the chat. The terminal alone
+        had it: a command sent from the chat page was answered by nothing at all."""
+        bus = getattr(self, 'bus', None)
+        if bus is not None:
+            bus.publish(Event("system", message))
+        self.renderer.console.print(message, style="red", markup=False, emoji=False, highlight=False)
+
     async def _command(self, line: str) -> bool:
         if line.startswith(('/skill ', '/plugin ')):
             from ..core.invocations import expand_invocation
             try:
                 prompt = await asyncio.to_thread(expand_invocation, line)
             except ValueError as exc:
-                self.renderer.error(str(exc))
+                self._command_notice(str(exc))
                 return False
             from ..core import turn_origin
 
@@ -4307,8 +4325,20 @@ class App(WorkflowAdditions, AutomationControls, CouncilControls):
             self.provider_kind = self.engine.provider.key
             self._welcome()
         else:
+            # DREAM-826: the slash menu shows a skill as "/its-name", so that is a way to invoke it. Only a line
+            # that names no command, skill or plugin is unknown, and that is said in the chat as well as here.
+            from ..core.invocations import named_invocation
+            try:
+                prompt = await asyncio.to_thread(named_invocation, parts[0], arg)
+            except ValueError as exc:
+                self._command_notice(str(exc))
+                return False
+            except Exception:  # noqa: BLE001 — the skills could not be listed: the line is then simply unknown
+                prompt = None
+            if prompt is not None:
+                await self._ask_owner(prompt, origin=prompt.origin)
+                return False
             from ..core.profiles import printable
 
-            c.print(printable(f"unknown command: /{cmd}  (try /help)"),
-                    style="red", markup=False, emoji=False, highlight=False)
+            self._command_notice(printable(f"unknown command: /{cmd}  (try /help)"))
         return False

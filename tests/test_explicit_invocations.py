@@ -35,7 +35,9 @@ def test_only_explicit_selected_skill_body_loaded_and_task_preserved(skill, monk
     assert calls == [skill]
 
 
-@pytest.mark.parametrize('text', ['/skill missing task', '/skill "chosen skill"', '/skill "unterminated'])
+# DREAM-826: '/skill "chosen skill"' with no task was refused here too; a skill is now invoked with or without a
+# task (tests/test_slash_skill_826.py). A missing skill and an unfinished quote are refused as before.
+@pytest.mark.parametrize('text', ['/skill missing task', '/skill "unterminated'])
 def test_missing_disabled_or_invalid_skill_refused(skill, text):
     with pytest.raises(ValueError):
         expand_invocation(text)

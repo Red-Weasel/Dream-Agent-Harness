@@ -269,10 +269,14 @@ def transcript(store: Any, session_id: str) -> tuple[list[str], str, int]:
     from . import turn_origin
     from ..gui.server import READ_AGAIN
 
+    # DREAM-826: an invoked skill's turn is read whole. The owner's task ends that prompt, after the skill's whole
+    # procedure, so the first 2,000 characters of a long skill held none of it and the handoff left the task out.
+    marker = turn_origin.INVOKED + ":"
     with store._lock:
         rows = store._conn.execute(
-            "SELECT substr(content, 1, ?), tool_name FROM turns WHERE session_id=? AND role='user' ORDER BY id",
-            (4 * _ASK_CHARS, session_id)).fetchall()
+            "SELECT CASE WHEN substr(tool_name, 1, ?) = ? THEN content ELSE substr(content, 1, ?) END, tool_name "
+            "FROM turns WHERE session_id=? AND role='user' ORDER BY id",
+            (len(marker), marker, 4 * _ASK_CHARS, session_id)).fetchall()
         last = store._conn.execute(
             "SELECT substr(content, 1, ?) FROM turns WHERE session_id=? AND role='assistant' "
             "AND trim(content) != '' ORDER BY id DESC LIMIT 1", (2 * _REPLY_CHARS, session_id)).fetchone()

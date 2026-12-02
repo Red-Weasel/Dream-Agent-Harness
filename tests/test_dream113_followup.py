@@ -492,7 +492,8 @@ PROMPT_SITES = Counter({
     ("dream/tui/learn_cmd.py", "command", "app._ask", "LEARN"): 1,
     ("dream/tui/critique_cmd.py", "command", "app._ask", "CRITIQUE"): 1,
     ("dream/tui/council.py", "CouncilControls._work_council", "self._ask", "COUNCIL"): 1,
-    ("dream/tui/app.py", "App._command", "self._ask_owner", "INVOKED"): 1,        # /skill, /plugin: around the task
+    # /skill, /plugin: around the task; and (DREAM-826) "/its-name", the same expansion reached by the name alone
+    ("dream/tui/app.py", "App._command", "self._ask_owner", "INVOKED"): 2,
     ("dream/tui/app.py", "App.run", "self._ask_owner", "INVOKED"): 1,            # Studio's expanded invocation
     ("dream/tui/session_automation.py", "AutomationControls._ask_owner", "self._ask", "FORWARDED"): 1,
     ("dream/tui/session_automation.py", "SessionAutomation.run_ready", "self.app._ask_turn", "SCHEDULED"): 1,

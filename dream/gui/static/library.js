@@ -75,7 +75,7 @@
     document.querySelectorAll('#dream-nav [aria-current]').forEach(n=>n.removeAttribute('aria-current'));
     $('dream-nav-'+view)?.setAttribute('aria-current','page');p.root.hidden=false;
     document.querySelectorAll('dialog[open]').forEach(d=>d.close());
-    if(!p.loaded||view==='projects')p.refresh();
+    if(!p.loaded||view==='projects'||(view==='skills'&&!skillDraft&&!selectedSkill))p.refresh();
   }
   function chatDraft(text) {
     hide();$('studio-interactions')?.click();companion?.compose();
@@ -85,7 +85,7 @@
 
   // Skills: raw Markdown remains inert and edits stay in the form while navigating.
   const skills=page('skills','Skills','Read the full instructions, make them your own, or build a reusable skill.');
-  let skillRows=[], selectedSkill=null, skillDraft=false, skillRequest=0, skillSaving=false;
+  let skillRows=[], appSkillRows=[], selectedSkill=null, selectedAppSkill=null, skillDraft=false, skillRequest=0, skillSaving=false;
   const removingSkills=new Set();
   skills.actions.append(button('Refresh',safe(skills,()=>skills.refresh())),button('New skill',()=>newSkill(),{class:'primary'}));
   // One shared row owns both cells, so search, wrapping and scrolling cannot misalign them.
@@ -106,10 +106,90 @@
   controls.append(searchLabel,skills.aside.querySelector('.library-filters'));
   skills.filter.replaceChildren(...[['all','All skills'],['active','Active skills'],['managed','Your versions'],['installed','Installed originals']].map(([value,label])=>node('option',label,{value})));
   const table=node('div',null,{class:'skills-table'});table.append(headings,skills.list);
-  workspace.append(controls,help,count,skills.aside.querySelector('.library-keyboard-hint'),table,policy);
+  // DREAM-822: read-only session-scoped connected-app skills (never editable or approved here).
+  const appSection=node('section',null,{id:'dream-connected-app-skills',class:'skills-app-section',hidden:'','aria-label':'Connected-app skills'});
+  const appHeading=node('h2','Connected-app skills');
+  const appHelp=node('p','Read-only metadata from apps connected to this session. Opening a skill still follows the normal conversation approval flow.',{class:'skills-help'});
+  const appList=node('div',null,{class:'skills-app-list'});
+  appSection.append(appHeading,appHelp,appList);
+  workspace.append(controls,help,count,skills.aside.querySelector('.library-keyboard-hint'),table,appSection,policy);
   skills.aside.replaceWith(workspace);
   const same=(a,b)=>String(a).toLowerCase()===String(b).toLowerCase();
   const activeNames=()=>new Set((selection?.names||[]).map(n=>n.toLowerCase()));
+  const APP_APPROVAL_LABELS={
+    local:'Opens without asking (local app)',
+    approved_session:'Approved for this conversation',
+    approved_system:'Approved on this machine',
+    ask_on_open:'Asks before opening',
+    ask_each_read:'Asks on every read',
+  };
+  function renderAppSkillDetail(item){
+    const panel=node('article',null,{class:'library-editor skills-app-detail','aria-label':'Connected-app skill metadata'});
+    const header=node('div',null,{class:'skills-app-detail-head'});
+    header.append(node('h2',item.full_name),node('span','Read-only · Connected app',{class:'skills-app-badge'}));
+    panel.append(header);
+    panel.append(node('p',item.description||'No description provided by this connected app.',{class:'library-meta'}));
+    const facts=node('dl',null,{class:'skill-activity-facts'});
+    const files=Array.isArray(item.supporting_files)&&item.supporting_files.length?item.supporting_files.join(', '):'None listed';
+    for(const [label,value] of [
+      ['Connected app',item.app],
+      ['Source',item.remote?'Remote connected app (session-scoped)':'Local connected app (session-scoped)'],
+      ['Manifest',item.dynamic?'Dynamic (generated on demand)':'Static manifest'],
+      ['Approval',APP_APPROVAL_LABELS[item.approval]||'Asks before opening'],
+      ['Supporting files',files],
+    ])facts.append(node('dt',label),node('dd',String(value)));
+    panel.append(facts);
+    if(item.shadowed){
+      panel.append(node('p','An installed Dream skill uses this same name and takes precedence over this connected-app skill.',{class:'library-meta'}));
+    }
+    panel.append(node('p','Connected-app skills cannot be edited or approved from this page. Dream fetches instructions only when you open the skill through the normal conversation approval flow.',{class:'library-meta'}));
+    const bar=node('div',null,{class:'library-savebar'});
+    const use=button('Draft a task',()=>chatDraft('Use the '+item.full_name+' skill.'));
+    use.disabled=Boolean(item.shadowed);
+    bar.append(use,button('Close',()=>{selectedAppSkill=null;skillsEmpty();drawSkills();}));
+    panel.append(bar);
+    skills.detail.hidden=false;skills.detail.replaceChildren(panel);
+  }
+  function drawAppSkills(query){
+    if(!skills.loaded||!appSkillRows.length){
+      appSection.hidden=true;appList.replaceChildren();
+      if(selectedAppSkill){selectedAppSkill=null;if(!selectedSkill&&!skillDraft)skillsEmpty();}
+      return;
+    }
+    if(selectedAppSkill){
+      const fresh=appSkillRows.find(item=>same(item.full_name,selectedAppSkill.full_name));
+      if(fresh){
+        selectedAppSkill=fresh;
+        if(skills.detail.querySelector('.skills-app-detail'))renderAppSkillDetail(fresh);
+      }else{selectedAppSkill=null;if(!selectedSkill&&!skillDraft)skillsEmpty();}
+    }
+    const matches=appSkillRows.filter(item=>(item.full_name+' '+item.app+' '+(item.description||'')).toLowerCase().includes(query))
+      .sort((a,b)=>a.full_name.localeCompare(b.full_name)*(skills.sort.value==='reverse'?-1:1));
+    appHeading.textContent='Connected-app skills · '+appSkillRows.length;
+    appSection.hidden=false;
+    appList.replaceChildren(...matches.map(item=>{
+      const row=button('',()=>viewAppSkill(item),{
+        class:'skills-app-row',
+        'data-app-skill':item.full_name,
+        'aria-current':String(selectedAppSkill?.full_name===item.full_name),
+      });
+      const badges=[item.remote?'Remote app':'Local app',item.dynamic?'Dynamic':'Static',APP_APPROVAL_LABELS[item.approval]||'Asks before opening'];
+      if(item.shadowed)badges.push('Shadowed by installed skill');
+      row.append(
+        node('strong',item.full_name),
+        node('small',item.description||'No description'),
+        node('small',badges.join(' · '),{class:'skills-app-meta'}),
+      );
+      return row;
+    }));
+    if(!matches.length)appList.append(node('p','No connected-app skills match this search.',{class:'skills-list-empty'}));
+  }
+  function viewAppSkill(item){
+    if(!mayChangeSkill())return;
+    ++skillRequest;selectedSkill=null;selectedAppSkill=item;drawSkills();
+    renderAppSkillDetail(item);skills.detail.scrollIntoView({block:'nearest'});
+    report(skills,'Showing read-only metadata for connected-app skill '+item.full_name+'.');
+  }
   function drawSkills(){
     if(!skills.loaded){
       allHeading.textContent='All Skills';activeHeading.textContent='Active Skills';
@@ -142,6 +222,7 @@
       right.append(copy,toggle);pair.append(cell,right);return pair;
     }));
     if(!rows.length)skills.list.append(node('p',f==='active'?'No active skills match. Choose All skills to activate one.':skillRows.length?'No matching skills. Change the search or filter.':'No skills installed. Create a skill to get started.',{class:'skills-list-empty'}));
+    drawAppSkills(query);
     if(focusKey)skills.list.querySelector(`[data-${focused.dataset.assign?'assign':'key'}="${CSS.escape(focusKey)}"]`)?.focus();
   }
   for(const c of [skills.search,skills.filter,skills.sort])c[c===skills.search?'oninput':'onchange']=drawSkills;
@@ -162,7 +243,7 @@
     const names=(selection.names||[]).filter(n=>!same(n,name));if(on)names.push(name);
     await applyNames(names);skills.list.querySelector(`[data-assign="${CSS.escape(name)}"]`)?.focus();
   }
-  window.addEventListener('dream:skills-selection',e=>{if(!skills.loaded||!e.detail)return;++selectionEpoch;selection=e.detail;drawSkills();});
+  window.addEventListener('dream:skills-selection',e=>{if(!skills.loaded||!e.detail)return;++selectionEpoch;selection=e.detail;if(Array.isArray(e.detail.app_skills))appSkillRows=e.detail.app_skills;drawSkills();});
   // Each refresh supersedes earlier reads. Save always gets a post-write listing,
   // even when an owner's earlier Refresh has not answered yet.
   skills.refresh=async()=>{
@@ -173,7 +254,7 @@
       const [data,current]=await Promise.all([api('/api/skills'),api('/api/skill-selection').catch(e=>({error:e.message}))]);
       if(request!==skillRefreshRequest)return false;
       skillRows=data.skills||[];skillNotes=data.notes||[];
-      if(currentEpoch===selectionEpoch)selection=current.error?null:current;
+      if(currentEpoch===selectionEpoch){selection=current.error?null:current;appSkillRows=!current.error&&Array.isArray(current.app_skills)?current.app_skills:[];}
       skills.loaded=true;
       const problem=data.warnings?.length?'Library warnings: '+data.warnings.join(' · '):(currentEpoch===selectionEpoch&&current.error)||selection?.warning;
       report(skills,problem||skillNotes.join('. ')||'Skill library refreshed.',!!problem);
@@ -198,11 +279,11 @@
     catch(error){if(request===skillRequest)report(skills,error.message,true);return;}
     if(request!==skillRequest)return;
     if(!mayChangeSkill())return;
-    selectedSkill=data;drawSkills();editSkill(data);report(skills,'Full instructions loaded.');
+    selectedAppSkill=null;selectedSkill=data;drawSkills();editSkill(data);report(skills,'Full instructions loaded.');
   }
   function newSkill() {
     if(!mayChangeSkill())return;
-    ++skillRequest;selectedSkill=null;drawSkills();
+    ++skillRequest;selectedSkill=null;selectedAppSkill=null;drawSkills();
     editSkill({name:'',content:'---\nname: my-skill\ndescription: Describe when Dream should use this skill.\n---\n\n# My skill\n\n## When to use\n\nDescribe the task this skill helps with.\n\n## Instructions\n\n1. Inspect the relevant input.\n2. Complete the task.\n3. Verify the result and explain any limitations.\n',managed:true},true);
     report(skills,'Choose a unique skill name and edit its Markdown instructions.');
   }
