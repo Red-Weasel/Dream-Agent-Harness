@@ -85,34 +85,41 @@ def _service(answers, seen, signed_out=()):
     return su.SubscriptionUsage(auth=auth, transport=httpx.MockTransport(handler))
 
 
-async def test_all_four_are_read_and_nothing_that_identifies_an_account_comes_out():
+# DREAM-833: this was test_all_four_are_read_and_nothing_that_identifies_an_account_comes_out. Gemini runs through
+# Google's own program, so Dream asks Google nothing for it: its row says so, and the other three are read as before.
+async def test_three_are_read_gemini_asks_google_nothing_and_nothing_that_identifies_an_account_comes_out():
     seen = []
     usage = _service({"api.anthropic.com": (200, CLAUDE), "chatgpt.com": (200, CHATGPT),
                       "daily-cloudcode-pa": (200, GOOGLE), "//cloudcode-pa": (200, {"groups": []}),
                       "cli-chat-proxy.grok.com": (200, GROK)}, seen)
     rows = await usage.read_all()
     assert [(row["provider"], row["state"]) for row in rows] == [
-        ("anthropic", "ready"), ("codex", "ready"), ("antigravity", "ready"), ("grok", "ready")]
+        ("anthropic", "ready"), ("codex", "ready"), ("antigravity", "unavailable"), ("grok", "ready")]
     text = json.dumps(rows)
     assert "SECRET" not in text and "example.test" not in text and "token-" not in text and "proj-1" not in text
     assert all(set(row) == {"provider", "label", "state", "error", "plan", "windows", "models", "limit_reached", "checked_at"}
                for row in rows)
     asked = sorted(url.split("/")[2] for _, url, _ in seen)
-    assert asked == ["api.anthropic.com", "chatgpt.com", "cli-chat-proxy.grok.com", "cloudcode-pa.googleapis.com",
-                     "daily-cloudcode-pa.googleapis.com"]
+    assert asked == ["api.anthropic.com", "chatgpt.com", "cli-chat-proxy.grok.com"]     # no request to Google at all
     assert all(headers["authorization"].startswith("Bearer token-") for _, _, headers in seen)
-    google = next(headers for _, url, headers in seen if "daily-cloudcode" in url)
-    assert google["user-agent"].startswith("antigravity/hub/")
+    google = next(row for row in rows if row["provider"] == "antigravity")
+    assert google["windows"] == [] and "Antigravity program" in google["error"]
 
 
 async def test_a_signed_out_or_refusing_provider_is_said_and_the_others_still_answer():
     seen = []
     usage = _service({"api.anthropic.com": (403, {"error": "no"}),
-                      "daily-cloudcode-pa": (200, GOOGLE), "//cloudcode-pa": (500, {})}, seen, signed_out={"codex"})
+                      "daily-cloudcode-pa": (200, GOOGLE), "//cloudcode-pa": (500, {}),
+                      "cli-chat-proxy.grok.com": (200, GROK)}, seen, signed_out={"codex"})
     rows = {row["provider"]: row for row in await usage.read_all()}
     assert rows["codex"]["state"] == "signed_out" and rows["codex"]["windows"] == []
     assert rows["anthropic"]["state"] == "unavailable" and rows["anthropic"]["error"]
-    assert rows["antigravity"]["state"] == "ready" and len(rows["antigravity"]["windows"]) == 2
+    # DREAM-833: Gemini's usage is shown by Google's own program; Dream asks Google nothing for it. The provider
+    # that "still answers" here is Grok now (it was Gemini).
+    assert rows["antigravity"]["state"] == "unavailable" and rows["antigravity"]["windows"] == []
+    assert "Antigravity program" in rows["antigravity"]["error"]
+    assert not any("cloudcode-pa" in url for _, url, _ in seen)
+    assert rows["grok"]["state"] == "ready" and len(rows["grok"]["windows"]) == 1
     assert not any("chatgpt.com" in url for _, url, _ in seen)          # nothing is asked without a sign-in
 
 

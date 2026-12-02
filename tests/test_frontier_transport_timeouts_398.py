@@ -35,7 +35,8 @@ def factory(monkeypatch):
     return make
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "codex", "grok", "gemini", "antigravity", "copilot", "openai", "xai"])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+@pytest.mark.parametrize("provider", ["anthropic", "codex", "grok", "copilot", "openai", "xai"])
 async def test_factory_clients_have_no_generation_deadline(factory, provider):
     transport = factory(provider)
     await transport.open()
@@ -49,7 +50,8 @@ async def test_factory_clients_have_no_generation_deadline(factory, provider):
         await transport.aclose()
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "codex", "grok", "gemini", "copilot", "openai", "xai"])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+@pytest.mark.parametrize("provider", ["anthropic", "codex", "grok", "copilot", "openai", "xai"])
 async def test_explicit_read_override_reaches_factory_client(factory, monkeypatch, provider):
     monkeypatch.setenv("DREAM_LLM_READ_TIMEOUT_S", "42")
     transport = factory(provider)
@@ -75,7 +77,8 @@ class HangingStream(httpx.AsyncByteStream):
         self.closed = True
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "codex", "grok", "gemini"])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+@pytest.mark.parametrize("provider", ["anthropic", "codex", "grok"])
 async def test_stop_cancels_unlimited_generation_and_closes_body(factory, monkeypatch, provider):
     stream = HangingStream()
     calls = []
@@ -156,7 +159,8 @@ def test_invalid_timeout_is_rejected_without_echoing_input(monkeypatch, raw):
     assert raw not in str(error.value)
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "codex", "grok", "gemini"])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+@pytest.mark.parametrize("provider", ["anthropic", "codex", "grok"])
 async def test_non_success_body_stays_bounded(factory, monkeypatch, provider):
     from dream.core import frontier_runtime
     monkeypatch.setattr(frontier_runtime, "ERROR_BODY_TIMEOUT_S", 0.01)
@@ -179,7 +183,8 @@ async def test_non_success_body_stays_bounded(factory, monkeypatch, provider):
         await transport.aclose()
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "codex", "grok", "gemini"])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+@pytest.mark.parametrize("provider", ["anthropic", "codex", "grok"])
 async def test_stop_cancels_pending_headers(factory, monkeypatch, provider):
     entered = asyncio.Event()
     cancelled = asyncio.Event()

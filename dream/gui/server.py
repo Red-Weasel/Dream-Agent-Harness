@@ -318,6 +318,7 @@ class StudioServer:
         from .memory_routes import routes as memory_routes
         from .lucid_routes import routes as lucid_routes
         from .files_routes import routes as files_routes
+        from .model_lab import routes as model_lab_routes
         from .understand_routes import routes as understand_routes
         from .project_library_routes import routes as project_library_routes
         from .project_document_routes import routes as project_document_routes
@@ -393,6 +394,7 @@ class StudioServer:
         routes.extend(lucid_routes(self))   # DREAM-183: Lucid Control
         routes.extend(files_routes(self))
         routes.extend(understand_routes(self))
+        routes.extend(model_lab_routes(self))
         routes.extend(project_document_routes(self))
         routes.extend(project_library_routes(self))
         routes.extend(design_board_routes(self))

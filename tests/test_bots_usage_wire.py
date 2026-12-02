@@ -55,7 +55,8 @@ async def observed(kind, usage, monkeypatch):
         await transport.aclose()
 
 
-@pytest.mark.parametrize('kind', ['anthropic', 'gemini', 'codex', 'grok', 'machx'])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+@pytest.mark.parametrize('kind', ['anthropic', 'codex', 'grok', 'machx'])
 @pytest.mark.parametrize('zero', [False, True])
 async def test_wire_missing_fields_remain_unknown_and_explicit_zero_preserved(kind, zero, monkeypatch):
     usage = ({'input_tokens': 0, 'output_tokens': 0, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}
@@ -69,7 +70,8 @@ async def test_wire_missing_fields_remain_unknown_and_explicit_zero_preserved(ki
     assert counts['input_missing_requests'] == (0 if zero else 1)
 
 
-@pytest.mark.parametrize('kind', ['anthropic', 'gemini', 'codex', 'grok', 'machx'])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+@pytest.mark.parametrize('kind', ['anthropic', 'codex', 'grok', 'machx'])
 async def test_wire_bad_counts_cannot_become_token_evidence(kind, monkeypatch):
     usage = ({'input_tokens': True, 'output_tokens': -1, 'cache_read_input_tokens': '2'} if kind == 'anthropic' else
              {'promptTokenCount': True, 'candidatesTokenCount': -1, 'thoughtsTokenCount': '2'} if kind == 'gemini' else
@@ -79,11 +81,12 @@ async def test_wire_bad_counts_cannot_become_token_evidence(kind, monkeypatch):
     assert counts['input_tokens'] is None and counts['output_tokens'] is None
 
 
-async def test_anthropic_partial_cache_and_gemini_partial_thinking_visible(monkeypatch):
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+# This test was test_anthropic_partial_cache_and_gemini_partial_thinking_visible; its Gemini half checked that a reply
+# on Dream's own wire to Google with no thoughtsTokenCount counted as partial output (output_tokens 5, one partial request).
+async def test_anthropic_partial_cache_visible(monkeypatch):
     counts = await observed('anthropic', {'input_tokens': 5, 'cache_read_input_tokens': 7}, monkeypatch)
     assert counts['input_tokens'] == 12 and counts['input_partial_requests'] == 1
-    counts = await observed('gemini', {'promptTokenCount': 3, 'candidatesTokenCount': 5}, monkeypatch)
-    assert counts['output_tokens'] == 5 and counts['output_partial_requests'] == 1
 
 
 @pytest.mark.parametrize('kind', ['anthropic', 'gemini'])

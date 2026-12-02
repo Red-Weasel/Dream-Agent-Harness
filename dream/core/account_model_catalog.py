@@ -257,6 +257,40 @@ class AccountModelCatalog:
         register(credential.access, getattr(credential, 'refresh', None))
         return identity, credentials, credential, credential.access
 
+    async def _gemini_from_its_program(self, requested: str, force: bool) -> dict:
+        """DREAM-833: Gemini's models are the ones Google's own Antigravity program lists (`agy models`). Dream
+        does not read the Google sign-in or ask Google itself. Without the program, or when it lists nothing,
+        Dream's own table of that program's models is shown, marked as not checked."""
+        from .backends.transports import antigravity_cli
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT * 3):
+                listed = await antigravity_cli.listed_models(force=force)
+        except asyncio.CancelledError:
+            raise
+        except antigravity_cli.NotInstalled:
+            return self._status(requested, 'signed_out',
+                                error="Install Google's Antigravity program (agy) and sign in with it, then refresh.")
+        except Exception:
+            listed = []
+        # The program also lists other makers' models it can reach (Claude, read 2026-12-02). This row is Gemini,
+        # as the account list was before (_gemini_offered kept Google's own).
+        listed = [(identifier, label) for identifier, label in listed if identifier.startswith('gemini-')]
+        if listed:
+            rows = [_row(identifier, label) for identifier, label in listed]
+            for row in rows:
+                row['catalog_note'] = "Listed by Google's Antigravity program for this account."
+            self._capabilities['gemini'] = [
+                {key: row[key] for key in ('id', 'label', 'efforts', 'capability_status')} for row in rows]
+            return self._status(requested, 'ready', rows)
+        from .model_catalog import model_choices
+        rows = []
+        for choice in model_choices('antigravity'):
+            row = _row(choice['id'], choice.get('label'))
+            row.update(catalog_source='table', catalog_freshness='unknown', availability_checked=False,
+                       catalog_note="Dream's own list; Google's Antigravity program did not list its models.")
+            rows.append(row)
+        return self._status(requested, 'ready' if rows else 'empty', rows)
+
     async def discover(self, provider: str, *, force: bool = False) -> dict:
         if not isinstance(provider, str) or provider not in _PROVIDERS:
             raise ValueError('Unknown shared model provider.')
@@ -264,6 +298,8 @@ class AccountModelCatalog:
             raise ValueError('Refresh must be a boolean.')
         requested = provider
         provider = 'gemini' if provider == 'antigravity' else provider
+        if provider == 'gemini':
+            return await self._gemini_from_its_program(requested, force)
         revision = self._revision[provider]
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT):

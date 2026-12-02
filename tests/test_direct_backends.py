@@ -194,12 +194,14 @@ def test_factory_requires_direct_credentials(kind, env, monkeypatch):
 
 
 def test_antigravity_does_not_read_cli_credentials(monkeypatch):
+    # DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program, which holds its own
+    # sign-in. Dream reads no sign-in for it at all, neither the saved Google one nor any CLI's.
     from dream.core.backends import direct
-    from dream.core.backends.transports.antigravity import AntigravityTransport
-    credential = object()
-    monkeypatch.setattr(direct, "credentials_for", lambda name: credential if name == "gemini" else None)
+    from dream.core.backends.transports.antigravity_cli import AntigravityCliTransport
+    monkeypatch.setattr(direct, "credentials_for", lambda name: pytest.fail(f"a sign-in was read for {name}"))
     transport = make_transport(PROVIDERS["antigravity"], "test", session_id="test")
-    assert isinstance(transport, AntigravityTransport) and transport.credentials is credential
+    assert isinstance(transport, AntigravityCliTransport) and transport.model == "test"
+    assert not hasattr(transport, "credentials")
 
 
 @pytest.mark.parametrize("kind", ["anthropic", "gemini"])
@@ -352,7 +354,8 @@ def test_direct_claude_catalog_does_not_claim_unsupported_efforts():
     assert "max" in choices["claude-opus-5-5"]
 
 
-@pytest.mark.parametrize("kind,model", [("anthropic", "claude-opus-5-5"), ("grok", "grok-4.7"), ("codex", "gpt-6-astra"), ("gemini", "gemini-3.8-flash")])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+@pytest.mark.parametrize("kind,model", [("anthropic", "claude-opus-5-5"), ("grok", "grok-4.7"), ("codex", "gpt-6-astra")])
 def test_subscription_factory_never_substitutes_api_keys(kind, model, monkeypatch):
     from dream.core.backends import direct
     credential = object()
@@ -367,15 +370,17 @@ def test_subscription_factory_never_substitutes_api_keys(kind, model, monkeypatc
 
 
 def test_gemini_subscription_does_not_fall_back_to_api_key(monkeypatch):
+    # DREAM-833: Gemini runs through Google's own program. An API key in the environment is still not picked up,
+    # and no saved sign-in is read either: the transport holds neither.
     from dream.core.backends import direct
-    from dream.core.backends.transports.antigravity import AntigravityTransport
-    credential = object()
+    from dream.core.backends.transports.antigravity_cli import AntigravityCliTransport
     monkeypatch.setenv("GEMINI_API_KEY", "not-used")
     monkeypatch.setenv("GOOGLE_API_KEY", "not-used")
-    monkeypatch.setattr(direct, "credentials_for", lambda name: credential)
+    monkeypatch.setattr(direct, "credentials_for", lambda name: pytest.fail(f"a sign-in was read for {name}"))
     transport = make_transport(PROVIDERS["gemini"], "gemini-3.8-flash", session_id="test")
-    assert isinstance(transport, AntigravityTransport) and transport.credentials is credential
-    assert not transport.api_key
+    assert isinstance(transport, AntigravityCliTransport) and transport.model == "gemini-3.8-flash"
+    assert not hasattr(transport, "api_key") and not hasattr(transport, "credentials")
+    assert "not-used" not in repr(vars(transport))
 
 
 

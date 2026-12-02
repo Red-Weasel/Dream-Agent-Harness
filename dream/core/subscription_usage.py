@@ -208,6 +208,11 @@ class SubscriptionUsage:
 
     async def _read(self, provider: str) -> dict:
         from .account_model_catalog import SignedOut, catalog
+        if provider == "antigravity":
+            # DREAM-833: Dream no longer asks Google anything itself with the Antigravity sign-in. Gemini runs
+            # through Google's own program, which shows its usage (`agy usage`).
+            return self._status(provider, "unavailable",
+                                "Gemini runs through Google's Antigravity program; its usage is shown there.")
         try:
             auth = await (self._auth or catalog._auth)("gemini" if provider == "antigravity" else provider)
         except SignedOut:

@@ -231,6 +231,9 @@ def test_catalog_returns_account_metadata_without_loading_or_reading_roster(monk
     monkeypatch.setattr(machx, 'serve', Mock(side_effect=AssertionError('Unexpected load')))
     monkeypatch.setattr(picker, 'detect_providers', Mock(side_effect=AssertionError('Legacy CLI catalog')))
     monkeypatch.setattr(moe, 'load_config', Mock(side_effect=AssertionError('Hidden roster read')))
+    # DREAM-833: Gemini's row is about Google's own program, not a saved sign-in. It is not installed here.
+    from dream.core.backends.transports import antigravity_cli
+    monkeypatch.setattr(antigravity_cli, 'installed', lambda: None)
     data = startup.catalog()  # conftest uses empty MemoryStore, no keyring, temporary Bots preferences.
     assert data['choices'][0]['kind'] == 'attach'
     assert data['choices'][0]['model'] == 'existing'
@@ -239,7 +242,11 @@ def test_catalog_returns_account_metadata_without_loading_or_reading_roster(monk
         row['key'] for row in data['provider_choices']}
     subscriptions = [row for row in data['choices'] if row.get('shared_signin')]
     assert len(subscriptions) == 5
-    assert all(row['ready'] is False and 'Sign in' in row['note'] for row in subscriptions)
+    gemini = [row for row in subscriptions if row['provider'] == 'antigravity']
+    signed_in = [row for row in subscriptions if row['provider'] != 'antigravity']
+    assert len(signed_in) == 4 and all(row['ready'] is False and 'Sign in' in row['note'] for row in signed_in)
+    assert len(gemini) == 1 and gemini[0]['ready'] is False
+    assert gemini[0]['note'] == "Install Google's Antigravity program (agy) and sign in with it, then Refresh."
     assert all(row['kind'] == 'provider' for row in subscriptions)
     assert all(row['models'] == [] and row['efforts'] == [] for row in data['provider_choices'])
     assert moe.CONFIG_PATH.read_bytes() == before

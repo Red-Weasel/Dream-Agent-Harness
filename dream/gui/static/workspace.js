@@ -21,7 +21,7 @@
   const brand=el('div',null,{class:'dream-nav-brand'});
   const brandText=el('div','DREAM');brandText.append(el('small','Build · Explore · Align'));
   brand.append(el('img',null,{src:'/assets/dream-app-icon.png',alt:'',width:'44',height:'44'}),brandText);nav.append(brand);
-  const views=[['home','◉','Home'],['chat','◌','Chat'],['agents','❖','Agents'],['nested','▦','Lucid Dream'],['deepsleep','✦','Factory'],['studio','◇','Artifacts'],['projects','▱','Projects'],['skills','✧','Skills'],['memory','▧','Memories'],['files','▤','Files'],['sleepwalk','☾','Sleepwalk'],['artex','◈','ARTEX'],['settings','⚙','Settings']];
+  const views=[['home','◉','Home'],['chat','◌','Chat'],['agents','❖','Agents'],['nested','▦','Lucid Dream'],['deepsleep','✦','Factory'],['lab','▥','Model Lab'],['studio','◇','Artifacts'],['projects','▱','Projects'],['skills','✧','Skills'],['memory','▧','Memories'],['files','▤','Files'],['sleepwalk','☾','Sleepwalk'],['artex','◈','ARTEX'],['settings','⚙','Settings']];
   const toggles=[['understand','⌬','Understand']];   // panels beside the chat: switches, not pages
   for(const [view,icon,label] of views){const b=button('',()=>navigate(view),'dream-nav-'+view);b.title=label;b.setAttribute('aria-label','Go to '+label);b.append(el('i',icon,{'aria-hidden':'true'}),el('span',label));nav.append(b);}
   // Below a divider, panels that open beside the chat: switches, not places (owner, 2026-09-28).

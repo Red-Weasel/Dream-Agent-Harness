@@ -116,7 +116,8 @@ async def _surface_backend(surface, provider, model, tmp_path, monkeypatch):
     return engine, engine.backend
 
 
-@pytest.mark.parametrize("provider,model", FRONTIERS)
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+@pytest.mark.parametrize("provider,model", [frontier for frontier in FRONTIERS if frontier[0] != "gemini"])
 @pytest.mark.parametrize("surface", ["chat", "bot-dm", "bot-group", "bot-routine", "lucid-worker", "lucid-reviewer"])
 async def test_surface_reaches_subscription_wire_without_generation_cutoff(
     isolated_frontiers, monkeypatch, tmp_path, provider, model, surface,

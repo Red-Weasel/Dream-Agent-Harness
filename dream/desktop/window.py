@@ -50,7 +50,7 @@ def _artex_frame(uri: str) -> bool:
         return False
     base = f'http://127.0.0.1:{port}'
     return port > 0 and (uri == base or uri.startswith(base + '/'))
-WEB_VIEWS = frozenset(('home', 'chat', 'nested', 'studio', 'projects', 'optimizer', 'skills', 'memory', 'sleepwalk', 'understand', 'settings', 'deepsleep', 'artex', 'agents'))
+WEB_VIEWS = frozenset(('home', 'chat', 'nested', 'studio', 'projects', 'optimizer', 'skills', 'memory', 'sleepwalk', 'understand', 'settings', 'deepsleep', 'artex', 'agents', 'lab'))
 # DREAM-739: the words on the Auto Sandman switch and its information mark; the page's own rail says the same.
 SANDMAN_TIP = ('Auto Sandman lets your main model ask your other models for help, or to check its work, '
                'without asking you first. Choose the helpers in Settings, Sandman.')
@@ -288,6 +288,7 @@ class DreamWindow(Gtk.Window):
                 ('agents', 'Agents', 'avatar-default-symbolic'),       # DREAM-780: the saved agents and their settings
                 ('nested', 'Lucid Dream', 'view-grid-symbolic'),
                 ('deepsleep', 'Factory', 'network-workgroup-symbolic'),
+                ('lab', 'Model Lab', 'applications-science-symbolic'),
                 ('studio', 'Artifacts', 'applications-graphics-symbolic'),   # the page's view id stays 'studio' (DREAM-235)
                 ('projects', 'Projects', 'folder-symbolic'),
                 ('skills', 'Skills', 'applications-system-symbolic'),
@@ -561,7 +562,7 @@ class DreamWindow(Gtk.Window):
         for name, item in self.nav_buttons.items():
             context = item.get_style_context()
             context.add_class('selected') if name == view else context.remove_class('selected')
-        self.view_label.set_text({'optimizer': 'Prompt Optimizer', 'studio': 'Artifacts', 'artex': 'ARTEX'}.get(view) or view.title())
+        self.view_label.set_text({'optimizer': 'Prompt Optimizer', 'studio': 'Artifacts', 'artex': 'ARTEX', 'lab': 'Model Lab'}.get(view) or view.title())
         if hasattr(self, 'ds_header'):
             self.ds_header.set_visible(view == 'deepsleep')
             if view != 'deepsleep':

@@ -243,8 +243,12 @@ def assert_reduced_result(engine):
     assert SECRET not in ledger.read_text()
 
 
-@pytest.mark.parametrize('provider,model', PROVIDERS)
-@pytest.mark.parametrize('surface', ['chat', 'bot-dm', 'bot-group', 'bot-routine', 'lucid-worker'])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+# Only the chat surface with Gemini is left out (that conversation is now the program's own turn); every other case and id is as before.
+@pytest.mark.parametrize('surface,provider,model', [
+    (surface, provider, model) for provider, model in PROVIDERS
+    for surface in ['chat', 'bot-dm', 'bot-group', 'bot-routine', 'lucid-worker']
+    if (surface, provider) != ('chat', 'gemini')])
 async def test_real_startup_program_admission_and_child_dispatch(
         isolated_startup, monkeypatch, tmp_path, provider, model, surface):
     calls = []

@@ -50,7 +50,8 @@ def make_backend(kind, monkeypatch, requests, *, limit=512, context=8192):
     return backend
 
 
-@pytest.mark.parametrize('kind', ['anthropic', 'grok', 'gemini', 'machx'])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+@pytest.mark.parametrize('kind', ['anthropic', 'grok', 'machx'])
 async def test_output_ceiling_in_actual_provider_http_body(kind, monkeypatch):
     requests = []
     backend = make_backend(kind, monkeypatch, requests)
@@ -69,7 +70,8 @@ async def test_output_ceiling_in_actual_provider_http_body(kind, monkeypatch):
         await backend._transport.aclose()
 
 
-@pytest.mark.parametrize('kind', ['anthropic', 'grok', 'gemini', 'codex', 'machx'])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program (tests/test_gemini_through_its_program_833.py).
+@pytest.mark.parametrize('kind', ['anthropic', 'grok', 'codex', 'machx'])
 async def test_context_overflow_refused_before_any_provider_request(kind, monkeypatch):
     requests = []
     backend = make_backend(kind, monkeypatch, requests, limit=None if kind == 'codex' else 512, context=4096)

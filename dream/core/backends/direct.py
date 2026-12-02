@@ -160,7 +160,11 @@ def make_transport(provider: Provider, model: str, *, session_id: str, root: Pat
         return OpenAIResponsesTransport(credentials=credentials_for("grok"), base_url=provider.base_url or "https://api.x.ai/v1",
             session_id=session_id, model_card=card, model_card_resolver=resolve_card, provider_key="xai", extra_headers={"referrer": "dream"}, timeout=timeout)
     if provider.key in {"gemini", "antigravity"}:
-        return AntigravityTransport(credentials=credentials_for("gemini"), session_id=session_id, timeout=timeout)
+        # DREAM-833 (2026-12-02): Gemini runs through Google's own Antigravity program and nothing else. Dream
+        # no longer sends Gemini requests itself with the subscription sign-in (AntigravityTransport): Google's
+        # terms allow that sign-in in Google's own clients only, and it disables accounts used otherwise.
+        from .transports.antigravity_cli import AntigravityCliTransport
+        return AntigravityCliTransport(model=model, timeout=timeout)
     env = {"xai": "XAI_API_KEY", "openai": "OPENAI_API_KEY"}.get(provider.key)
     key = provider.api_key() or (os.environ.get(env, "") if env else "")
     if provider.key != "machx" and not key:

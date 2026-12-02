@@ -84,41 +84,57 @@ async def test_codex_uses_shared_identity_and_returned_reasoning_metadata(monkey
     assert seen[0].headers['chatgpt-account-id'] == 'fixture-account-secret'
 
 
-@pytest.mark.asyncio
-async def test_antigravity_returns_wire_keys_and_only_exact_transport_efforts(monkeypatch):
-    seen = []
+def gemini_catalog(monkeypatch, listed, seen):
+    """DREAM-833: a catalog whose Gemini list is `listed` (what Google's own program would print, or what it raises),
+    with every request to a provider recorded in `seen` and any read of a sign-in a failure."""
+    from dream.core.backends.transports import antigravity_cli
+
     def handler(request):
         seen.append(request)
-        return httpx.Response(200, json={'models': {'gemini-3.5-flash-lite': {'displayName': 'Flash'},
-                                                 'new-gemini': {}, 'gemini-3.8-flash-high': {}}})
-    catalog, _ = service(monkeypatch, 'gemini', handler)
+        return httpx.Response(200, json={'models': {}})
+
+    async def program(*, force=False):
+        if isinstance(listed, Exception):
+            raise listed
+        return list(listed)
+    monkeypatch.setattr(base, 'TRANSPORT', httpx.MockTransport(handler))
+    monkeypatch.setattr(antigravity_cli, 'listed_models', program)
+    return module.AccountModelCatalog(credentials_factory=lambda name: pytest.fail(f'a sign-in was read for {name}'))
+
+
+# DREAM-833: this was test_antigravity_returns_wire_keys_and_only_exact_transport_efforts, which checked Dream's own
+# POST to Google (/v1internal:fetchAvailableModels, the Antigravity app's User-Agent) and the efforts of Dream's Gemini
+# transport. Gemini is no longer sent by Dream itself; the list is what Google's own program prints, and no effort
+# is invented for it.
+@pytest.mark.asyncio
+async def test_antigravity_returns_the_programs_keys_and_invents_no_efforts(monkeypatch):
+    seen = []
+    catalog = gemini_catalog(monkeypatch, [('gemini-3.5-flash-lite', 'Flash'), ('claude-opus-5-5', 'Another maker'),
+                                           ('gemini-3.8-flash-high', 'gemini-3.8-flash-high')], seen)
+    for name in ('antigravity', 'gemini'):
+        result = await catalog.discover(name)
+        assert result['state'] == 'ready' and result['provider'] == name and result['transport'] == 'shared'
+        assert [(r['id'], r['label']) for r in result['models']] == [
+            ('gemini-3.5-flash-lite', 'Flash'), ('gemini-3.8-flash-high', 'gemini-3.8-flash-high')]
+        assert all(r['efforts'] == [] and r['capability_status'] == 'unknown' for r in result['models'])
+        assert all(r['availability_checked'] is True for r in result['models'])
+    assert seen == []                                                        # Google is asked nothing by Dream
+
+
+# DREAM-833: this was test_antigravity_model_list_falls_back_to_dreams_identity_when_the_apps_is_refused, which checked
+# that a 403 for the Antigravity app's User-Agent on Dream's own request to Google was retried once as Dream. That
+# request is no longer made. The fallback now: when Google's program cannot list its models, Dream's own table is shown.
+@pytest.mark.asyncio
+async def test_antigravity_model_list_falls_back_to_dreams_own_table_when_the_program_fails(monkeypatch):
+    from dream.core.model_catalog import model_choices
+    seen = []
+    catalog = gemini_catalog(monkeypatch, RuntimeError('synthetic refusal private@example.test'), seen)
     result = await catalog.discover('antigravity')
     assert result['state'] == 'ready' and result['provider'] == 'antigravity'
-    assert result['models'][0]['efforts'] == ['minimal', 'low', 'medium', 'high']
-    assert all(not r['efforts'] for r in result['models'][1:])
-    assert seen[0].method == 'POST' and seen[0].url.path == '/v1internal:fetchAvailableModels'
-    assert json.loads(seen[0].content) == {}
-    from dream import __version__
-    from dream.core.signin.antigravity import user_agents
-    assert seen[0].headers['user-agent'] == user_agents(__version__)[0]      # the installed app's identity (DREAM-502)
-    assert len(seen) == 1
-
-
-@pytest.mark.asyncio
-async def test_antigravity_model_list_falls_back_to_dreams_identity_when_the_apps_is_refused(monkeypatch):
-    from dream import __version__
-    from dream.core.signin.antigravity import user_agents
-    app_identity, own_identity = user_agents(__version__)
-    seen = []
-    def handler(request):
-        seen.append(request.headers['user-agent'])
-        if request.headers['user-agent'] == app_identity:
-            return httpx.Response(403, json={'error': {'message': 'synthetic refusal'}})
-        return httpx.Response(200, json={'models': {'gemini-3.5-flash-lite': {}}})
-    catalog, _ = service(monkeypatch, 'gemini', handler)
-    result = await catalog.discover('antigravity')
-    assert result['state'] == 'ready' and [r['id'] for r in result['models']] == ['gemini-3.5-flash-lite']
-    assert seen == [app_identity, own_identity]
+    assert result['models'] and [r['id'] for r in result['models']] == [c['id'] for c in model_choices('antigravity')]
+    assert all(r['availability_checked'] is False and r['catalog_source'] == 'table' for r in result['models'])
+    assert 'synthetic refusal' not in json.dumps(result) and 'private@' not in json.dumps(result)
+    assert seen == []
 
 
 @pytest.mark.asyncio

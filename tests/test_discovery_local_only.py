@@ -48,7 +48,9 @@ def _engine(tmp_path, monkeypatch, provider, shared=True):
     return e
 
 
-@pytest.mark.parametrize("provider,descriptions", [("machx", True), ("anthropic", True), ("codex", True), ("gemini", True), ("xai", True)])
+# DREAM-833: Gemini is no longer sent by Dream itself; it runs through Google's own program even when the shared sign-in
+# is asked for, so its prompt is the native session's (False), as in test_native_session_prompt_keeps_its_own_tool_protocol.
+@pytest.mark.parametrize("provider,descriptions", [("machx", True), ("anthropic", True), ("codex", True), ("gemini", False), ("xai", True)])
 def test_the_engine_system_prompt_follows_the_provider(tmp_path, monkeypatch, provider, descriptions):
     _started_with(monkeypatch, None)
     e = _engine(tmp_path, monkeypatch, provider)

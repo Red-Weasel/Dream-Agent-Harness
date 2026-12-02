@@ -66,9 +66,17 @@ def account_choices():
                                    ('grok', 'grok', 'Grok'), ('antigravity', 'gemini', 'Gemini'),
                                    ('copilot', 'copilot', 'GitHub Copilot')]:
         try:
-            ready = store.read(signin) is not None
-            note = ('Saved sign-in shared with Bots. Model access is checked on the first message.' if ready
-                    else 'Sign in through Accounts and API keys, then Refresh.')
+            if provider == 'antigravity':
+                # DREAM-833: Gemini runs through Google's own Antigravity program, which holds its own sign-in.
+                # Dream's saved Google sign-in is not read.
+                from ..core.backends.transports.antigravity_cli import installed
+                ready = installed() is not None
+                note = ("Runs through Google's Antigravity program. Model access is checked on the first message."
+                        if ready else "Install Google's Antigravity program (agy) and sign in with it, then Refresh.")
+            else:
+                ready = store.read(signin) is not None
+                note = ('Saved sign-in shared with Bots. Model access is checked on the first message.' if ready
+                        else 'Sign in through Accounts and API keys, then Refresh.')
         except Exception:
             ready, note = False, 'Unlock the system keyring, then open Accounts and API keys.'
         model = None  # Provider catalogs are fetched on selection, not guessed at startup.

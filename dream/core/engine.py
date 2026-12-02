@@ -81,6 +81,12 @@ CONSOLIDATION_TOOLS = frozenset({"read_notes", "remember", "recall", "forget", "
                                  "skill_list", "skill_save", "skill_patch", "task_add", "task_update",
                                  "task_list", "recall_sessions", "memory_list", "skill_find"})
 # The memory-writing calls among them: what a consolidation that fails later has still kept.
+# DREAM-832: endings where the model finished and delivered, and the end-of-turn check then raised points or could
+# not run. The result event still says is_error (a loop or a helper must not accept unmet checks: DREAM-667 calls
+# this "review", nothing failed to run). But the turn itself did not fail: it used to be recorded as "error", so
+# the next turn opened with "The prior chat turn ended as error. Inspect existing effects" and the model reported
+# a timeout that never happened (four turns on 2026-12-02; [feedback]).
+_REVIEW_ENDINGS = frozenset({"verification_findings", "verification_unverified"})
 _CONSOLIDATION_WRITES = frozenset({"remember", "forget", "project_note", "skill_save", "skill_patch",
                                    "task_add", "task_update"})
 # One reply may ask for the same tool at most this many times; more is a runaway, and the reply
@@ -844,8 +850,10 @@ class Engine:
         return backend
 
     def _uses_shared_signin(self, provider):
+        # DREAM-833: not Gemini. It runs through Google's own Antigravity program (the CLI backend below),
+        # whatever the launch or a saved conversation says: Dream does not send Gemini requests itself.
         return bool(getattr(self, "shared_signin", False) and provider.key in
-                    {"anthropic", "codex", "grok", "gemini", "antigravity", "copilot"})
+                    {"anthropic", "codex", "grok", "copilot"})
 
     def _session_provider(self, provider):
         """Keep the explicitly selected account transport across role handoffs."""
@@ -2192,6 +2200,8 @@ class Engine:
                         if data.get('subtype') == 'length':
                             received_failure = True
                             state = 'incomplete'
+                        elif data.get('subtype') in _REVIEW_ENDINGS:
+                            received_success = True         # delivered; the check's points open the next turn
                         elif data.get('is_error'):
                             received_failure = True
                         elif data.get('subtype') != 'success':
@@ -2369,14 +2379,17 @@ class Engine:
                                 if event.kind == "error":
                                     turn_failed = True
                                 elif event.kind == "result":
-                                    if event.data.get("is_error") or event.data.get("subtype") != "success":
+                                    if event.data.get("subtype") in _REVIEW_ENDINGS:
+                                        turn_succeeded = True       # DREAM-832: delivered, with points to look at
+                                    elif event.data.get("is_error") or event.data.get("subtype") != "success":
                                         turn_failed = True
                                     else:
                                         turn_succeeded = True
                                 elif event.kind == "tool_result" and self.tool_budget.exhausted():
                                     turn_failed = True
                                     outcome = "tool_budget"
-                                if event.kind == "error" or (event.kind == "result" and event.data.get("is_error")):
+                                if event.kind == "error" or (event.kind == "result" and event.data.get("is_error")
+                                                             and event.data.get("subtype") not in _REVIEW_ENDINGS):
                                     outcome = "error"
                                 if event.kind == "result":
                                     if event.data.get("subtype") == "length":

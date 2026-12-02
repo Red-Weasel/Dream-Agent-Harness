@@ -21,7 +21,7 @@ from one model to another without starting over.
 
 ## Why Dream
 
-- **Every model you have, in one place.** Sign in to Claude, Codex, Grok and Gemini from the sidebar, point Dream
+- **Every model you have, in one place.** Sign in to Claude, Codex and Grok from the sidebar, use Gemini through Google's own Antigravity program, point Dream
   at any OpenAI-compatible endpoint, or load a model on your own GPUs. Switch between them per conversation.
 - **Work you can watch.** Every thought and tool call is a line you can open. Send a message while the model is
   working and it is read at its next step, not after the turn ends.
@@ -97,7 +97,7 @@ Saved, specialized agents you make once and start by name.
 
 Persistent bots you talk to one-to-one or in groups. Each is its own character on its own model.
 
-- **Any engine per bot:** a local model, Claude, Codex, Grok, Gemini or GitHub Copilot, each with its own model
+- **Any engine per bot:** a local model, Claude, Codex, Grok or GitHub Copilot, each with its own model
   and effort.
 - **A real identity:** name, title and picture, plus **instructions** and **memory** kept as Markdown with
   versions and undo.
@@ -285,8 +285,8 @@ Dream sends prompts, context, files and tool results to the provider you choose.
 - Training and the coding quiz need the MachX engine and a local model. Which models can be trained is the
   engine's answer.
 - A bot's private computer needs Docker and a one-time image build.
-- Gemini works through its own command-line tool once you have signed in there. Dream's built-in Gemini sign-in
-  needs two client values that this repository does not ship; without them it tells you so.
+- Gemini runs through Google's own Antigravity program (`agy`): install it and sign in there. Dream does not
+  sign in to Google itself and sends Google nothing itself. A bot cannot use Gemini.
 - Model quality, speed and cost are the provider's, not Dream's.
 
 The November 28, 2026 run of the whole test suite in this repository, on CPU with no model, recorded more than

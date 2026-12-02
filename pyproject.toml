@@ -1,6 +1,6 @@
 [project]
 name = "dream"
-version = "0.3.2"
+version = "0.3.3"
 description = "Your models. Your workspace. A multi-model agent harness."
 requires-python = ">=3.12"
 license-files = ["NOTICE", "licenses/*.txt"]

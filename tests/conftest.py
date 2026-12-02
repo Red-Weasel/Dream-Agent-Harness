@@ -229,6 +229,27 @@ def _isolate_signin(tmp_path, _suite_patch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_google_program(_suite_patch):
+    """DREAM-833: no test starts Google's Antigravity program (`agy`). Gemini runs through that program now, so the
+    loopback-only HTTP guard above no longer covers it: on 2026-12-02 test runs on a machine where the program
+    is installed started it for real (model "test-model", and `agy models`).
+    The program is "not installed" for every test, as it is on the machines that run the suite elsewhere; a test
+    that needs it supplies its own stand-in (a backend factory, a patched lookup, a fake executable)."""
+    from dream.core import cli_discovery
+    from dream.core.backends import cli_agent
+    from dream.core.backends.transports import antigravity_cli
+    for module in (cli_discovery, cli_agent, antigravity_cli):
+        found = module.locate_command
+        _suite_patch.setattr(module, "locate_command",
+                             lambda command, _found=found: None if command == "agy" else _found(command))
+
+    async def not_listed(*, force=False):
+        raise antigravity_cli.NotInstalled("tests do not start Google's Antigravity program")
+    _suite_patch.setattr(antigravity_cli, "listed_models", not_listed)
+    _suite_patch.setattr(antigravity_cli, "_listed", None)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_tool_retrievers():
     """DREAM-668: the tool-search retriever is shared by the process; a test starts without another test's index."""
     from dream.core import tool_retrieval

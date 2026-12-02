@@ -63,7 +63,8 @@ def _read_studio_media(path: Path, limit: int) -> bytes:
         os.close(directory)
 
 
-def prepare_studio_media(html_path: Path, html: str, *, workspace: Path | None = None) -> str:
+def prepare_studio_media(html_path: Path, html: str, *, workspace: Path | None = None,
+                         live_status: bool = False) -> str:
     """The page as the Studio frame can run it, without changing disk files: local media
     (as before), and -- A0 -- the page's own stylesheets, classic scripts, images and the
     fonts and images its CSS names, inlined from its folder tree with the same pinned reads
@@ -140,7 +141,7 @@ def prepare_studio_media(html_path: Path, html: str, *, workspace: Path | None =
                 (soup.html or soup).insert(0, head)
             head.insert(0, soup.new_tag("base", href=remote_base))
             changed = True
-        needs = _needs_site_frame(soup, remote_base) + (
+        needs = _needs_site_frame(soup, remote_base, live_status=live_status) + (
             ["fetch() of a local file in a module"] if assets.module_fetch else [])
         if needs or left:
             _add_notice(soup, needs, left)
@@ -359,7 +360,7 @@ def _inline_modules(soup: Any, assets: _StudioAssets) -> bool:
     return True
 
 
-def _needs_site_frame(soup: Any, remote_base: str | None = None) -> list[str]:
+def _needs_site_frame(soup: Any, remote_base: str | None = None, *, live_status: bool = False) -> list[str]:
     """What the frame still cannot run once everything local is inlined: a module file that stayed a URL and
     a script that fetches a local file by URL. Under a remote <base> those relative URLs resolve against the
     page's own site and the frame loads them (internet on), so they are not missing."""
@@ -371,7 +372,10 @@ def _needs_site_frame(soup: Any, remote_base: str | None = None) -> list[str]:
         src = str(tag.get("src") or "").strip()
         if kind == "module" and src and not src.startswith(_REMOTE):
             needs.append(f"ES module {src}")
-        if kind != "importmap" and _LOCAL_FETCH_RE.search(tag.string or ""):
+        code = tag.string or ""
+        if live_status:  # Model Lab supplies just the sibling snapshot inside its opaque frame.
+            code = re.sub(r"\bfetch\s*\(\s*(['\"`])(?:\./)?live_status\.json(?=[?'\"`])", "", code)
+        if kind != "importmap" and _LOCAL_FETCH_RE.search(code):
             needs.append("fetch() of a local file")
     return needs
 

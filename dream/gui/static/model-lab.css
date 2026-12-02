@@ -1,0 +1,30 @@
+/* A bench of instruments: hardware above, the producer's evidence and its diagram below. */
+#model-lab { padding:clamp(14px,2.2vw,36px); overflow:auto; }
+#model-lab .ml-shell { max-width:1560px; margin:auto; min-width:0; }
+#model-lab .ml-eyebrow,#model-lab .ml-tag { font:600 11px/1.4 var(--mono); letter-spacing:.09em; text-transform:uppercase; color:var(--ember-soft); }
+#model-lab h1 { margin:4px 0; font-size:clamp(28px,3vw,42px); }
+#model-lab .ml-intro { margin:0 0 20px; }
+#model-lab .ml-heading { display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:4px 12px; }
+#model-lab h2,#model-lab h3 { margin:0; overflow-wrap:anywhere; }
+#model-lab .ml-meta,#model-lab small,#model-lab code { color:var(--dim); font-size:12px; }
+#ml-devices { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr)); gap:12px; margin:8px 0 24px; }
+#model-lab .ml-device { border:1px solid var(--line-strong); border-top:2px solid var(--ember); border-radius:8px; padding:14px 16px; min-width:0; background:var(--panel); }
+#model-lab .ml-reading { font:500 20px/1.6 var(--mono); }
+#model-lab .ml-meter { height:5px; border-radius:4px; overflow:hidden; background:var(--line); margin:4px 0 8px; }
+#model-lab .ml-meter i { display:block; height:100%; background:var(--violet); }
+#model-lab .ml-device .ml-meter i { background:var(--ember); }
+#model-lab .ml-sensors,#model-lab .ml-procs,#ml-log { font:12px/1.55 var(--mono); font-variant-numeric:tabular-nums; }
+#model-lab .ml-procs { max-height:70px; overflow:auto; white-space:pre-line; color:var(--dim); margin-top:5px; overflow-wrap:anywhere; }
+#model-lab .ml-columns { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr)); gap:24px; }
+#model-lab .ml-columns section { min-width:0; border-top:1px solid var(--line-strong); padding-top:14px; }
+#model-lab label { margin:10px 0; } #model-lab select { text-overflow:ellipsis; }
+#model-lab .ml-lane { display:grid; grid-template-columns:1fr auto; gap:2px 12px; margin:12px 0; }
+#model-lab .ml-lane strong { overflow-wrap:anywhere; } #model-lab .ml-lane :is(.ml-meter,small) { grid-column:1/-1; margin-block:2px; }
+#model-lab .ml-table { overflow:auto; margin:16px 0; }
+#model-lab table { border-collapse:collapse; width:100%; font:12px/1.45 var(--mono); }
+#model-lab caption { text-align:left; font:600 14px/2 var(--sans); }
+#model-lab :is(th,td) { padding:5px 8px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap; }
+#model-lab tr th:first-child { text-align:left; color:var(--dim); }
+#ml-log { white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; max-height:190px; background:var(--raised); border-left:2px solid var(--line-strong); padding:12px; }
+#ml-preview iframe { width:100%; height:clamp(340px,64vh,860px); border:1px solid var(--line); border-radius:8px; background:white; }
+#ml-notice:empty { display:none; } html[data-dream-view=lab] :is(footer,.studio-foot){display:none!important}
